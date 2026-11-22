@@ -478,7 +478,12 @@ fn run(
         let lane = match request.get("lane") {
             None | Some(Value::Null) => None,
             Some(lane @ Value::Obj(_)) => {
-                Some((part(lane, "repo", "")?, part(lane, "toolchain", "default")?))
+                // One toolchain, one lane, however it is spelled (rule 29).
+                let toolchain = part(lane, "toolchain", crate::lane::NO_TOOLCHAIN)?;
+                Some((
+                    part(lane, "repo", "")?,
+                    crate::lane::canonical_toolchain(&toolchain),
+                ))
             }
             _ => return Err("lane must name a repo".into()),
         };

@@ -36,6 +36,15 @@ with the thread count it was given (`CARGO_BUILD_JOBS` and the like), in a build
 of its own (`CARGO_TARGET_DIR`), holding a lease on that folder and on anything named
 with `--lease`. `pressroom help` lists everything.
 
+One repository and toolchain is one lane, however they are spelled. `--toolchain 1.99.1`,
+`rust-1.99.1` and `1.99.1-aarch64-apple-darwin` are all `rust-1.99.1`, and with no
+`--toolchain` it is read from `RUSTUP_TOOLCHAIN`, the repository's `rust-toolchain.toml`,
+or rustup. Inside a git repository the lane is named after the repository, whatever
+`--lane` says (`--lane colophon-join` in a worktree of `colophon` gets `colophon`'s
+lane), and a plain `cargo` command gets it without `--lane`. `run` says so in one line when
+it changes what it was given. Lanes made under older spellings are left alone;
+`pressroom status` names them and `pressroom lanes` shows their sizes. Rules 29 to 31.
+
 The job is held to the threads it was given, whatever it starts: on Linux in a systemd
 scope with a processor quota, on macOS by stopping and continuing it when it runs ahead
 of its grant. `status` shows what each job really uses against what it was given. A
