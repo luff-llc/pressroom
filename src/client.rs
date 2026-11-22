@@ -5,6 +5,7 @@
 use crate::admit::GB;
 use crate::cap::{self, Means, Notice, Watch};
 use crate::json::{self, n, n64, obj, s, strs, Value};
+use crate::lane;
 use crate::lease::{self, DeleteRules, Store, Verdict};
 use crate::machine::{self, now, Layout};
 use std::io::{BufRead, BufReader, Write};
@@ -95,7 +96,8 @@ pub struct RunArgs {
     pub memory_gb: f64,
     pub class: String,
     pub lane: Option<String>,
-    pub toolchain: String,
+    /// As given; None to tell it from where the work runs (rule 29).
+    pub toolchain: Option<String>,
     pub leases: Vec<String>,
     pub lease_kind: String,
     pub holder: String,
@@ -135,10 +137,27 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
         ("leases", strs(&leases)),
         ("leaseKind", s(&args.lease_kind)),
     ];
-    if let Some(repo) = &args.lane {
+    // The lane follows the repository and its toolchain, not how they were spelled
+    // (rules 29 and 30).
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let choice = lane::choose(lane::Ask {
+        lane: args.lane.as_deref(),
+        toolchain: args.toolchain.as_deref(),
+        command: &args.command,
+        cwd: &cwd,
+        rustup_env: std::env::var("RUSTUP_TOOLCHAIN").ok(),
+        target_set: std::env::var_os("CARGO_TARGET_DIR").is_some_and(|v| !v.is_empty()),
+    });
+    if let Some(choice) = &choice {
+        if let Some(note) = &choice.note {
+            eprintln!("pressroom: {note}");
+        }
         request.push((
             "lane",
-            obj(vec![("repo", s(repo)), ("toolchain", s(&args.toolchain))]),
+            obj(vec![
+                ("repo", s(&choice.repo)),
+                ("toolchain", s(&choice.toolchain)),
+            ]),
         ));
     }
     if args.device {
@@ -637,6 +656,64 @@ pub fn status(layout: &Layout, as_json: bool) -> i32 {
     print_leases(leases);
     for name in reply.strings("unreadableLeases") {
         println!("  UNREADABLE lease file {name}: cleanup is refused until it is fixed or removed");
+    }
+    // Read from the folders here, not asked of the daemon: names only, no sizes.
+    let doubles = lane::duplicates(&lane::folders(&layout.lanes()));
+    if !doubles.is_empty() {
+        println!("lanes that look like duplicates (`pressroom lanes` shows their sizes):");
+        for (copy, of, why) in doubles {
+            println!(
+                "  {}/{} beside {}/{}: {why}",
+                copy.repo, copy.toolchain, of.repo, of.toolchain
+            );
+        }
+    }
+    0
+}
+
+/// Every lane folder with its size on disk, and which look like duplicates of another
+/// (rule 31). Reads the folders; needs no daemon. Removes nothing.
+pub fn lanes(layout: &Layout, as_json: bool) -> i32 {
+    let folders = lane::folders(&layout.lanes());
+    let doubles = lane::duplicates(&folders);
+    let gb = |bytes: u64| (bytes as f64 / GB as f64 * 10.0).round() / 10.0;
+    let mut rows = Vec::new();
+    for f in &folders {
+        let size = lane::size_on_disk(&f.path);
+        let double = doubles.iter().find(|(copy, _, _)| copy == f);
+        if as_json {
+            rows.push(obj(vec![
+                ("repo", s(&f.repo)),
+                ("toolchain", s(&f.toolchain)),
+                ("path", s(f.path.to_string_lossy())),
+                ("sizeGb", n(gb(size))),
+                (
+                    "duplicateOf",
+                    match double {
+                        Some((_, of, _)) => s(format!("{}/{}", of.repo, of.toolchain)),
+                        None => Value::Null,
+                    },
+                ),
+                (
+                    "why",
+                    match double {
+                        Some((_, _, why)) => s(*why),
+                        None => Value::Null,
+                    },
+                ),
+            ]));
+        } else {
+            let note = match double {
+                Some((_, of, why)) => format!("  looks like {}/{}: {why}", of.repo, of.toolchain),
+                None => String::new(),
+            };
+            println!("{:>7.1} GB  {}/{}{note}", gb(size), f.repo, f.toolchain);
+        }
+    }
+    if as_json {
+        println!("{}", json::write(&Value::Arr(rows)));
+    } else if folders.is_empty() {
+        println!("no lanes");
     }
     0
 }

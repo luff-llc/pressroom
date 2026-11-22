@@ -60,7 +60,12 @@ impl Machine {
             .env("PRESSROOM_HOME", &self.home)
             .env("PRESSROOM_HOLDER", "agent:test")
             // These tests may themselves run as a pressroom job; theirs are not part of it.
-            .env_remove("PRESSROOM_JOB");
+            .env_remove("PRESSROOM_JOB")
+            // Outside any repository and toolchain, unless a test puts it in one (rule 29).
+            .current_dir(&self.home)
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("PRESSROOM_LANE");
         c
     }
     fn cmd(&self, args: &[&str]) -> Output {
@@ -1331,4 +1336,252 @@ fn a_killed_run_leaves_no_group_of_its_job_stopped() {
         let _ = Command::new("kill").args(["-9", pid]).status();
     }
     assert!(!states.is_empty() && !states.contains('T'), "left stopped: {states}");
+}
+
+/// A git repository at `dir` with an `origin` remote, if one is named.
+fn git_repo(dir: &Path, origin: Option<&str>) {
+    fs::create_dir_all(dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", text(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    if let Some(url) = origin {
+        git(&["remote", "add", "origin", url]);
+    }
+}
+
+/// A folder of stand-in programs to put first on PATH.
+fn stand_ins(dir: &Path, programs: &[(&str, &str)]) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(dir).unwrap();
+    for (name, script) in programs {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    format!("{}:/usr/bin:/bin", dir.display())
+}
+
+#[test]
+fn every_spelling_of_a_toolchain_is_one_lane() {
+    let m = Machine::start("spell", WORKER);
+    let lane_of = |toolchain: &str| {
+        let out = m.cmd(&[
+            "run", "--lane", "demo", "--toolchain", toolchain, "--", "sh", "-c", "echo $PRESSROOM_LANE",
+        ]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        (text(&out.stdout), text(&out.stderr))
+    };
+    let (first, said) = lane_of("rust-1.99.1");
+    assert!(first.ends_with("/lanes/demo/rust-1.99.1/0"), "{first}");
+    assert!(!said.contains("using lane"), "the canonical name needs no note: {said}");
+    for spelling in ["1.99.1", "1.99.1-aarch64-apple-darwin", "rust-1.99.1-x86_64-unknown-linux-gnu"] {
+        let (lane, said) = lane_of(spelling);
+        assert_eq!(lane, first, "{spelling}");
+        assert!(said.contains("using lane demo/rust-1.99.1"), "{said}");
+    }
+    // A client that skips the command and spells it its own way gets the same lane.
+    let reply = first_line(raw(
+        &m,
+        r#"{"op":"run","holder":"raw","threads":1,"lane":{"repo":"demo","toolchain":"1.99.1-aarch64-apple-darwin"}}"#,
+    ));
+    assert!(reply.contains("/lanes/demo/rust-1.99.1/0"), "{reply}");
+    let lanes: Vec<_> = fs::read_dir(m.home.join("lanes/demo")).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(lanes, ["rust-1.99.1"]);
+}
+
+#[test]
+fn an_omitted_toolchain_is_told_from_where_the_work_runs() {
+    let m = Machine::start("told", WORKER);
+    let work = m.home.join("work");
+    let tools = m.home.join("tools");
+    // No rustup on this PATH unless a test puts one there.
+    let bare_path = stand_ins(&tools, &[]);
+    let lane_in = |dir: &Path, env: &[(&str, &str)]| {
+        let mut c = m.command(&["run", "--lane", "demo", "--", "sh", "-c", "echo $PRESSROOM_LANE"]);
+        c.current_dir(dir).env("PATH", &bare_path);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        (text(&out.stdout), text(&out.stderr))
+    };
+
+    // Nothing to tell it from: `default`, and it says so.
+    let plain = work.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let (lane, said) = lane_in(&plain, &[]);
+    assert!(lane.ends_with("/lanes/demo/default/0"), "{lane}");
+    assert!(said.contains("none could be told"), "{said}");
+
+    // RUSTUP_TOOLCHAIN, as rustup sets it for everything cargo starts.
+    let (lane, said) = lane_in(&plain, &[("RUSTUP_TOOLCHAIN", "1.99.1-aarch64-apple-darwin")]);
+    assert!(lane.ends_with("/lanes/demo/rust-1.99.1/0"), "{lane}");
+    assert!(said.contains("toolchain from RUSTUP_TOOLCHAIN"), "{said}");
+
+    // The repository's rust-toolchain.toml, from a folder below it.
+    let pinned = work.join("pinned");
+    fs::create_dir_all(pinned.join("crates/inner")).unwrap();
+    fs::write(pinned.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"1.98.0\"\n").unwrap();
+    let (lane, said) = lane_in(&pinned.join("crates/inner"), &[]);
+    assert!(lane.ends_with("/lanes/demo/rust-1.98.0/0"), "{lane}");
+    assert!(said.contains("rust-toolchain.toml"), "{said}");
+
+    // The older one-line rust-toolchain.
+    let old = work.join("old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("rust-toolchain"), "nightly-2026-01-01\n").unwrap();
+    let (lane, _) = lane_in(&old, &[]);
+    assert!(lane.ends_with("/lanes/demo/rust-nightly-2026-01-01/0"), "{lane}");
+
+    // A Rust project with no file: rustup's active toolchain for the folder.
+    let crate_dir = work.join("crate");
+    fs::create_dir_all(&crate_dir).unwrap();
+    fs::write(crate_dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let with_rustup = stand_ins(
+        &m.home.join("tools-rustup"),
+        &[("rustup", "echo '1.97.0-x86_64-unknown-linux-gnu (default)'")],
+    );
+    let out = m
+        .command(&["run", "--lane", "demo", "--", "sh", "-c", "echo $PRESSROOM_LANE"])
+        .current_dir(&crate_dir)
+        .env("PATH", &with_rustup)
+        .output()
+        .unwrap();
+    assert!(text(&out.stdout).ends_with("/lanes/demo/rust-1.97.0/0"), "{}", text(&out.stderr));
+    // Not for work that is not Rust: an Xcode or Gradle lane stays `default`.
+    let out = m
+        .command(&["run", "--lane", "demo", "--", "sh", "-c", "echo $PRESSROOM_LANE"])
+        .current_dir(&plain)
+        .env("PATH", &with_rustup)
+        .output()
+        .unwrap();
+    assert!(text(&out.stdout).ends_with("/lanes/demo/default/0"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn the_lane_follows_the_repository_not_the_task() {
+    let m = Machine::start("repo", WORKER);
+    let home = fs::canonicalize(&m.home).unwrap();
+    let colophon = home.join("projects/colophon");
+    git_repo(&colophon, None);
+    // A worktree elsewhere, named for its task, as agents make them.
+    let worktree = home.join("projects/colophon/.agy-worktrees/colophon-06-w1");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&colophon)
+        .args(["worktree", "add", "-q", "-b", "task"])
+        .arg(&worktree)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let run_in = |dir: &Path, args: &[&str]| {
+        let mut all = vec!["run"];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["--", "sh", "-c", "echo $PRESSROOM_LANE"]);
+        let out = m.command(&all).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        (text(&out.stdout), text(&out.stderr))
+    };
+
+    let (lane, said) = run_in(&worktree, &["--lane", "colophon-join", "--toolchain", "1.99.1"]);
+    assert!(lane.ends_with("/lanes/colophon/rust-1.99.1/0"), "{lane}");
+    assert!(
+        said.contains("using lane colophon/rust-1.99.1 (--lane colophon-join is not this repository"),
+        "{said}"
+    );
+    let (again, said) = run_in(&colophon, &["--lane", "colophon", "--toolchain", "rust-1.99.1"]);
+    assert_eq!(again, lane);
+    assert!(!said.contains("using lane"), "{said}");
+
+    // A scratch clone named for its task: its remote names the repository.
+    let clone = home.join("scratch/colophon-join-7");
+    git_repo(&clone, Some("git@example.com:someone/colophon.git"));
+    let (lane, _) = run_in(&clone, &["--lane", "colophon-join", "--toolchain", "rust-1.99.1"]);
+    assert!(lane.ends_with("/lanes/colophon/rust-1.99.1/0"), "{lane}");
+
+    // Outside a repository the name given stands.
+    let (lane, said) = run_in(&home, &["--lane", "colophon-join", "--toolchain", "rust-1.99.1"]);
+    assert!(lane.ends_with("/lanes/colophon-join/rust-1.99.1/0"), "{lane}");
+    assert!(!said.contains("using lane"), "{said}");
+
+    // A cargo command with no --lane is given the repository's lane.
+    let path = stand_ins(&home.join("tools"), &[("cargo", "echo $CARGO_TARGET_DIR")]);
+    let cargo = |env: &[(&str, &str)]| {
+        let mut c = m.command(&["run", "--toolchain", "rust-1.99.1", "--", "cargo", "build"]);
+        c.current_dir(&worktree).env("PATH", &path);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        (text(&out.stdout), text(&out.stderr))
+    };
+    let (target, said) = cargo(&[]);
+    assert!(target.ends_with("/lanes/colophon/rust-1.99.1/0/target"), "{target}");
+    assert!(said.contains("a cargo build with no --lane"), "{said}");
+    // One that chose its own CARGO_TARGET_DIR keeps it.
+    let (target, _) = cargo(&[("CARGO_TARGET_DIR", "/tmp/its-own")]);
+    assert_eq!(target, "/tmp/its-own");
+    // Work that is not cargo and asks for no lane gets none.
+    let out = m
+        .command(&["run", "--", "sh", "-c", "echo lane=$PRESSROOM_LANE"])
+        .current_dir(&worktree)
+        .output()
+        .unwrap();
+    assert_eq!(text(&out.stdout), "lane=");
+}
+
+#[test]
+fn old_spellings_are_shown_as_duplicates_and_left_alone() {
+    let m = Machine::start("dupes", WORKER);
+    let lanes = m.home.join("lanes");
+    for (dir, bytes) in [
+        ("colophon/rust-1.99.1/0/target", 4096),
+        ("colophon/1.99.1/0/target", 8192),
+        ("colophon/default/0/target", 0),
+        ("colophon-join/rust-1.99.1/0/target", 0),
+        ("galley/rust-1.99.1/0/target", 0),
+    ] {
+        fs::create_dir_all(lanes.join(dir)).unwrap();
+        fs::write(lanes.join(dir).join("blob"), vec![7u8; bytes]).unwrap();
+    }
+    let status = text(&m.cmd(&["status"]).stdout);
+    for line in [
+        "lanes that look like duplicates",
+        "colophon/1.99.1 beside colophon/rust-1.99.1: the same toolchain spelled another way",
+        "colophon/default beside colophon/rust-1.99.1: no --toolchain was given",
+        "colophon-join/rust-1.99.1 beside colophon/rust-1.99.1: named for a task",
+    ] {
+        assert!(status.contains(line), "{line}\n{status}");
+    }
+    assert!(!status.contains("galley/rust-1.99.1 beside"), "{status}");
+    // The JSON status, which the menu bar reads every few seconds, is unchanged.
+    assert!(!m.status().contains("duplicate"));
+
+    let listed = text(&m.cmd(&["lanes", "--json"]).stdout);
+    assert!(listed.contains(r#""repo":"colophon","toolchain":"1.99.1""#), "{listed}");
+    assert!(listed.contains(r#""duplicateOf":"colophon/rust-1.99.1""#), "{listed}");
+    assert!(listed.contains(r#""sizeGb":"#), "{listed}");
+    let plain = text(&m.cmd(&["lanes"]).stdout);
+    assert!(plain.contains("colophon/1.99.1  looks like colophon/rust-1.99.1"), "{plain}");
+
+    // A new build in the old spelling goes to the canonical lane; nothing is moved.
+    let out = m.cmd(&["run", "--lane", "colophon", "--toolchain", "1.99.1", "--", "sh", "-c", "echo $PRESSROOM_LANE"]);
+    assert!(text(&out.stdout).ends_with("/lanes/colophon/rust-1.99.1/0"));
+    for dir in ["colophon/1.99.1/0/target/blob", "colophon/default/0/target/blob", "colophon-join/rust-1.99.1/0/target/blob"] {
+        assert!(lanes.join(dir).exists(), "{dir} was touched");
+    }
 }

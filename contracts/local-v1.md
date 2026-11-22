@@ -18,7 +18,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `sock` | The daemon's socket, mode 600 |
 | `daemon.pid` | The running daemon's process. One daemon per home; a second refuses to start and exits 1, or 0 with `--if-not-running` (for login agents, which must not retry). |
 | `leases/<id>.json` | One file per live lease |
-| `lanes/<repo>/<toolchain>/<n>/` | Cache lanes |
+| `lanes/<repo>/<toolchain>/<n>/` | Cache lanes. `<repo>` and `<toolchain>` are canonical (rules 29 to 31). |
 | `checkouts/`, `scratch/`, `results/` | Other managed folders |
 | `events.log` | One JSON line per job start, end, refusal and leased path found missing |
 
@@ -72,7 +72,8 @@ workstation counts its person as present.
 **Lanes.**
 
 8. A job that asks for a lane gets a folder no other running job has, the lowest-numbered
-   free one for that repository and toolchain. The lane stays after the job, warm.
+   free one for that repository and toolchain. The lane stays after the job, warm. Which
+   repository and toolchain that is: rules 29 to 31.
 9. A lane that a tool is removing is not given out.
 
 **Leases.**
@@ -194,6 +195,43 @@ holding 12 threads between them put a laptop's load average at 385.
     `SIGCONT`, as it does any stopped group left without its parent: most programs end on
     the first. A job that was running at that moment goes on, no longer held.
 
+**Which lane.** Added 2026-11-22, after three copies of one repository's lane, each a
+full Cargo target of 17 to 23 GB and a cold build, were made in two days by agents that
+spelled the same lane three ways.
+
+29. **One toolchain, one spelling.** A Rust toolchain's lane is `rust-` and its channel,
+    without the host: `1.99.1`, `rust-1.99.1` and `1.99.1-aarch64-apple-darwin` are all
+    `rust-1.99.1`; `stable` is `rust-stable`; `nightly-2026-01-01-<host>` is
+    `rust-nightly-2026-01-01`. The daemon makes the toolchain of every `run` request
+    canonical, so every client gets it. A name that is not a rustup name (`xcode-16`,
+    `default`) is kept as given. With no `--toolchain`, `run` tells it from where the
+    work runs: `RUSTUP_TOOLCHAIN`; else the nearest `rust-toolchain` or
+    `rust-toolchain.toml` in the folder or above it (the first where a folder has both);
+    else, where there is a `Cargo.toml` in the folder or above it, rustup's active
+    toolchain for the folder, asked without letting it install one. Else it is `default`.
+30. **The lane follows the repository, not the task.** Inside a git repository, `run`
+    uses the repository's name for the lane, whatever `--lane` says: the last part of the
+    `origin` remote's address, without `.git`; with no `origin`, the name of the folder
+    that holds the repository's common git directory, which all its worktrees share. So
+    `--lane colophon-join` in a worktree of `colophon` gets `colophon`'s lane. A cargo
+    command (its program is named `cargo`) with no `--lane` and no `CARGO_TARGET_DIR` of
+    its own gets the repository's lane too. Outside a repository the `--lane` given
+    stands, and a job without one gets no lane. Different build kinds of one repository
+    that must not share a folder say so with `--toolchain` (`--toolchain xcode`).
+31. Whenever the lane is not what was literally asked for (another name, another
+    spelling, a toolchain told from the folder), `run` says so in one line on its
+    standard error before it waits: `pressroom: using lane colophon/rust-1.99.1 (--lane
+    colophon-join is not this repository)`. Lanes made under older spellings stay where
+    they are; pressroom never moves or removes them. `pressroom status` names the lane
+    folders that look like a copy of another (the same toolchain spelled another way;
+    `default` beside a Rust toolchain of the same repository; a repository named after
+    another and a dash, with the same toolchain), from the folder names alone.
+    `pressroom lanes` lists every lane folder with its size on disk and the same notes,
+    reading the folders and needing no daemon; with `--json`,
+    `[{"repo","toolchain","path","sizeGb","duplicateOf","why"}]`, the last two null for
+    a folder that looks like no other. Removing one is the person's call, through
+    `delete-begin` like any other path.
+
 ## Lease file
 
 ```json
@@ -222,7 +260,7 @@ One JSON object per line. The first line from the client names an `op`.
 
 | `op` | Client sends | Daemon answers |
 |---|---|---|
-| `run` | `holder`, `label`, `class`, `threads`, `memoryGb`, `pid`, optional `lane` (`repo`, `toolchain`), `leases` (paths), `leaseKind`, `device` (true for rule 27), `within` (the outer job, rule 26) | Zero or more `{"state":"waiting","reason","ahead"}`, then `{"state":"admitted","job","threads","lanePath","leases","cap","capMemoryGb","within"}`, or `{"state":"refused","reason"}`. `cap` is `hold` or `measure`; `within` is the outer job or null. The job lasts while the connection is open. While it runs the client sends `{"op":"use","means","pgid","groups","pids"}` when the command starts and before a stop (rule 28), the same with `"threads","memoryGb","held","heldSecs"` every two seconds (rule 24), and `{"op":"event","event","text"}` for rule 25. It ends the job with `{"op":"done","exit","missing","heldSecs","means"}`. |
+| `run` | `holder`, `label`, `class`, `threads`, `memoryGb`, `pid`, optional `lane` (`repo`, `toolchain`; the daemon makes `toolchain` canonical, rule 29, and takes `repo` as sent), `leases` (paths), `leaseKind`, `device` (true for rule 27), `within` (the outer job, rule 26) | Zero or more `{"state":"waiting","reason","ahead"}`, then `{"state":"admitted","job","threads","lanePath","leases","cap","capMemoryGb","within"}`, or `{"state":"refused","reason"}`. `cap` is `hold` or `measure`; `within` is the outer job or null. The job lasts while the connection is open. While it runs the client sends `{"op":"use","means","pgid","groups","pids"}` when the command starts and before a stop (rule 28), the same with `"threads","memoryGb","held","heldSecs"` every two seconds (rule 24), and `{"op":"event","event","text"}` for rule 25. It ends the job with `{"op":"done","exit","missing","heldSecs","means"}`. |
 | `status` | | The machine, what is running, what waits and why, live leases |
 | `lease` | `holder`, `kind`, `mode`, `paths`, `ttlSecs`, optional `pid` | `{"ok":true,"id","expires"}` |
 | `release` | `id` | `{"ok":true,"existed"}` |

@@ -5,6 +5,7 @@ mod cap;
 mod client;
 mod daemon;
 mod json;
+mod lane;
 mod lease;
 mod machine;
 
@@ -23,8 +24,12 @@ pressroom: the gatekeeper for work on this machine
         --threads N        threads the work will use (default 2)
         --memory-gb N      memory it will use (default 2)
         --class CLASS      waiting (someone is waiting on it), gate, or batch (default)
-        --lane REPO        give it a cache lane of its own for REPO; sets CARGO_TARGET_DIR
-        --toolchain NAME   the lane's toolchain, e.g. rust-1.99.1 (default: default)
+        --lane REPO        give it a cache lane of its own for REPO; sets CARGO_TARGET_DIR.
+                           Inside a git repository the lane is that repository's, whatever
+                           is given; a cargo command gets it without --lane.
+        --toolchain NAME   the lane's toolchain: rust-1.99.1, 1.99.1 and
+                           1.99.1-aarch64-apple-darwin are one lane, rust-1.99.1. Default:
+                           RUSTUP_TOOLCHAIN, else rust-toolchain(.toml), else rustup's
         --lease PATH       something it depends on that must not be removed; repeatable
         --lease-kind KIND  cache (default), registry, toolchain, worktree, result, scratch
         --holder WHO       who is asking (default $PRESSROOM_HOLDER, else user:$USER)
@@ -36,6 +41,7 @@ pressroom: the gatekeeper for work on this machine
       Inside a running job (PRESSROOM_JOB is set) it is part of that job and does not wait.
 
   pressroom status [--json]       what is running, what waits and why, what is leased
+  pressroom lanes [--json]        every lane folder, its size, and which look like duplicates
   pressroom measure               this machine, measured now, as JSON
 
   pressroom lease add [--kind K] [--mode in-use|warm] [--ttl-hours N] [--pid P]
@@ -144,7 +150,7 @@ fn main() {
                 memory_gb: 2.0,
                 class: "batch".into(),
                 lane: None,
-                toolchain: "default".into(),
+                toolchain: None,
                 leases: Vec::new(),
                 lease_kind: "cache".into(),
                 holder: client::default_holder(),
@@ -159,7 +165,7 @@ fn main() {
                     "--memory-gb" => a.memory_gb = number(&name, &value),
                     "--class" => a.class = value,
                     "--lane" => a.lane = Some(value),
-                    "--toolchain" => a.toolchain = value,
+                    "--toolchain" => a.toolchain = Some(value),
                     "--lease" => a.leases.push(value),
                     "--lease-kind" => a.lease_kind = value,
                     "--holder" => a.holder = value,
@@ -188,6 +194,10 @@ fn main() {
         "status" => {
             let (options, _) = split(rest, &["--json"], &[]);
             client::status(&layout, !options.is_empty())
+        }
+        "lanes" => {
+            let (options, _) = split(rest, &["--json"], &[]);
+            client::lanes(&layout, !options.is_empty())
         }
         "measure" => client::measure(&layout),
         "leases" => {
