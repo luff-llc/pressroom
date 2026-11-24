@@ -97,6 +97,13 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     (out.status.success() && !text.is_empty()).then_some(text)
 }
 
+/// The work tree a folder is in (`git rev-parse --show-toplevel`), else the folder.
+pub fn work_tree(cwd: &Path) -> PathBuf {
+    git(cwd, &["rev-parse", "--show-toplevel"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cwd.to_path_buf())
+}
+
 /// The last part of a remote's address: `git@host:owner/colophon.git`,
 /// `https://host/owner/colophon` and `/home/someone/colophon` are all `colophon`.
 fn name_of_remote(url: &str) -> Option<String> {
