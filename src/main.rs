@@ -10,6 +10,7 @@ mod lane;
 mod lease;
 mod machine;
 mod place;
+mod prune;
 mod recipe;
 
 use machine::Layout;
@@ -46,6 +47,11 @@ pressroom: the gatekeeper for work on this machine
   pressroom status [--json]       what is running, what waits and why, what is leased
   pressroom lanes [--json]        every lane folder, its size, and which look like duplicates
   pressroom measure               this machine, measured now, as JSON
+  pressroom prune [--lane REPO[/TOOLCHAIN]] [--origin PATH]... [--budget-gb N] [--apply] [--json]
+      Remove builds a lane no longer needs (rules 32 to 35): those of work trees that are
+      gone or given up with --origin; and, over the budget (lane_budget_gb, or --budget-gb),
+      older builds, then the builds of the least recently used work trees. Only free slots,
+      each held while it is pruned. A dry run, reading only, unless --apply.
 
   pressroom lease add [--kind K] [--mode in-use|warm] [--ttl-hours N] [--pid P]
                       [--holder WHO] PATH...
@@ -296,6 +302,41 @@ fn main() {
                 }
             }
             client::delete_begin(&layout, &holder, ttl, path)
+        }
+        "prune" => {
+            let (options, extra) = split(
+                rest,
+                &["--apply", "--json"],
+                &["--lane", "--origin", "--budget-gb", "--holder"],
+            );
+            if !extra.is_empty() {
+                usage("prune takes only options");
+            }
+            let (mut only, mut origins, mut budget, mut apply, mut as_json) =
+                (None, Vec::new(), None, false, false);
+            let mut holder = client::default_holder();
+            for (name, value) in options {
+                match name.as_str() {
+                    "--apply" => apply = true,
+                    "--json" => as_json = true,
+                    "--lane" => only = Some(value),
+                    "--origin" => origins.push(lease::normalise(
+                        std::path::Path::new(&value),
+                        &std::env::current_dir().unwrap_or_else(|_| "/".into()),
+                    )),
+                    "--budget-gb" => budget = Some(number(&name, &value)),
+                    _ => holder = value,
+                }
+            }
+            client::prune(
+                &layout,
+                only.as_deref(),
+                &origins,
+                budget,
+                apply,
+                as_json,
+                &holder,
+            )
         }
         "delete-end" => match rest.first() {
             Some(id) => client::release(&layout, "delete-end", id),

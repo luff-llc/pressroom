@@ -8,6 +8,7 @@ use crate::json::{self, n, n64, obj, s, strs, Value};
 use crate::lane;
 use crate::lease::{self, DeleteRules, Store, Verdict};
 use crate::machine::{self, now, Layout};
+use crate::prune;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -308,6 +309,22 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
         bus_env = cap::user_bus_env();
     }
 
+    // Rules 32 and 35: say which work tree used the slot, and keep the lane in budget
+    // before the build adds to it. The job holds the slot, so nothing else is in it.
+    let budget = admitted
+        .num("laneBudgetGb")
+        .filter(|g| g.is_finite() && *g > 0.0)
+        .map(|g| (g * GB as f64) as u64);
+    let tree = lease::normalise(&lane::work_tree(&cwd), Path::new("/"));
+    if let Some(slot) = lane.as_deref().map(Path::new) {
+        prune::record_use(slot, &tree, now());
+        if let Some(budget) = budget {
+            if let Some(line) = prune_for_job(slot, budget, &tree) {
+                eprintln!("pressroom: {line}");
+            }
+        }
+    }
+
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
     if let Some((k, v)) = bus_env {
@@ -344,7 +361,11 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
                 watch(&mut stream, child, means, granted, cap_memory, &unit, outer);
             // A command ended by a signal reports 128 plus the signal, as a shell does.
             let code = status
-                .and_then(|status| status.code().or_else(|| status.signal().map(|sig| 128 + sig)))
+                .and_then(|status| {
+                    status
+                        .code()
+                        .or_else(|| status.signal().map(|sig| 128 + sig))
+                })
                 .unwrap_or(1);
             (code, true, held_secs, held_by)
         }
@@ -360,6 +381,10 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
         .filter(|p| started && !Path::new(p).exists())
         .cloned()
         .collect();
+    if let (Some(slot), Some(_)) = (lane.as_deref().map(Path::new), budget) {
+        // For the next job in another slot of this lane (rule 35).
+        prune::write_size(slot, prune::size_on_disk(slot));
+    }
     finish_job(&mut stream, exit, &missing, held_secs, held_by);
     if !missing.is_empty() {
         eprintln!(
@@ -375,6 +400,313 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
         }
     }
     exit
+}
+
+fn gb(bytes: u64) -> f64 {
+    (bytes as f64 / GB as f64 * 10.0).round() / 10.0
+}
+
+/// The last measured size of a slot, else its size now.
+fn slot_size(slot: &Path) -> u64 {
+    prune::read_size(slot).unwrap_or_else(|| prune::size_on_disk(slot))
+}
+
+/// Rule 35: a job given a slot of a lane over its budget prunes that slot first. Returns
+/// the one line to tell the job, if anything was done or could not be.
+fn prune_for_job(slot: &Path, budget: u64, tree: &Path) -> Option<String> {
+    let own_size = prune::size_on_disk(slot);
+    let others: Vec<prune::Slot> = slot
+        .parent()
+        .map(prune::slots)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p != slot)
+        .map(|p| prune::Slot {
+            bytes: slot_size(&p),
+            path: p,
+            ..prune::Slot::default()
+        })
+        .collect();
+    let total = own_size + others.iter().map(|s| s.bytes).sum::<u64>();
+    if total <= budget {
+        prune::write_size(slot, own_size);
+        return None;
+    }
+    let own = prune::scan(slot, &prune::read_known(slot));
+    let mut all = vec![own];
+    all.extend(others);
+    let mut prunable = vec![false; all.len()];
+    prunable[0] = true;
+    let ask = prune::Ask {
+        budget: Some(budget),
+        protect: Some(tree),
+        given_up: &[],
+        gone: &prune::is_gone,
+    };
+    let picks = prune::plan(&all, &prunable, &ask);
+    let mut freed = 0;
+    let mut removed = std::collections::HashSet::new();
+    for pick in &picks {
+        if prune::remove(&pick.set, &|| true).is_ok() {
+            freed += pick.set.bytes;
+            removed.insert(pick.set.name.clone());
+        }
+    }
+    let kept: Vec<prune::Set> = all[0]
+        .sets
+        .iter()
+        .filter(|s| !removed.contains(&s.name))
+        .cloned()
+        .collect();
+    prune::write_known(slot, &kept);
+    let now_total = total.saturating_sub(freed);
+    prune::write_size(slot, own_size.saturating_sub(freed));
+    let name = slot_name(slot);
+    Some(if now_total > budget {
+        format!(
+            "lane {name}: pruned {} GB of builds from other work trees; the lane still holds {} GB \
+             of its {} GB budget, the rest in slots in use",
+            gb(freed),
+            gb(now_total),
+            gb(budget)
+        )
+    } else {
+        format!(
+            "lane {name}: pruned {} GB of older builds and builds of other work trees (budget {} GB)",
+            gb(freed),
+            gb(budget)
+        )
+    })
+}
+
+/// `colophon/rust-1.99.1/0` for a slot.
+fn slot_name(slot: &Path) -> String {
+    let parts: Vec<String> = slot
+        .components()
+        .rev()
+        .take(3)
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    parts.into_iter().rev().collect::<Vec<_>>().join("/")
+}
+
+/// `pressroom prune`: rules 33 and 34. A dry run unless `apply`.
+pub fn prune(
+    layout: &Layout,
+    only: Option<&str>,
+    given_up: &[PathBuf],
+    budget_gb: Option<f64>,
+    apply: bool,
+    as_json: bool,
+    holder: &str,
+) -> i32 {
+    let config = match machine::load_config(layout, 0) {
+        Ok(config) => config,
+        Err(why) => {
+            eprintln!("pressroom: {why}");
+            return 1;
+        }
+    };
+    let budget = budget_gb
+        .map(|g| (g * GB as f64) as u64)
+        .or(config.lane_budget);
+    let store = Store::new(layout.leases());
+    let live = store.live(now());
+    let mut rows = Vec::new();
+    let mut freed_all = 0;
+    // A slot's size once what was planned in it has gone, for the slots planned after it.
+    let mut after: std::collections::HashMap<PathBuf, u64> = std::collections::HashMap::new();
+    for folder in lane::folders(&layout.lanes()) {
+        let name = format!("{}/{}", folder.repo, folder.toolchain);
+        if only.is_some_and(|o| o != name && o != folder.repo) {
+            continue;
+        }
+        let paths = prune::slots(&folder.path);
+        for (k, path) in paths.iter().enumerate() {
+            let normal = lease::normalise(path, Path::new("/"));
+            let held_by = live
+                .iter()
+                .find(|l| l.covers(&normal))
+                .map(|l| format!("{} ({})", l.holder, l.kind));
+            let mut hold = None;
+            if apply {
+                let request = obj(vec![
+                    ("op", s("prune-begin")),
+                    ("holder", s(holder)),
+                    ("pid", n(std::process::id())),
+                    ("paths", strs(&[normal.to_string_lossy().to_string()])),
+                ]);
+                match ask(layout, &request) {
+                    Ok(reply) => hold = reply.str("id").map(str::to_string),
+                    Err(why) => {
+                        if !as_json {
+                            println!("{}  skipped: {why}", slot_name(path));
+                        }
+                        continue;
+                    }
+                }
+            }
+            // The slot being pruned is read in full; the others only by size.
+            let own = prune::scan(path, &prune::read_known(path));
+            let mut all = vec![own];
+            all.extend(
+                paths
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != k)
+                    .map(|(_, p)| prune::Slot {
+                        bytes: after.get(p).copied().unwrap_or_else(|| slot_size(p)),
+                        path: p.clone(),
+                        ..prune::Slot::default()
+                    }),
+            );
+            let mut prunable = vec![false; all.len()];
+            prunable[0] = true;
+            let ask_plan = prune::Ask {
+                budget,
+                protect: None,
+                given_up,
+                gone: &prune::is_gone,
+            };
+            let picks = prune::plan(&all, &prunable, &ask_plan);
+            let mut freed = 0;
+            let mut failed = None;
+            if let Some(id) = &hold {
+                let held = || store.get(id).is_some();
+                let mut removed = std::collections::HashSet::new();
+                for pick in &picks {
+                    match prune::remove(&pick.set, &held) {
+                        Ok(()) => {
+                            freed += pick.set.bytes;
+                            removed.insert(pick.set.name.clone());
+                        }
+                        Err(why) => {
+                            failed = Some(why);
+                            break;
+                        }
+                    }
+                }
+                let kept: Vec<prune::Set> = all[0]
+                    .sets
+                    .iter()
+                    .filter(|s| !removed.contains(&s.name))
+                    .cloned()
+                    .collect();
+                prune::write_known(path, &kept);
+                prune::write_size(path, all[0].bytes.saturating_sub(freed));
+                let _ = ask(layout, &obj(vec![("op", s("prune-end")), ("id", s(id))]));
+            } else {
+                freed = picks.iter().map(|p| p.set.bytes).sum();
+            }
+            freed_all += freed;
+            after.insert(path.clone(), all[0].bytes.saturating_sub(freed));
+            // By reason and origin, largest first.
+            let mut groups: Vec<(&'static str, String, u64, usize)> = Vec::new();
+            for pick in &picks {
+                let origin = pick
+                    .set
+                    .origin
+                    .as_ref()
+                    .map(|o| o.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                match groups
+                    .iter_mut()
+                    .find(|g| g.0 == pick.why.name() && g.1 == origin)
+                {
+                    Some(g) => {
+                        g.2 += pick.set.bytes;
+                        g.3 += 1;
+                    }
+                    None => groups.push((pick.why.name(), origin, pick.set.bytes, 1)),
+                }
+            }
+            groups.sort_by_key(|g| std::cmp::Reverse(g.2));
+            let unread: u64 = all[0]
+                .sets
+                .iter()
+                .filter(|s| s.origin.is_none())
+                .map(|s| s.bytes)
+                .sum();
+            if as_json {
+                rows.push(obj(vec![
+                    ("slot", s(path.to_string_lossy())),
+                    ("lane", s(&name)),
+                    ("sizeGb", n(gb(all[0].bytes))),
+                    ("heldBy", held_by.clone().map_or(Value::Null, s)),
+                    ("noOriginGb", n(gb(unread))),
+                    (
+                        if hold.is_some() {
+                            "freedGb"
+                        } else {
+                            "wouldFreeGb"
+                        },
+                        n(gb(freed)),
+                    ),
+                    ("error", failed.clone().map_or(Value::Null, s)),
+                    (
+                        "picks",
+                        Value::Arr(
+                            groups
+                                .iter()
+                                .map(|(why, origin, bytes, sets)| {
+                                    obj(vec![
+                                        ("why", s(*why)),
+                                        ("origin", s(origin)),
+                                        ("gb", n(gb(*bytes))),
+                                        ("sets", n(*sets as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]));
+            } else {
+                let held = held_by
+                    .as_ref()
+                    .filter(|_| !apply)
+                    .map(|h| format!("; held now by {h}"))
+                    .unwrap_or_default();
+                println!(
+                    "{}  {} GB: {} {} GB{held}",
+                    slot_name(path),
+                    gb(all[0].bytes),
+                    if hold.is_some() {
+                        "freed"
+                    } else {
+                        "would free"
+                    },
+                    gb(freed)
+                );
+                for (why, origin, bytes, sets) in &groups {
+                    let origin = if origin.is_empty() {
+                        "(no origin)"
+                    } else {
+                        origin
+                    };
+                    println!(
+                        "  {:>6.1} GB  {why:<6}  {sets:>4} sets  {origin}",
+                        gb(*bytes)
+                    );
+                }
+                if let Some(why) = &failed {
+                    println!("  stopped: {why}");
+                }
+            }
+        }
+    }
+    if as_json {
+        println!("{}", json::write(&Value::Arr(rows)));
+    } else {
+        let budget = budget.map_or("no budget".to_string(), |b| {
+            format!("budget {} GB a lane", gb(b))
+        });
+        println!(
+            "{} {} GB in all ({budget})",
+            if apply { "freed" } else { "would free" },
+            gb(freed_all)
+        );
+    }
+    0
 }
 
 /// Tell the daemon how the job ended. Returns the exit code, for the early returns.
@@ -439,11 +771,25 @@ fn send_targets(
         ("pgid", n(pid)),
         (
             "groups",
-            Value::Arr(targets.groups.iter().take(cap::MAX_REPORTED).map(|&g| n(g)).collect()),
+            Value::Arr(
+                targets
+                    .groups
+                    .iter()
+                    .take(cap::MAX_REPORTED)
+                    .map(|&g| n(g))
+                    .collect(),
+            ),
         ),
         (
             "pids",
-            Value::Arr(targets.pids.iter().take(cap::MAX_REPORTED).map(|&p| n(p)).collect()),
+            Value::Arr(
+                targets
+                    .pids
+                    .iter()
+                    .take(cap::MAX_REPORTED)
+                    .map(|&p| n(p))
+                    .collect(),
+            ),
         ),
     ];
     if let Some(used) = used {
@@ -451,7 +797,10 @@ fn send_targets(
         fields.push(("heldSecs", n((used.held_secs * 10.0).round() / 10.0)));
         if let (Some(threads), Some(memory)) = (used.threads, used.memory) {
             fields.push(("threads", n((threads * 100.0).round() / 100.0)));
-            fields.push(("memoryGb", n((memory as f64 / GB as f64 * 100.0).round() / 100.0)));
+            fields.push((
+                "memoryGb",
+                n((memory as f64 / GB as f64 * 100.0).round() / 100.0),
+            ));
         }
     }
     send_line(stream, &obj(fields));

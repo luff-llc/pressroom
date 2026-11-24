@@ -364,8 +364,12 @@ fn handle(shared: &Arc<Shared>, stream: UnixStream) -> Result<(), String> {
             let reply = delete_begin(shared, &request);
             reply_to(&mut stream, reply)
         }
-        Some("delete-end") => {
+        Some("delete-end") | Some("prune-end") => {
             let reply = release(shared, &request);
+            reply_to(&mut stream, reply)
+        }
+        Some("prune-begin") => {
+            let reply = prune_begin(shared, &request);
             reply_to(&mut stream, reply)
         }
         Some("person-says") => {
@@ -497,7 +501,7 @@ fn run(
         }
         let leased = paths(request, "leases")?;
         let kind = request.str("leaseKind").unwrap_or("cache").to_string();
-        if kind == "delete" || !lease::KINDS.contains(&kind.as_str()) {
+        if kind == "delete" || kind == "prune" || !lease::KINDS.contains(&kind.as_str()) {
             return Err("unknown lease kind".to_string());
         }
         let device = match request.get("device") {
@@ -510,7 +514,9 @@ fn run(
             Some(Value::Str(job)) if !job.is_empty() && job.len() <= 64 => Some(job.clone()),
             _ => return Err("within must name a job".into()),
         };
-        Ok((holder, label, class, threads, memory, lane, leased, kind, device, within))
+        Ok((
+            holder, label, class, threads, memory, lane, leased, kind, device, within,
+        ))
     })();
     let deny = |stream: &mut UnixStream, holder: &str, reason: String| {
         shared.event(vec![
@@ -520,10 +526,11 @@ fn run(
         ]);
         refuse(stream, reason)
     };
-    let (holder, label, class, threads, memory, lane, leased, lease_kind, device, within) = match parsed {
-        Ok(parsed) => parsed,
-        Err(reason) => return deny(stream, request.str("holder").unwrap_or("unknown"), reason),
-    };
+    let (holder, label, class, threads, memory, lane, leased, lease_kind, device, within) =
+        match parsed {
+            Ok(parsed) => parsed,
+            Err(reason) => return deny(stream, request.str("holder").unwrap_or("unknown"), reason),
+        };
     let pid = pid_of(request);
     let lane_base = lane.as_ref().map(|(repo, toolchain)| {
         lease::normalise(
@@ -702,16 +709,19 @@ fn run(
     };
     let (job_id, granted, lane_path, lease_ids, within) = admitted;
     shared.changed.notify_all();
-    let (cap, cap_memory) = {
+    let (cap, cap_memory, lane_budget) = {
         let state = shared.lock();
-        let offer =
-            admit::budget(&state.config.limits, &state.measured, Said::Nothing).memory;
+        let offer = admit::budget(&state.config.limits, &state.measured, Said::Nothing).memory;
         let cap_memory = if state.config.cap_memory_at_offer {
             offer
         } else {
             memory
         };
-        (state.config.cap.name(), cap_memory)
+        (
+            state.config.cap.name(),
+            cap_memory,
+            state.config.lane_budget,
+        )
     };
     shared.event(vec![
         ("event", s("started")),
@@ -738,6 +748,10 @@ fn run(
             ("cap", s(cap)),
             ("capMemoryGb", n(cap_memory as f64 / GB as f64)),
             ("within", within.as_ref().map_or(Value::Null, s)),
+            (
+                "laneBudgetGb",
+                lane_budget.map_or(Value::Null, |b| n(b as f64 / GB as f64)),
+            ),
         ]),
     );
 
@@ -1001,7 +1015,7 @@ fn start(
 fn add_lease(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
     let holder = text(request, "holder", "unknown", 128)?;
     let kind = request.str("kind").unwrap_or("cache").to_string();
-    if kind == "delete" || !lease::KINDS.contains(&kind.as_str()) {
+    if kind == "delete" || kind == "prune" || !lease::KINDS.contains(&kind.as_str()) {
         return Err(format!("kind is one of: {}", lease::KINDS[..6].join(", ")));
     }
     let mode = match request.str("mode").unwrap_or("in-use") {
@@ -1103,6 +1117,59 @@ fn delete_begin(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> 
         id: id.clone(),
         holder,
         kind: "delete".into(),
+        mode: "in-use".into(),
+        paths: vec![path.to_string_lossy().to_string()],
+        created: at,
+        expires: at + ttl,
+        pid: pid_of(request),
+    })?;
+    Ok(obj(vec![
+        ("ok", Value::Bool(true)),
+        ("id", s(id)),
+        ("expires", n64(at + ttl)),
+    ]))
+}
+
+/// Hold one lane slot so it can be pruned (rule 34): a free slot only, under the lock
+/// admission gives slots out under, so no job is given it while the lease stands.
+fn prune_begin(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
+    let holder = text(request, "holder", "unknown", 128)?;
+    let target = paths(request, "paths")?;
+    let [path] = target.as_slice() else {
+        return Err("name one slot".into());
+    };
+    let ttl = request.u64("ttlSecs").unwrap_or(3600).clamp(60, 6 * 3600);
+    let lanes = lease::normalise(&shared.layout.lanes(), Path::new("/"));
+    let inside = path
+        .strip_prefix(&lanes)
+        .ok()
+        .map(|rest| rest.components().count());
+    if inside != Some(3)
+        || !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.parse::<u32>().is_ok())
+    {
+        return Err("not a lane slot (lanes/<repo>/<toolchain>/<n>)".into());
+    }
+    let mut state = shared.lock();
+    let at = now();
+    let (_, unreadable) = shared.store.all();
+    if let Some(file) = unreadable.first() {
+        return Err(format!("lease file {file} cannot be read"));
+    }
+    if let Some(job) = state.running.iter().find(|j| j.lane.as_ref() == Some(path)) {
+        return Err(format!("in use by {} ({})", job.holder, job.label));
+    }
+    if let Some(lease) = shared.store.blockers(path, at, None).first() {
+        return Err(format!("held by {} ({})", lease.holder, lease.kind));
+    }
+    state.seq += 1;
+    let id = format!("p-{at}-{}", state.seq);
+    shared.store.put(&Lease {
+        id: id.clone(),
+        holder,
+        kind: "prune".into(),
         mode: "in-use".into(),
         paths: vec![path.to_string_lossy().to_string()],
         created: at,
@@ -1218,14 +1285,19 @@ fn status(shared: &Arc<Shared>) -> Value {
                 ("forSecs", n64(at.saturating_sub(j.started))),
                 (
                     "useThreads",
-                    j.used.map_or(Value::Null, |u| n((u.0 * 10.0).round() / 10.0)),
+                    j.used
+                        .map_or(Value::Null, |u| n((u.0 * 10.0).round() / 10.0)),
                 ),
                 (
                     "useMemoryGb",
-                    j.used
-                        .map_or(Value::Null, |u| n((u.1 as f64 / GB as f64 * 10.0).round() / 10.0)),
+                    j.used.map_or(Value::Null, |u| {
+                        n((u.1 as f64 / GB as f64 * 10.0).round() / 10.0)
+                    }),
                 ),
-                ("over", Value::Bool(admit::over(j.threads, j.memory, j.used))),
+                (
+                    "over",
+                    Value::Bool(admit::over(j.threads, j.memory, j.used)),
+                ),
                 ("held", Value::Bool(j.held)),
                 ("heldSecs", n64(j.held_secs.round() as u64)),
                 ("means", j.means.as_ref().map_or(Value::Null, s)),

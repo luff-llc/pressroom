@@ -64,6 +64,8 @@ pub struct Config {
     pub cap: Cap,
     /// Hold memory at the offer rather than the grant (rule 23, `cap_memory`).
     pub cap_memory_at_offer: bool,
+    /// The most one lane's slots may hold together, in bytes (rules 33 and 35).
+    pub lane_budget: Option<u64>,
 }
 
 /// The `cap` setting (rule 23).
@@ -142,6 +144,7 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
         galley: None,
         cap: Cap::Hold,
         cap_memory_at_offer: true,
+        lane_budget: None,
     };
     let (mut origin, mut credential, mut sender) = (None, None, None);
     let path = layout.config();
@@ -228,6 +231,14 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
                     .ok_or_else(|| bad("device_slots is a whole number, 0 to 64"))?
                     as u32
             }
+            "lane_budget_gb" => {
+                config.lane_budget = Some(
+                    (number()
+                        .filter(|n| *n > 0.0)
+                        .ok_or_else(|| bad("lane_budget_gb is a number of GB above 0"))?
+                        * GB as f64) as u64,
+                )
+            }
             "managed" => {
                 let dir = Path::new(value);
                 if !dir.is_absolute() || dir.parent().is_none() {
@@ -238,15 +249,21 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
                     .push(crate::lease::normalise(dir, Path::new("/")));
             }
             "galley" => {
-                origin = Some(galley_origin(value).ok_or_else(|| {
-                    bad("galley is https:// and a host, with nothing after it")
-                })?)
+                origin =
+                    Some(galley_origin(value).ok_or_else(|| {
+                        bad("galley is https:// and a host, with nothing after it")
+                    })?)
             }
             "galley_credential" | "galley_sender" => {
                 let file = Path::new(value);
-                if !file.is_absolute() || file.components().any(|c| {
-                    matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)
-                }) {
+                if !file.is_absolute()
+                    || file.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir | std::path::Component::CurDir
+                        )
+                    })
+                {
                     return Err(bad("expected an absolute path"));
                 }
                 if key == "galley_credential" {
@@ -267,9 +284,9 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
         }),
         _ => {
             return Err(format!(
-                "{}: galley, galley_credential and galley_sender go together; set all three or none",
-                path.display()
-            ))
+            "{}: galley, galley_credential and galley_sender go together; set all three or none",
+            path.display()
+        ))
         }
     };
     Ok(config)
@@ -509,7 +526,12 @@ pub fn tool_dirs(path: Option<&str>, home: Option<&Path>) -> Vec<PathBuf> {
     more.push(PathBuf::from("/opt/homebrew/bin"));
     more.push(PathBuf::from("/usr/local/bin"));
     if let Some(home) = home {
-        for sub in [".local/bin", ".cargo/bin", ".local/share/mise/shims", ".bun/bin"] {
+        for sub in [
+            ".local/bin",
+            ".cargo/bin",
+            ".local/share/mise/shims",
+            ".bun/bin",
+        ] {
             more.push(home.join(sub));
         }
         // Newest first: toolchain and node version folders sort by name.
@@ -619,10 +641,19 @@ mod tests {
         let usr_bin = Path::new("/usr/bin");
         assert_eq!(dirs.iter().filter(|d| d.as_path() == usr_bin).count(), 1);
         let cargo = dirs.iter().position(|d| d.ends_with(".cargo/bin")).unwrap();
-        let newest = dirs.iter().position(|d| d.ends_with("1.99.1-x/bin")).unwrap();
-        let older = dirs.iter().position(|d| d.ends_with("1.98.0-x/bin")).unwrap();
+        let newest = dirs
+            .iter()
+            .position(|d| d.ends_with("1.99.1-x/bin"))
+            .unwrap();
+        let older = dirs
+            .iter()
+            .position(|d| d.ends_with("1.98.0-x/bin"))
+            .unwrap();
         assert!(cargo < newest && newest < older, "{dirs:?}");
-        let v22 = dirs.iter().position(|d| d.ends_with("v22.1.0/bin")).unwrap();
+        let v22 = dirs
+            .iter()
+            .position(|d| d.ends_with("v22.1.0/bin"))
+            .unwrap();
         let v9 = dirs.iter().position(|d| d.ends_with("v9.0.0/bin")).unwrap();
         assert!(v22 < v9, "numbers compare as numbers: {dirs:?}");
         assert!(dirs.contains(&home.join(".local/share/mise/shims")));
@@ -700,7 +731,10 @@ mod tests {
         .unwrap();
         let g = load_config(&layout, GB).unwrap().galley.unwrap();
         assert_eq!(g.origin, "https://galley.example.test");
-        assert_eq!(g.sender, PathBuf::from("/opt/galley/bin/galley-machine-report"));
+        assert_eq!(
+            g.sender,
+            PathBuf::from("/opt/galley/bin/galley-machine-report")
+        );
         fs::write(
             layout.config(),
             "galley = http://127.0.0.1:8080\ngalley_credential = /a/b\ngalley_sender = /c/d\n",

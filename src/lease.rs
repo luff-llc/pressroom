@@ -9,7 +9,7 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 pub const VERSION: &str = "pressroom.lease/1";
-pub const KINDS: [&str; 7] = [
+pub const KINDS: [&str; 8] = [
     "cache",
     "worktree",
     "toolchain",
@@ -17,6 +17,8 @@ pub const KINDS: [&str; 7] = [
     "result",
     "scratch",
     "delete",
+    // Taken only from the daemon, on one lane slot (rule 34).
+    "prune",
 ];
 /// The longest a lease without a live process may run before it must be renewed.
 pub const MAX_TTL_SECS: u64 = 30 * 24 * 3600;

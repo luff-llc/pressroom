@@ -18,7 +18,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `sock` | The daemon's socket, mode 600 |
 | `daemon.pid` | The running daemon's process. One daemon per home; a second refuses to start and exits 1, or 0 with `--if-not-running` (for login agents, which must not retry). |
 | `leases/<id>.json` | One file per live lease |
-| `lanes/<repo>/<toolchain>/<n>/` | Cache lanes. `<repo>` and `<toolchain>` are canonical (rules 29 to 31). |
+| `lanes/<repo>/<toolchain>/<n>/` | Cache lanes. `<repo>` and `<toolchain>` are canonical (rules 29 to 31). Beside `target/`: `pressroom-uses.json`, `pressroom-origins.json`, `pressroom-size` (rules 32 to 35). |
 | `checkouts/`, `scratch/`, `results/` | Other managed folders |
 | `events.log` | One JSON line per job start, end, refusal and leased path found missing |
 
@@ -36,6 +36,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `grace_hours` | `24` | A path changed more recently than this is not removable |
 | `managed` | | A further folder a cleanup tool may touch. Repeatable. |
 | `cap` | `hold` | `hold`: a running job is held to its grant by the best means here (rule 23). `stop`: held by stopping, even where a scope would work. `measure`: its use is measured and charged (rule 24), not held. |
+| `lane_budget_gb` | | The most one lane's slots may hold together. Over it, older builds and those of the least recently used work trees are pruned (rules 32 to 35). Above 0. |
 | `cap_memory` | `offer` | The memory a job may not pass where memory can be held (rule 23): `offer`, all the memory offered, so the reserve is never taken; or `grant`, what the job asked for. |
 | `device_slots` | `1` | How many jobs that run an emulator or simulator (`--device`, rule 27) may run at once. `0` refuses them. |
 | `galley`, `galley_credential`, `galley_sender` | | Where and how to send the report to Galley. All three or none (`report-v1.md`). |
@@ -232,6 +233,57 @@ spelled the same lane three ways.
     a folder that looks like no other. Removing one is the person's call, through
     `delete-begin` like any other path.
 
+**Keeping lanes in bounds.** Added 2026-11-24, after one repository's lane held 65 GB in
+four slots and grew back within hours of being cleaned. Cargo keeps every build of a
+workspace crate it ever made, keyed by a hash that includes the folder it was built from,
+and removes none; so a lane shared by many worktrees keeps a copy of the workspace for
+each, and for each version of it, long after the worktree is gone.
+
+32. **What a slot holds.** A slot's build output is made of sets, each left by one build:
+    a Cargo unit (its `.fingerprint/<package>-<hash>` folder and every file in `deps`,
+    `examples` and `build` that carries the hash) or one `incremental/<crate>-<id>`
+    folder. A set's origin is the workspace folder it was built from, read from its own
+    files: the `.d` file names the sources relative to the workspace, and the compiled
+    output names them with the workspace in front. A set built from a registry or git
+    dependency, or whose origin cannot be read, or whose origin would be fewer than three
+    folders deep, has none, and is never pruned. Each `run` given a lane records in the
+    slot's `pressroom-uses.json` the work tree it ran in and when.
+33. **What pruning removes,** from a slot it holds (rule 34), whole sets only:
+    - every set whose origin no longer exists ("no such file"; any other error keeps it,
+      and so does an origin no folder of which, below the top level, exists: that is a
+      misreading, not a worktree that went),
+      or lies inside a folder given up with `prune --origin`, whatever the budget;
+    - while the lane's slots together hold more than `lane_budget_gb`: first older builds,
+      oldest first (a unit with the same origin, package, target, profile, features and
+      flags as a newer one in any slot; an incremental folder older than another of the
+      same crate and origin); then all the sets of one origin at a time, the least
+      recently used first (its latest use recorded in any slot, else its newest file),
+      never the origin of the job that asks. It stops once the lane is within budget.
+    Without `lane_budget_gb` only gone origins are pruned. The slot itself, and sets with
+    no origin, stay.
+34. **A slot is pruned only while held**: by the job it was given, before its command
+    starts (rule 35), or by `pressroom prune --apply`, which asks the daemon for a `prune`
+    lease on one free slot at a time (`prune-begin`, under the lock admission gives slots
+    out under) and skips a slot a job or lease holds. A slot with a `prune` lease is not
+    given out (rule 8); the next is. Before removing each path the tool checks its lease
+    still stands, and stops if not. The grace time (rule 16) does not apply inside a
+    lane: only build output goes, which the next build makes again.
+35. **The budget at admission.** With `lane_budget_gb` set, the daemon says so when it
+    admits a job with a lane (`laneBudgetGb`). If the lane's slots together are over
+    it, the job prunes its own slot by rule 33 before its command starts and says so in
+    one line: `pressroom: lane colophon/rust-1.99.1/0: pruned 6.2 GB of older builds and
+    builds of other work trees (budget 40 GB)`. Slots other than its own count at the
+    size last measured (`pressroom-size`, written by each job with a budget when it ends
+    and by each prune), and lose nothing: `prune` takes them when they are free. If the
+    lane is still over, the job runs anyway, and says so.
+
+`pressroom prune [--lane REPO[/TOOLCHAIN]] [--origin PATH]... [--budget-gb N] [--apply]
+[--json]` reads every slot and lists, by reason and origin, what would go and how many GB;
+it reads only, and needs no daemon, unless `--apply`. `--budget-gb` stands in for
+`lane_budget_gb`, to see what a budget would do. With `--json`, `[{"slot","lane","sizeGb",
+"heldBy","noOriginGb","wouldFreeGb" or "freedGb","error","picks":[{"why","origin","gb",
+"sets"}]}]`, `why` being `gone`, `older` or `unused`.
+
 ## Lease file
 
 ```json
@@ -244,7 +296,7 @@ spelled the same lane three ways.
 |---|---|
 | `id` | Letters, digits, `-`, `_`. The file is `<id>.json`. |
 | `holder` | Who holds it. A label in this version, not a verified identity. |
-| `kind` | `cache`, `worktree`, `toolchain`, `registry`, `result`, `scratch`, or `delete` |
+| `kind` | `cache`, `worktree`, `toolchain`, `registry`, `result`, `scratch`, `delete`, or `prune` (rule 34) |
 | `mode` | `in-use` or `warm` |
 | `paths` | Absolute, no `.` or `..`, symbolic links resolved |
 | `created`, `expires` | Unix seconds |

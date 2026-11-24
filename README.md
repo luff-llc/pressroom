@@ -45,6 +45,15 @@ lane), and a plain `cargo` command gets it without `--lane`. `run` says so in on
 it changes what it was given. Lanes made under older spellings are left alone;
 `pressroom status` names them and `pressroom lanes` shows their sizes. Rules 29 to 31.
 
+Cargo never removes a build from a target folder, and its hash includes the folder it was
+built from, so a lane shared by many worktrees fills with copies of the workspace.
+`pressroom prune` traces every build in a lane back to the worktree it came from and
+removes those whose worktree is gone; with `lane_budget_gb` in `machine.conf`, a lane over
+budget also loses older builds, then the builds of the worktrees used least recently, and a
+job given a slot of such a lane prunes that slot before it starts. Only slots no job holds
+are touched. `pressroom prune --budget-gb 40` shows what a budget would free, reading only.
+Rules 32 to 35.
+
 The job is held to the threads it was given, whatever it starts: on Linux in a systemd
 scope with a processor quota, on macOS by stopping and continuing it when it runs ahead
 of its grant. `status` shows what each job really uses against what it was given. A
