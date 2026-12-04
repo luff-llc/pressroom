@@ -58,7 +58,14 @@ impl Machine {
         let mut c = Command::new(BIN);
         c.args(args)
             .env("PRESSROOM_HOME", &self.home)
-            .env("PRESSROOM_HOLDER", "agent:test");
+            .env("PRESSROOM_HOLDER", "agent:test")
+            // These tests may themselves run as a pressroom job; theirs are not part of it.
+            .env_remove("PRESSROOM_JOB")
+            // Outside any repository and toolchain, unless a test puts it in one (rule 29).
+            .current_dir(&self.home)
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("PRESSROOM_LANE");
         c
     }
     fn cmd(&self, args: &[&str]) -> Output {
@@ -577,7 +584,11 @@ fn waiting_work_rejoins_the_line_when_the_daemon_is_replaced() {
     let out = behind.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "ran");
-    assert!(text(&out.stderr).contains("rejoining"), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("rejoining"),
+        "{}",
+        text(&out.stderr)
+    );
     // The one that was running was not disturbed.
     assert!(holding.wait().unwrap().success());
 }
@@ -790,7 +801,11 @@ fn wait_file(path: &Path, test: impl Fn(&str) -> bool) -> String {
         if test(&found) {
             return found;
         }
-        assert!(Instant::now() < until, "never saw what was wanted in {}:\n{found}", path.display());
+        assert!(
+            Instant::now() < until,
+            "never saw what was wanted in {}:\n{found}",
+            path.display()
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -801,25 +816,64 @@ fn the_report_goes_out_through_the_sender_on_a_timer() {
     let out = m.home.join("out");
     // A job is running and a lease is held while a report is made.
     let mut job = m
-        .command(&["run", "--threads", "1", "--lane", "demo", "--label", "cargo test", "--", "sleep", "5"])
+        .command(&[
+            "run",
+            "--threads",
+            "1",
+            "--lane",
+            "demo",
+            "--label",
+            "cargo test",
+            "--",
+            "sleep",
+            "5",
+        ])
         .spawn()
         .unwrap();
     let report = wait_file(&out.join("report"), |r| r.contains("cargo test"));
     let _ = job.wait();
 
-    assert!(report.starts_with("{\"v\":\"pressroom.report/1\""), "{report}");
+    assert!(
+        report.starts_with("{\"v\":\"pressroom.report/1\""),
+        "{report}"
+    );
     for field in [
-        "\"measuredAt\":", "\"name\":", "\"kind\":\"worker\"", "\"os\":", "\"arch\":",
-        "\"threads\":", "\"memoryBytes\":", "\"offeredThreads\":", "\"offeredMemoryBytes\":",
-        "\"usedThreads\":1", "\"usedMemoryBytes\":", "\"personPresent\":false",
-        "\"loadHundredths\":0", "\"outsideThreads\":0", "\"diskFreeBytes\":", "\"diskFloorBytes\":0",
-        "\"toolchains\":[", "\"holder\":\"agent:test\"", "\"class\":\"batch\"", "\"forSecs\":",
-        "\"waiting\":[]", "\"kind\":\"cache\"", "\"mode\":\"in-use\"", "\"unreadableLeases\":0",
+        "\"measuredAt\":",
+        "\"name\":",
+        "\"kind\":\"worker\"",
+        "\"os\":",
+        "\"arch\":",
+        "\"threads\":",
+        "\"memoryBytes\":",
+        "\"offeredThreads\":",
+        "\"offeredMemoryBytes\":",
+        "\"usedThreads\":1",
+        "\"usedMemoryBytes\":",
+        "\"personPresent\":false",
+        "\"loadHundredths\":0",
+        "\"outsideThreads\":0",
+        "\"diskFreeBytes\":",
+        "\"diskFloorBytes\":0",
+        "\"toolchains\":[",
+        "\"holder\":\"agent:test\"",
+        "\"class\":\"batch\"",
+        "\"forSecs\":",
+        "\"waiting\":[]",
+        "\"kind\":\"cache\"",
+        "\"mode\":\"in-use\"",
+        "\"unreadableLeases\":0",
     ] {
         assert!(report.contains(field), "{field} missing from {report}");
     }
     // Whole numbers only, and nothing the contract leaves out.
-    for absent in ["\"pid\"", "\"lane\"", "\"managed\"", "\"lanePath\"", "\"load1\"", "Gb\""] {
+    for absent in [
+        "\"pid\"",
+        "\"lane\"",
+        "\"managed\"",
+        "\"lanePath\"",
+        "\"load1\"",
+        "Gb\"",
+    ] {
         assert!(!report.contains(absent), "{absent} in {report}");
     }
     assert!(
@@ -834,22 +888,34 @@ fn the_report_goes_out_through_the_sender_on_a_timer() {
     let args = fs::read_to_string(out.join("args")).unwrap();
     assert_eq!(
         args.trim(),
-        format!("--origin https://galley.example.test --identity {}", m.home.join("identity.json").display())
+        format!(
+            "--origin https://galley.example.test --identity {}",
+            m.home.join("identity.json").display()
+        )
     );
     let env = fs::read_to_string(out.join("env")).unwrap();
     assert!(!env.contains("must-not-reach-the-sender"), "{env}");
     assert!(!env.contains("PRESSROOM_HOME"), "{env}");
     for line in env.lines() {
         let key = line.split('=').next().unwrap();
-        assert!(["PATH", "HOME", "PWD", "SHLVL", "_", "OLDPWD"].contains(&key), "{line}");
+        assert!(
+            ["PATH", "HOME", "PWD", "SHLVL", "_", "OLDPWD"].contains(&key),
+            "{line}"
+        );
     }
 
     // On a timer: more reports follow without anything asking.
     let count = |m: &Machine| -> u32 {
-        fs::read_to_string(m.home.join("out/count")).unwrap_or_default().trim().parse().unwrap_or(0)
+        fs::read_to_string(m.home.join("out/count"))
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or(0)
     };
     let seen = count(&m);
-    wait_file(&out.join("count"), |c| c.trim().parse::<u32>().unwrap_or(0) >= seen + 2);
+    wait_file(&out.join("count"), |c| {
+        c.trim().parse::<u32>().unwrap_or(0) >= seen + 2
+    });
 }
 
 #[test]
@@ -858,12 +924,24 @@ fn a_refused_report_is_written_once_and_the_machine_carries_on() {
     let out = m.home.join("out");
     wait_file(&out.join("count"), |c| !c.trim().is_empty());
     fs::write(out.join("exit"), "1").unwrap();
-    let start = fs::read_to_string(out.join("count")).unwrap().trim().parse::<u32>().unwrap();
-    wait_file(&out.join("count"), |c| c.trim().parse::<u32>().unwrap_or(0) >= start + 3);
+    let start = fs::read_to_string(out.join("count"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    wait_file(&out.join("count"), |c| {
+        c.trim().parse::<u32>().unwrap_or(0) >= start + 3
+    });
     let events = fs::read_to_string(m.home.join("events.log")).unwrap();
-    let failed: Vec<&str> = events.lines().filter(|l| l.contains("report_failed")).collect();
+    let failed: Vec<&str> = events
+        .lines()
+        .filter(|l| l.contains("report_failed"))
+        .collect();
     assert_eq!(failed.len(), 1, "{events}");
-    assert!(failed[0].contains("\"exit\":1") && failed[0].contains("authorization_denied"), "{events}");
+    assert!(
+        failed[0].contains("\"exit\":1") && failed[0].contains("authorization_denied"),
+        "{events}"
+    );
     // Work is still admitted while reports fail.
     assert!(m.cmd(&["run", "--", "true"]).status.success());
     // Back to accepted: one line says so.
@@ -884,14 +962,22 @@ fn without_galley_settings_nothing_is_sent_and_half_set_ones_stop_the_daemon() {
     let home = PathBuf::from(format!("/tmp/pr-{}-half", std::process::id()));
     let _ = fs::remove_dir_all(&home);
     fs::create_dir_all(&home).unwrap();
-    fs::write(home.join("machine.conf"), "galley = https://galley.example.test\n").unwrap();
+    fs::write(
+        home.join("machine.conf"),
+        "galley = https://galley.example.test\n",
+    )
+    .unwrap();
     let out = Command::new(BIN)
         .arg("daemon")
         .env("PRESSROOM_HOME", &home)
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(text(&out.stderr).contains("set all three or none"), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("set all three or none"),
+        "{}",
+        text(&out.stderr)
+    );
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -900,7 +986,11 @@ fn a_slow_or_stuck_sender_neither_holds_the_daemon_nor_moves_the_timetable() {
     let m = Machine::start_with("slow", galley_conf);
     let out = m.home.join("out");
     let count = || -> u32 {
-        fs::read_to_string(out.join("count")).unwrap_or_default().trim().parse().unwrap_or(0)
+        fs::read_to_string(out.join("count"))
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or(0)
     };
     wait_file(&out.join("count"), |c| !c.trim().is_empty());
     // A send that takes 0.6 s of each 1 s tick: still one report a tick, not one every 1.6 s.
@@ -913,7 +1003,9 @@ fn a_slow_or_stuck_sender_neither_holds_the_daemon_nor_moves_the_timetable() {
 
     // A sender that never finishes is killed at its deadline and recorded once; work goes on.
     fs::write(out.join("slow"), "30").unwrap();
-    let events = wait_file(&m.home.join("events.log"), |e| e.contains("did not finish in time"));
+    let events = wait_file(&m.home.join("events.log"), |e| {
+        e.contains("did not finish in time")
+    });
     assert_eq!(events.matches("report_failed").count(), 1, "{events}");
     assert!(m.cmd(&["run", "--", "true"]).status.success());
     fs::remove_file(out.join("slow")).unwrap();
@@ -1005,4 +1097,903 @@ fn the_person_can_hold_the_machine_and_give_it_back() {
         3,
         "{events}"
     );
+}
+
+/// A shell script that runs `n` busy loops for about `secs` seconds of wall time, then
+/// prints the processor seconds its children used, from the shell's `times`.
+fn spinner(n: u32, secs: u32) -> String {
+    format!(
+        "pids=; i=0; while [ $i -lt {n} ]; do (while :; do :; done) & pids=\"$pids $!\"; i=$((i+1)); done; \
+         sleep {secs}; kill $pids; wait 2>/dev/null; times"
+    )
+}
+
+/// Processor seconds of the children, from the second line of `times`: `0m31.52s 0m0.10s`.
+fn children_cpu(stdout: &str) -> f64 {
+    let line = stdout.lines().last().unwrap_or("");
+    line.split_whitespace()
+        .map(|part| {
+            let (m, s) = part
+                .trim_end_matches('s')
+                .split_once('m')
+                .unwrap_or(("0", "0"));
+            m.parse::<f64>().unwrap_or(0.0) * 60.0 + s.parse::<f64>().unwrap_or(0.0)
+        })
+        .sum()
+}
+
+/// Run a job asking for one thread that spins eight, and say how many threads' worth of
+/// processor it used over its life, what it was told, and what the log says.
+fn spin_eight_on_one(m: &Machine) -> (f64, String, String) {
+    let started = Instant::now();
+    let out = m.cmd(&[
+        "run",
+        "--threads",
+        "1",
+        "--class",
+        "waiting",
+        "--",
+        "sh",
+        "-c",
+        &spinner(8, 4),
+    ]);
+    let wall = started.elapsed().as_secs_f64();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let cpu = children_cpu(&text(&out.stdout));
+    assert!(cpu > 0.5, "the spinner did not spin: {}", text(&out.stdout));
+    let events = fs::read_to_string(m.home.join("events.log")).unwrap();
+    (cpu / wall, text(&out.stderr), events)
+}
+
+#[test]
+fn a_job_asking_for_one_thread_and_spinning_eight_is_held_to_one() {
+    // By the best means here: a systemd scope on Linux where the cpu controller is
+    // delegated, else by stopping and continuing it.
+    let m = Machine::start("hold", WORKER);
+    let (threads, stderr, events) = spin_eight_on_one(&m);
+    assert!(
+        threads < 1.5,
+        "used {threads:.2} threads on a grant of 1\n{stderr}"
+    );
+    assert!(stderr.contains("held to 1 and runs slower"), "{stderr}");
+    assert!(events.contains("\"event\":\"held\""), "{events}");
+    let ended = events
+        .lines()
+        .find(|l| l.contains("\"event\":\"ended\""))
+        .unwrap();
+    assert!(!ended.contains("\"heldSecs\":0"), "{ended}");
+    // On Linux, by a scope wherever systemd will make one that holds; elsewhere by stopping.
+    let means = if scope_here() { "scope" } else { "stop" };
+    assert!(ended.contains(&format!("\"means\":\"{means}\"")), "{ended}");
+}
+
+/// Whether `systemd-run --user --scope` makes a scope here with the cpu controller.
+fn scope_here() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let mut probe = Command::new("systemd-run");
+    probe.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--expand-environment=no",
+        "-p",
+        "CPUQuota=100%",
+        "--",
+        "/bin/sh",
+        "-c",
+        "cat \"/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/cpu.max\"",
+    ]);
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        let uid = text(&Command::new("id").arg("-u").output().unwrap().stdout);
+        probe.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
+    }
+    probe
+        .output()
+        .is_ok_and(|out| text(&out.stdout).starts_with("100000 "))
+}
+
+#[test]
+fn held_by_stopping_where_that_is_the_means() {
+    // The means macOS has, forced here so it is tested on Linux too.
+    let m = Machine::start("stop", &format!("{WORKER}cap = stop\n"));
+    let (threads, stderr, _) = spin_eight_on_one(&m);
+    assert!(
+        threads < 1.5,
+        "used {threads:.2} threads on a grant of 1\n{stderr}"
+    );
+}
+
+#[test]
+fn use_is_measured_and_shown_against_the_grant() {
+    let m = Machine::start("measure", &format!("{WORKER}cap = measure\n"));
+    let job = m
+        .command(&[
+            "run",
+            "--threads",
+            "1",
+            "--label",
+            "greedy",
+            "--",
+            "sh",
+            "-c",
+            &spinner(4, 6),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Measured, charged and flagged, not held (rule 24).
+    m.wait_for("the job measured over its grant", |s| {
+        s.contains("\"over\":true") && s.contains("\"means\":\"measure\"")
+    });
+    let status = m.status();
+    let used: f64 = status
+        .split("\"useThreads\":")
+        .nth(1)
+        .and_then(|rest| rest.split([',', '}']).next())
+        .and_then(|v| v.parse().ok())
+        .unwrap();
+    assert!(used > 2.0, "{status}");
+    let charged: f64 = status
+        .split("\"usedThreads\":")
+        .nth(1)
+        .and_then(|rest| rest.split([',', '}']).next())
+        .and_then(|v| v.parse().ok())
+        .unwrap();
+    assert!(
+        charged >= used.round() - 0.01,
+        "charged {charged} for {used}\n{status}"
+    );
+    let out = job.wait_with_output().unwrap();
+    assert!(
+        text(&out.stderr).contains("does not hold them"),
+        "{}",
+        text(&out.stderr)
+    );
+    let cpu = children_cpu(&text(&out.stdout));
+    assert!(cpu > 8.0, "it was held although cap = measure: {cpu}");
+}
+
+#[test]
+fn a_run_inside_a_job_is_part_of_it() {
+    // The outer job takes every thread offered. A build it starts through pressroom does
+    // not wait for the machine, and gets no more than the outer job has (rule 26).
+    let m = Machine::start("within", ONE_THREAD);
+    let inner = format!(
+        "{BIN} run --threads 8 --label inner --lane demo -- sh -c 'echo inner $PRESSROOM_THREADS; echo $CARGO_TARGET_DIR'"
+    );
+    let out = m
+        .command(&[
+            "run",
+            "--threads",
+            "8",
+            "--label",
+            "outer",
+            "--",
+            "sh",
+            "-c",
+            &inner,
+        ])
+        .env("PRESSROOM_HOME", &m.home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("inner 1"), "{stdout}");
+    assert!(stdout.contains("/lanes/demo/"), "{stdout}");
+    let events = fs::read_to_string(m.home.join("events.log")).unwrap();
+    let outer = events
+        .lines()
+        .find(|l| l.contains("\"label\":\"outer\""))
+        .and_then(|l| l.split("\"job\":\"").nth(1))
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .to_string();
+    assert!(
+        events.contains(&format!("\"within\":\"{outer}\"")),
+        "{events}"
+    );
+    // A PRESSROOM_JOB that names no running job is ignored.
+    let out = m
+        .command(&["run", "--", "sh", "-c", "echo $PRESSROOM_THREADS"])
+        .env("PRESSROOM_JOB", "j-1-1")
+        .env("PRESSROOM_JOB_PID", std::process::id().to_string())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+#[test]
+fn one_emulator_or_simulator_at_a_time() {
+    let m = Machine::start("device", WORKER);
+    let first = m
+        .command(&["run", "--device", "--label", "emulator", "--", "sleep", "3"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    m.wait_for("the emulator running", |s| s.contains("\"devicesInUse\":1"));
+    let second = m
+        .command(&["run", "--device", "--label", "simulator", "--", "true"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    m.wait_for("the simulator waiting for the slot", |s| {
+        s.contains("device slot is taken") && s.contains("(emulator)")
+    });
+    // Work that needs no device does not wait behind it.
+    let out = m.cmd(&["run", "--", "true"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(first.wait_with_output().unwrap().status.success());
+    let out = second.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(
+        text(&out.stderr).contains("device slot"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    let none = Machine::start("nodevice", &format!("{WORKER}device_slots = 0\n"));
+    let out = none.cmd(&["run", "--device", "--", "true"]);
+    assert_eq!(out.status.code(), Some(69));
+    assert!(text(&out.stderr).contains("device_slots = 0"));
+}
+
+#[test]
+fn a_killed_run_leaves_nothing_stopped() {
+    let m = Machine::start("killed", &format!("{WORKER}cap = stop\n"));
+    let pids = m.home.join("pids");
+    let script = format!(
+        // They ignore the hang-up the system sends a stopped group left without its parent,
+        // so they must be found running, not stopped.
+        "trap '' HUP; i=0; while [ $i -lt 4 ]; do (while :; do :; done) & echo $! >> {}; i=$((i+1)); done; wait",
+        pids.display()
+    );
+    let mut run = m
+        .command(&["run", "--threads", "1", "--", "sh", "-c", &script])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    m.wait_for("the job held", |s| s.contains("\"held\":true"));
+    run.kill().unwrap();
+    run.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let spinners = fs::read_to_string(&pids).unwrap();
+    let pids: Vec<&str> = spinners.split_whitespace().collect();
+    // Look a few times: none is left stopped (rule 28).
+    for _ in 0..5 {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pids.join(",")])
+            .output()
+            .unwrap();
+        let states = text(&out.stdout);
+        assert!(!states.is_empty() && !states.contains('T'), "{states}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for pid in pids {
+        let _ = Command::new("kill").arg(pid).status();
+    }
+}
+
+/// Processor seconds from `ps -o time=`: `[[dd-]hh:]mm:ss[.xx]`.
+fn ps_time(text: &str) -> f64 {
+    text.split_whitespace()
+        .map(|t| {
+            let (days, rest) = t.split_once('-').unwrap_or(("0", t));
+            let secs: f64 = rest.split(':').fold(0.0, |acc, part| {
+                acc * 60.0 + part.parse::<f64>().unwrap_or(0.0)
+            });
+            days.parse::<f64>().unwrap_or(0.0) * 86400.0 + secs
+        })
+        .sum()
+}
+
+#[test]
+fn a_tool_that_runs_commands_in_groups_of_their_own_is_still_held() {
+    // As Codex does: each command in a process group of its own, and inside it, spinners
+    // that fork twice so their parent is gone at once. They are the job's all the same.
+    if Command::new("perl")
+        .arg("-e1")
+        .status()
+        .map_or(true, |s| !s.success())
+    {
+        eprintln!("no perl here; skipped");
+        return;
+    }
+    for cap in ["hold", "stop"] {
+        let m = Machine::start(&format!("groups-{cap}"), &format!("{WORKER}cap = {cap}\n"));
+        let pids = m.home.join("pids");
+        let script = format!(
+            r#"setpgrp(0,0); open(my $f, ">", "{0}"); my @p;
+               for (1..4) {{ pipe(my $r, my $w); if (!fork) {{ if (my $k = fork) {{ print $w "$k\n"; exit }} 1 while 1 }}
+                 close $w; my $k = <$r>; chomp $k; push @p, $k; waitpid(-1, 0) }}
+               print $f join(" ", @p); close $f; sleep 5;
+               print `ps -o time= -p @{{[join(",", @p)]}}`; kill "KILL", @p;"#,
+            pids.display()
+        );
+        // The tool is the job's first process; the command runs one level down.
+        let out = m.cmd(&[
+            "run",
+            "--threads",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "perl -e \"$1\"; exit $?",
+            "sh",
+            &script,
+        ]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let used = ps_time(&text(&out.stdout));
+        // Four spinners for five seconds would be twenty seconds unheld.
+        assert!(
+            used > 0.5 && used < 9.0,
+            "{cap}: the spinners used {used:.1}s in 5s\n{}",
+            text(&out.stdout)
+        );
+        assert!(
+            text(&out.stderr).contains("held to 1"),
+            "{cap}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn a_run_left_behind_by_its_job_becomes_a_job_of_its_own() {
+    // The outer command starts a build through pressroom in the background and ends at
+    // once. The build must not go on unheld and uncharged (rule 26).
+    let m = Machine::start("orphan", &format!("{WORKER}cap = stop\n"));
+    let timed = m.home.join("times");
+    let inner = format!(
+        "{BIN} run --threads 1 --label inner -- sh -c '{} > {}' &",
+        spinner(4, 4),
+        timed.display()
+    );
+    let started = Instant::now();
+    let out = m
+        .command(&[
+            "run",
+            "--threads",
+            "8",
+            "--label",
+            "outer",
+            "--",
+            "sh",
+            "-c",
+            &inner,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    let times = wait_file(&timed, |t| t.lines().count() >= 2);
+    let wall = started.elapsed().as_secs_f64();
+    let threads = children_cpu(&times) / wall;
+    assert!(stderr.contains("now a job of its own"), "{stderr}");
+    assert!(
+        threads < 1.6,
+        "the left-behind build used {threads:.2} threads on 1\n{stderr}"
+    );
+    let events = fs::read_to_string(m.home.join("events.log")).unwrap();
+    assert!(events.contains("\"event\":\"on_its_own\""), "{events}");
+}
+
+#[test]
+fn a_killed_run_leaves_no_group_of_its_job_stopped() {
+    // A second process group whose parent lives is not hung up by the system when `run`
+    // dies; only the daemon continues it (rule 28).
+    if Command::new("perl")
+        .arg("-e1")
+        .status()
+        .map_or(true, |s| !s.success())
+    {
+        eprintln!("no perl here; skipped");
+        return;
+    }
+    let m = Machine::start("killed2", &format!("{WORKER}cap = stop\n"));
+    let pids = m.home.join("pids");
+    let script = format!(
+        r#"$SIG{{HUP}} = "IGNORE"; setpgrp(0,0); open(my $f, ">", "{0}"); my @p;
+           for (1..3) {{ my $k = fork; if (!$k) {{ 1 while 1 }} push @p, $k }}
+           print $f join(" ", @p, $$); close $f; sleep 60;"#,
+        pids.display()
+    );
+    let mut run = m
+        .command(&[
+            "run",
+            "--threads",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "trap '' HUP; perl -e \"$1\"",
+            "sh",
+            &script,
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    m.wait_for("the job held", |s| s.contains("\"held\":true"));
+    run.kill().unwrap();
+    run.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let listed = fs::read_to_string(&pids).unwrap();
+    let pids: Vec<&str> = listed.split_whitespace().collect();
+    let mut states = String::new();
+    for _ in 0..5 {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pids.join(",")])
+            .output()
+            .unwrap();
+        states = text(&out.stdout);
+        if !states.contains('T') {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    for pid in &pids {
+        let _ = Command::new("kill").args(["-9", pid]).status();
+    }
+    assert!(
+        !states.is_empty() && !states.contains('T'),
+        "left stopped: {states}"
+    );
+}
+
+/// A git repository at `dir` with an `origin` remote, if one is named.
+fn git_repo(dir: &Path, origin: Option<&str>) {
+    fs::create_dir_all(dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", text(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    if let Some(url) = origin {
+        git(&["remote", "add", "origin", url]);
+    }
+}
+
+/// A folder of stand-in programs to put first on PATH.
+fn stand_ins(dir: &Path, programs: &[(&str, &str)]) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(dir).unwrap();
+    for (name, script) in programs {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    format!("{}:/usr/bin:/bin", dir.display())
+}
+
+#[test]
+fn every_spelling_of_a_toolchain_is_one_lane() {
+    let m = Machine::start("spell", WORKER);
+    let lane_of = |toolchain: &str| {
+        let out = m.cmd(&[
+            "run",
+            "--lane",
+            "demo",
+            "--toolchain",
+            toolchain,
+            "--",
+            "sh",
+            "-c",
+            "echo $PRESSROOM_LANE",
+        ]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        (text(&out.stdout), text(&out.stderr))
+    };
+    let (first, said) = lane_of("rust-1.99.1");
+    assert!(first.ends_with("/lanes/demo/rust-1.99.1/0"), "{first}");
+    assert!(
+        !said.contains("using lane"),
+        "the canonical name needs no note: {said}"
+    );
+    for spelling in [
+        "1.99.1",
+        "1.99.1-aarch64-apple-darwin",
+        "rust-1.99.1-x86_64-unknown-linux-gnu",
+    ] {
+        let (lane, said) = lane_of(spelling);
+        assert_eq!(lane, first, "{spelling}");
+        assert!(said.contains("using lane demo/rust-1.99.1"), "{said}");
+    }
+    // A client that skips the command and spells it its own way gets the same lane.
+    let reply = first_line(raw(
+        &m,
+        r#"{"op":"run","holder":"raw","threads":1,"lane":{"repo":"demo","toolchain":"1.99.1-aarch64-apple-darwin"}}"#,
+    ));
+    assert!(reply.contains("/lanes/demo/rust-1.99.1/0"), "{reply}");
+    let lanes: Vec<_> = fs::read_dir(m.home.join("lanes/demo"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(lanes, ["rust-1.99.1"]);
+}
+
+#[test]
+fn an_omitted_toolchain_is_told_from_where_the_work_runs() {
+    let m = Machine::start("told", WORKER);
+    let work = m.home.join("work");
+    let tools = m.home.join("tools");
+    // No rustup on this PATH unless a test puts one there.
+    let bare_path = stand_ins(&tools, &[]);
+    let lane_in = |dir: &Path, env: &[(&str, &str)]| {
+        let mut c = m.command(&[
+            "run",
+            "--lane",
+            "demo",
+            "--",
+            "sh",
+            "-c",
+            "echo $PRESSROOM_LANE",
+        ]);
+        c.current_dir(dir).env("PATH", &bare_path);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        (text(&out.stdout), text(&out.stderr))
+    };
+
+    // Nothing to tell it from: `default`, and it says so.
+    let plain = work.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let (lane, said) = lane_in(&plain, &[]);
+    assert!(lane.ends_with("/lanes/demo/default/0"), "{lane}");
+    assert!(said.contains("none could be told"), "{said}");
+
+    // RUSTUP_TOOLCHAIN, as rustup sets it for everything cargo starts.
+    let (lane, said) = lane_in(
+        &plain,
+        &[("RUSTUP_TOOLCHAIN", "1.99.1-aarch64-apple-darwin")],
+    );
+    assert!(lane.ends_with("/lanes/demo/rust-1.99.1/0"), "{lane}");
+    assert!(said.contains("toolchain from RUSTUP_TOOLCHAIN"), "{said}");
+
+    // The repository's rust-toolchain.toml, from a folder below it.
+    let pinned = work.join("pinned");
+    fs::create_dir_all(pinned.join("crates/inner")).unwrap();
+    fs::write(
+        pinned.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.98.0\"\n",
+    )
+    .unwrap();
+    let (lane, said) = lane_in(&pinned.join("crates/inner"), &[]);
+    assert!(lane.ends_with("/lanes/demo/rust-1.98.0/0"), "{lane}");
+    assert!(said.contains("rust-toolchain.toml"), "{said}");
+
+    // The older one-line rust-toolchain.
+    let old = work.join("old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("rust-toolchain"), "nightly-2026-01-01\n").unwrap();
+    let (lane, _) = lane_in(&old, &[]);
+    assert!(
+        lane.ends_with("/lanes/demo/rust-nightly-2026-01-01/0"),
+        "{lane}"
+    );
+
+    // A Rust project with no file: rustup's active toolchain for the folder.
+    let crate_dir = work.join("crate");
+    fs::create_dir_all(&crate_dir).unwrap();
+    fs::write(crate_dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let with_rustup = stand_ins(
+        &m.home.join("tools-rustup"),
+        &[("rustup", "echo '1.97.0-x86_64-unknown-linux-gnu (default)'")],
+    );
+    let out = m
+        .command(&[
+            "run",
+            "--lane",
+            "demo",
+            "--",
+            "sh",
+            "-c",
+            "echo $PRESSROOM_LANE",
+        ])
+        .current_dir(&crate_dir)
+        .env("PATH", &with_rustup)
+        .output()
+        .unwrap();
+    assert!(
+        text(&out.stdout).ends_with("/lanes/demo/rust-1.97.0/0"),
+        "{}",
+        text(&out.stderr)
+    );
+    // Not for work that is not Rust: an Xcode or Gradle lane stays `default`.
+    let out = m
+        .command(&[
+            "run",
+            "--lane",
+            "demo",
+            "--",
+            "sh",
+            "-c",
+            "echo $PRESSROOM_LANE",
+        ])
+        .current_dir(&plain)
+        .env("PATH", &with_rustup)
+        .output()
+        .unwrap();
+    assert!(
+        text(&out.stdout).ends_with("/lanes/demo/default/0"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn the_lane_follows_the_repository_not_the_task() {
+    let m = Machine::start("repo", WORKER);
+    let home = fs::canonicalize(&m.home).unwrap();
+    let colophon = home.join("projects/colophon");
+    git_repo(&colophon, None);
+    // A worktree elsewhere, named for its task, as agents make them.
+    let worktree = home.join("projects/colophon/.agy-worktrees/colophon-06-w1");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&colophon)
+        .args(["worktree", "add", "-q", "-b", "task"])
+        .arg(&worktree)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let run_in = |dir: &Path, args: &[&str]| {
+        let mut all = vec!["run"];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["--", "sh", "-c", "echo $PRESSROOM_LANE"]);
+        let out = m.command(&all).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        (text(&out.stdout), text(&out.stderr))
+    };
+
+    let (lane, said) = run_in(
+        &worktree,
+        &["--lane", "colophon-join", "--toolchain", "1.99.1"],
+    );
+    assert!(lane.ends_with("/lanes/colophon/rust-1.99.1/0"), "{lane}");
+    assert!(
+        said.contains(
+            "using lane colophon/rust-1.99.1 (--lane colophon-join is not this repository"
+        ),
+        "{said}"
+    );
+    let (again, said) = run_in(
+        &colophon,
+        &["--lane", "colophon", "--toolchain", "rust-1.99.1"],
+    );
+    assert_eq!(again, lane);
+    assert!(!said.contains("using lane"), "{said}");
+
+    // A scratch clone named for its task: its remote names the repository.
+    let clone = home.join("scratch/colophon-join-7");
+    git_repo(&clone, Some("git@example.com:someone/colophon.git"));
+    let (lane, _) = run_in(
+        &clone,
+        &["--lane", "colophon-join", "--toolchain", "rust-1.99.1"],
+    );
+    assert!(lane.ends_with("/lanes/colophon/rust-1.99.1/0"), "{lane}");
+
+    // Outside a repository the name given stands.
+    let (lane, said) = run_in(
+        &home,
+        &["--lane", "colophon-join", "--toolchain", "rust-1.99.1"],
+    );
+    assert!(
+        lane.ends_with("/lanes/colophon-join/rust-1.99.1/0"),
+        "{lane}"
+    );
+    assert!(!said.contains("using lane"), "{said}");
+
+    // A cargo command with no --lane is given the repository's lane.
+    let path = stand_ins(&home.join("tools"), &[("cargo", "echo $CARGO_TARGET_DIR")]);
+    let cargo = |env: &[(&str, &str)]| {
+        let mut c = m.command(&["run", "--toolchain", "rust-1.99.1", "--", "cargo", "build"]);
+        c.current_dir(&worktree).env("PATH", &path);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        (text(&out.stdout), text(&out.stderr))
+    };
+    let (target, said) = cargo(&[]);
+    assert!(
+        target.ends_with("/lanes/colophon/rust-1.99.1/0/target"),
+        "{target}"
+    );
+    assert!(said.contains("a cargo build with no --lane"), "{said}");
+    // One that chose its own CARGO_TARGET_DIR keeps it.
+    let (target, _) = cargo(&[("CARGO_TARGET_DIR", "/tmp/its-own")]);
+    assert_eq!(target, "/tmp/its-own");
+    // Work that is not cargo and asks for no lane gets none.
+    let out = m
+        .command(&["run", "--", "sh", "-c", "echo lane=$PRESSROOM_LANE"])
+        .current_dir(&worktree)
+        .output()
+        .unwrap();
+    assert_eq!(text(&out.stdout), "lane=");
+}
+
+#[test]
+fn old_spellings_are_shown_as_duplicates_and_left_alone() {
+    let m = Machine::start("dupes", WORKER);
+    let lanes = m.home.join("lanes");
+    for (dir, bytes) in [
+        ("colophon/rust-1.99.1/0/target", 4096),
+        ("colophon/1.99.1/0/target", 8192),
+        ("colophon/default/0/target", 0),
+        ("colophon-join/rust-1.99.1/0/target", 0),
+        ("galley/rust-1.99.1/0/target", 0),
+    ] {
+        fs::create_dir_all(lanes.join(dir)).unwrap();
+        fs::write(lanes.join(dir).join("blob"), vec![7u8; bytes]).unwrap();
+    }
+    let status = text(&m.cmd(&["status"]).stdout);
+    for line in [
+        "lanes that look like duplicates",
+        "colophon/1.99.1 beside colophon/rust-1.99.1: the same toolchain spelled another way",
+        "colophon/default beside colophon/rust-1.99.1: no --toolchain was given",
+        "colophon-join/rust-1.99.1 beside colophon/rust-1.99.1: named for a task",
+    ] {
+        assert!(status.contains(line), "{line}\n{status}");
+    }
+    assert!(!status.contains("galley/rust-1.99.1 beside"), "{status}");
+    // The JSON status, which the menu bar reads every few seconds, is unchanged.
+    assert!(!m.status().contains("duplicate"));
+
+    let listed = text(&m.cmd(&["lanes", "--json"]).stdout);
+    assert!(
+        listed.contains(r#""repo":"colophon","toolchain":"1.99.1""#),
+        "{listed}"
+    );
+    assert!(
+        listed.contains(r#""duplicateOf":"colophon/rust-1.99.1""#),
+        "{listed}"
+    );
+    assert!(listed.contains(r#""sizeGb":"#), "{listed}");
+    let plain = text(&m.cmd(&["lanes"]).stdout);
+    assert!(
+        plain.contains("colophon/1.99.1  looks like colophon/rust-1.99.1"),
+        "{plain}"
+    );
+
+    // A new build in the old spelling goes to the canonical lane; nothing is moved.
+    let out = m.cmd(&[
+        "run",
+        "--lane",
+        "colophon",
+        "--toolchain",
+        "1.99.1",
+        "--",
+        "sh",
+        "-c",
+        "echo $PRESSROOM_LANE",
+    ]);
+    assert!(text(&out.stdout).ends_with("/lanes/colophon/rust-1.99.1/0"));
+    for dir in [
+        "colophon/1.99.1/0/target/blob",
+        "colophon/default/0/target/blob",
+        "colophon-join/rust-1.99.1/0/target/blob",
+    ] {
+        assert!(lanes.join(dir).exists(), "{dir} was touched");
+    }
+}
+
+/// One build of a workspace crate from `origin`, laid out as Cargo does in a lane slot.
+fn cargo_unit(slot: &Path, origin: &Path, hash: &str) {
+    let d = slot.join("target/debug");
+    let fp = d.join(format!(".fingerprint/forme-{hash}"));
+    fs::create_dir_all(&fp).unwrap();
+    fs::write(
+        fp.join("lib-forme.json"),
+        r#"{"rustc":1,"features":"","target":2,"profile":3}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(d.join("deps")).unwrap();
+    fs::write(
+        d.join(format!("deps/forme-{hash}.d")),
+        format!(
+            "{}/deps/forme-{hash}.d: crates/forme/src/lib.rs\n",
+            d.display()
+        ),
+    )
+    .unwrap();
+    let mut rlib = vec![7u8; 20_000];
+    rlib.extend_from_slice(
+        format!("\x01{}/crates/forme/src/lib.rs\x00", origin.display()).as_bytes(),
+    );
+    fs::write(d.join(format!("deps/libforme-{hash}.rlib")), rlib).unwrap();
+}
+
+#[test]
+fn prune_takes_the_builds_of_gone_worktrees_from_free_slots_only() {
+    let m = Machine::start("prune", WORKER);
+    let slot = m.home.join("lanes/forme/default/0");
+    let (gone, here) = (m.home.join("wt/gone"), m.home.join("wt/here"));
+    fs::create_dir_all(&here).unwrap();
+    cargo_unit(&slot, &gone, "00000000000000a1");
+    cargo_unit(&slot, &here, "00000000000000b1");
+    let gone_rlib = slot.join("target/debug/deps/libforme-00000000000000a1.rlib");
+    let here_rlib = slot.join("target/debug/deps/libforme-00000000000000b1.rlib");
+
+    // A dry run reads only.
+    let dry = text(&m.cmd(&["prune", "--lane", "forme", "--json"]).stdout);
+    assert!(
+        dry.contains(r#""why":"gone""#) && dry.contains("wt/gone"),
+        "{dry}"
+    );
+    assert!(!dry.contains("wt/here"), "{dry}");
+    assert!(gone_rlib.exists() && !slot.join("pressroom-origins.json").exists());
+
+    // While a job holds the slot, prune leaves it be.
+    let job = m
+        .command(&["run", "--lane", "forme", "--", "sleep", "2"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    m.wait_for("the job", |s| s.contains("sleep 2"));
+    let held = text(&m.cmd(&["prune", "--apply"]).stdout);
+    assert!(held.contains("forme/default/0  skipped: in use"), "{held}");
+    assert!(gone_rlib.exists());
+    let mut job = job;
+    job.wait().unwrap();
+
+    // Free, it is held for pruning, and a job asking meanwhile is given the next slot.
+    let pruned = text(&m.cmd(&["prune", "--apply"]).stdout);
+    assert!(pruned.contains("freed"), "{pruned}");
+    assert!(!gone_rlib.exists() && here_rlib.exists(), "{pruned}");
+    assert!(!slot
+        .join("target/debug/.fingerprint/forme-00000000000000a1")
+        .exists());
+    assert!(text(&m.cmd(&["leases", "--json"]).stdout) == "[]");
+
+    // A worktree a tool gave up goes too, though its folder is still there.
+    let out = m.cmd(&["prune", "--apply", "--origin", here.to_str().unwrap()]);
+    assert!(out.status.success());
+    assert!(!here_rlib.exists());
+}
+
+#[test]
+fn a_job_in_a_lane_over_budget_prunes_its_slot_first() {
+    let m = Machine::start("budget", &format!("{WORKER}lane_budget_gb = 0.00001\n"));
+    let slot = m.home.join("lanes/forme/default/0");
+    let (other, mine) = (m.home.join("wt/other"), m.home.join("wt/mine"));
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&mine).unwrap();
+    cargo_unit(&slot, &other, "00000000000000c1");
+    cargo_unit(&slot, &mine, "00000000000000d1");
+    let out = m
+        .command(&["run", "--lane", "forme", "--", "true"])
+        .current_dir(&mine)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("lane forme/default/0: pruned"), "{err}");
+    // The other worktree's build went; the asking job's own stayed.
+    assert!(!slot
+        .join("target/debug/deps/libforme-00000000000000c1.rlib")
+        .exists());
+    assert!(slot
+        .join("target/debug/deps/libforme-00000000000000d1.rlib")
+        .exists());
+    // The job said where it ran from, and how big the slot was when it ended.
+    let uses = fs::read_to_string(slot.join("pressroom-uses.json")).unwrap();
+    assert!(uses.contains("wt/mine"), "{uses}");
+    assert!(slot.join("pressroom-size").exists());
 }

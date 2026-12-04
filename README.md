@@ -36,6 +36,31 @@ with the thread count it was given (`CARGO_BUILD_JOBS` and the like), in a build
 of its own (`CARGO_TARGET_DIR`), holding a lease on that folder and on anything named
 with `--lease`. `pressroom help` lists everything.
 
+One repository and toolchain is one lane, however they are spelled. `--toolchain 1.99.1`,
+`rust-1.99.1` and `1.99.1-aarch64-apple-darwin` are all `rust-1.99.1`, and with no
+`--toolchain` it is read from `RUSTUP_TOOLCHAIN`, the repository's `rust-toolchain.toml`,
+or rustup. Inside a git repository the lane is named after the repository, whatever
+`--lane` says (`--lane colophon-join` in a worktree of `colophon` gets `colophon`'s
+lane), and a plain `cargo` command gets it without `--lane`. `run` says so in one line when
+it changes what it was given. Lanes made under older spellings are left alone;
+`pressroom status` names them and `pressroom lanes` shows their sizes. Rules 29 to 31.
+
+Cargo never removes a build from a target folder, and its hash includes the folder it was
+built from, so a lane shared by many worktrees fills with copies of the workspace.
+`pressroom prune` traces every build in a lane back to the worktree it came from and
+removes those whose worktree is gone; with `lane_budget_gb` in `machine.conf`, a lane over
+budget also loses older builds, then the builds of the worktrees used least recently, and a
+job given a slot of such a lane prunes that slot before it starts. Only slots no job holds
+are touched. `pressroom prune --budget-gb 40` shows what a budget would free, reading only.
+Rules 32 to 35.
+
+The job is held to the threads it was given, whatever it starts: on Linux in a systemd
+scope with a processor quota, on macOS by stopping and continuing it when it runs ahead
+of its grant. `status` shows what each job really uses against what it was given. A
+`pressroom run` inside a job is part of that job, so `pressroom run -- codex exec ...` is
+one job however many builds the tool starts. A job that runs an emulator or simulator
+says `--device`; one runs at a time. Rules 23 to 28 of the contract.
+
 For a cleanup tool:
 
 ```sh
@@ -90,7 +115,8 @@ client of the socket only. See [apps/menubar/README.md](apps/menubar/README.md).
 ## Limits
 
 Read "What version 1 does not do" in the contract. The main one: it governs only what is
-started through it.
+started through it, and a job's hold covers only its own processes, not work it hands to
+a server that was already running.
 
 ## Build
 

@@ -18,7 +18,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `sock` | The daemon's socket, mode 600 |
 | `daemon.pid` | The running daemon's process. One daemon per home; a second refuses to start and exits 1, or 0 with `--if-not-running` (for login agents, which must not retry). |
 | `leases/<id>.json` | One file per live lease |
-| `lanes/<repo>/<toolchain>/<n>/` | Cache lanes |
+| `lanes/<repo>/<toolchain>/<n>/` | Cache lanes. `<repo>` and `<toolchain>` are canonical (rules 29 to 31). Beside `target/`: `pressroom-uses.json`, `pressroom-origins.json`, `pressroom-size` (rules 32 to 35). |
 | `checkouts/`, `scratch/`, `results/` | Other managed folders |
 | `events.log` | One JSON line per job start, end, refusal and leased path found missing |
 
@@ -35,6 +35,10 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `disk_floor_gb` | `20` | Nothing new starts below this much free disk |
 | `grace_hours` | `24` | A path changed more recently than this is not removable |
 | `managed` | | A further folder a cleanup tool may touch. Repeatable. |
+| `cap` | `hold` | `hold`: a running job is held to its grant by the best means here (rule 23). `stop`: held by stopping, even where a scope would work. `measure`: its use is measured and charged (rule 24), not held. |
+| `lane_budget_gb` | | The most one lane's slots may hold together. Over it, older builds and those of the least recently used work trees are pruned (rules 32 to 35). Above 0. |
+| `cap_memory` | `offer` | The memory a job may not pass where memory can be held (rule 23): `offer`, all the memory offered, so the reserve is never taken; or `grant`, what the job asked for. |
+| `device_slots` | `1` | How many jobs that run an emulator or simulator (`--device`, rule 27) may run at once. `0` refuses them. |
 | `galley`, `galley_credential`, `galley_sender` | | Where and how to send the report to Galley. All three or none (`report-v1.md`). |
 
 A `#` starts a comment at the start of a line or after a space. The daemon reads
@@ -69,7 +73,8 @@ workstation counts its person as present.
 **Lanes.**
 
 8. A job that asks for a lane gets a folder no other running job has, the lowest-numbered
-   free one for that repository and toolchain. The lane stays after the job, warm.
+   free one for that repository and toolchain. The lane stays after the job, warm. Which
+   repository and toolchain that is: rules 29 to 31.
 9. A lane that a tool is removing is not given out.
 
 **Leases.**
@@ -128,6 +133,157 @@ A tool that is about to remove something uses `delete-begin`.
     the new daemon did not admit it, so it counts as outside load (rule 2) until it ends,
     and its leases, which are files, still stand.
 
+**Holding a job to its grant.** Added 2026-11-16, after a night when six admitted jobs
+holding 12 threads between them put a laptop's load average at 385.
+
+23. A running job is held to the threads it was granted, by one of two means:
+    - **On Linux, where the cpu controller is delegated to the user** (`systemd-run --user
+      --scope` works), the command runs in a transient scope with a `CPUQuota` of its
+      threads times 100% and a `MemoryMax` of the memory cap (`cap_memory`). The kernel
+      holds everything in the scope, whatever it starts, `nohup` and double forks
+      included.
+    - **Elsewhere (macOS, and Linux without delegation),** `run` measures the processor
+      its job uses twenty times a second. Once the job has used more than its grant, with
+      a fifth of a second's worth to spare, `run` stops its processes (`SIGSTOP`) until
+      the grant has caught up, then continues them (`SIGCONT`). Over any second the job
+      averages no more than its grant. Memory is measured, not held.
+
+    The job's processes are the command, which runs in a process group of its own; every
+    descendant of it; everything in the process group of any of those, since only the
+    job's own processes make such groups (a tool that runs each command in a group of its
+    own, as Codex does, and a daemon that forks twice inside it, are found this way); and
+    every process `run` has seen, even after its parent has gone. With `cap = measure` a
+    job is measured and charged but not held.
+24. The daemon charges each running job the larger of its grant and what it was last
+    measured to use, in threads (rounded) and in memory, when it admits work (rules 2 and
+    3). `run` measures every two seconds: in a Linux scope, from the scope's own counters
+    (memory is its working set: what it holds less file cache it is not using);
+    elsewhere, by adding up the processor time and memory (resident on Linux, footprint on
+    macOS) of the job's processes, with the time of children that have ended. `status` shows use against grant and flags a
+    job that is over: more than a quarter, and at least half a thread, above its
+    threads, or above its memory.
+25. A job is told on its standard error, in one plain line each: when it is first held
+    back (it tried to use more than its grant and now runs slower), when the system ended
+    a process of it for passing the memory cap, and when it cannot be held here and is
+    only measured. The daemon writes the same to `events.log` (`held`, `memory_ended`,
+    `not_held`, and `on_its_own` for rule 26), and the job's `ended` event says how it was
+    held (`means`) and for how many seconds it was held back (`heldSecs`: the time it was
+    stopped; for a scope, the tenths of a second in which the kernel throttled it at all,
+    which is more). A job held by a scope counts as held back over a report when it was
+    throttled in at least half the periods it ran in. Pressroom never ends a job itself.
+26. A `run` started inside a running job is part of that job. It knows it is inside one
+    from `PRESSROOM_JOB` and `PRESSROOM_JOB_PID` (the outer `run`), which a `run` sets
+    only when its daemon knows this rule, since an older one would queue the inner run
+    behind the job it is part of. It is admitted at once, charged nothing, given at most
+    the outer job's threads, and gets its own lane and leases as usual. It holds nothing
+    itself; the outer job's hold holds it. So a whole tool run, `pressroom run -- codex
+    exec …`, is one job: the builds the tool starts through pressroom inside it neither
+    wait for the machine nor take more of it. If the outer job ends first, the daemon
+    makes each run inside it a job of its own at that moment, charged, holding a device
+    slot if it asked for one; its `run` sees the outer `run` gone within a twentieth of a
+    second and holds it from then on by stopping. A `PRESSROOM_JOB` that names no running
+    job is ignored.
+27. A job that runs an Android emulator or an iOS or visionOS simulator says so with
+    `--device`. Only `device_slots` such jobs run at once, one by default; the next waits,
+    and says which job holds the slot. The device's own processes count as the job's
+    where they are its descendants (an emulator), and as outside load (rule 2) where the
+    system starts them (a simulator).
+28. A `run` tells the daemon how it holds its job as soon as the command starts, and,
+    before it stops anything it has not told of, every process group of the job and the
+    job's processes outside them. If a `run` ends without saying how its job ended (it
+    was killed), the daemon continues all of those, so nothing is left stopped. If the job was
+    stopped at that moment, the system also sends its process group `SIGHUP` and then
+    `SIGCONT`, as it does any stopped group left without its parent: most programs end on
+    the first. A job that was running at that moment goes on, no longer held.
+
+**Which lane.** Added 2026-11-22, after three copies of one repository's lane, each a
+full Cargo target of 17 to 23 GB and a cold build, were made in two days by agents that
+spelled the same lane three ways.
+
+29. **One toolchain, one spelling.** A Rust toolchain's lane is `rust-` and its channel,
+    without the host: `1.99.1`, `rust-1.99.1` and `1.99.1-aarch64-apple-darwin` are all
+    `rust-1.99.1`; `stable` is `rust-stable`; `nightly-2026-01-01-<host>` is
+    `rust-nightly-2026-01-01`. The daemon makes the toolchain of every `run` request
+    canonical, so every client gets it. A name that is not a rustup name (`xcode-16`,
+    `default`) is kept as given. With no `--toolchain`, `run` tells it from where the
+    work runs: `RUSTUP_TOOLCHAIN`; else the nearest `rust-toolchain` or
+    `rust-toolchain.toml` in the folder or above it (the first where a folder has both);
+    else, where there is a `Cargo.toml` in the folder or above it, rustup's active
+    toolchain for the folder, asked without letting it install one. Else it is `default`.
+30. **The lane follows the repository, not the task.** Inside a git repository, `run`
+    uses the repository's name for the lane, whatever `--lane` says: the last part of the
+    `origin` remote's address, without `.git`; with no `origin`, the name of the folder
+    that holds the repository's common git directory, which all its worktrees share. So
+    `--lane colophon-join` in a worktree of `colophon` gets `colophon`'s lane. A cargo
+    command (its program is named `cargo`) with no `--lane` and no `CARGO_TARGET_DIR` of
+    its own gets the repository's lane too. Outside a repository the `--lane` given
+    stands, and a job without one gets no lane. Different build kinds of one repository
+    that must not share a folder say so with `--toolchain` (`--toolchain xcode`).
+31. Whenever the lane is not what was literally asked for (another name, another
+    spelling, a toolchain told from the folder), `run` says so in one line on its
+    standard error before it waits: `pressroom: using lane colophon/rust-1.99.1 (--lane
+    colophon-join is not this repository)`. Lanes made under older spellings stay where
+    they are; pressroom never moves or removes them. `pressroom status` names the lane
+    folders that look like a copy of another (the same toolchain spelled another way;
+    `default` beside a Rust toolchain of the same repository; a repository named after
+    another and a dash, with the same toolchain), from the folder names alone.
+    `pressroom lanes` lists every lane folder with its size on disk and the same notes,
+    reading the folders and needing no daemon; with `--json`,
+    `[{"repo","toolchain","path","sizeGb","duplicateOf","why"}]`, the last two null for
+    a folder that looks like no other. Removing one is the person's call, through
+    `delete-begin` like any other path.
+
+**Keeping lanes in bounds.** Added 2026-11-24, after one repository's lane held 65 GB in
+four slots and grew back within hours of being cleaned. Cargo keeps every build of a
+workspace crate it ever made, keyed by a hash that includes the folder it was built from,
+and removes none; so a lane shared by many worktrees keeps a copy of the workspace for
+each, and for each version of it, long after the worktree is gone.
+
+32. **What a slot holds.** A slot's build output is made of sets, each left by one build:
+    a Cargo unit (its `.fingerprint/<package>-<hash>` folder and every file in `deps`,
+    `examples` and `build` that carries the hash) or one `incremental/<crate>-<id>`
+    folder. A set's origin is the workspace folder it was built from, read from its own
+    files: the `.d` file names the sources relative to the workspace, and the compiled
+    output names them with the workspace in front. A set built from a registry or git
+    dependency, or whose origin cannot be read, or whose origin would be fewer than three
+    folders deep, has none, and is never pruned. Each `run` given a lane records in the
+    slot's `pressroom-uses.json` the work tree it ran in and when.
+33. **What pruning removes,** from a slot it holds (rule 34), whole sets only:
+    - every set whose origin no longer exists ("no such file"; any other error keeps it,
+      and so does an origin no folder of which, below the top level, exists: that is a
+      misreading, not a worktree that went),
+      or lies inside a folder given up with `prune --origin`, whatever the budget;
+    - while the lane's slots together hold more than `lane_budget_gb`: first older builds,
+      oldest first (a unit with the same origin, package, target, profile, features and
+      flags as a newer one in any slot; an incremental folder older than another of the
+      same crate and origin); then all the sets of one origin at a time, the least
+      recently used first (its latest use recorded in any slot, else its newest file),
+      never the origin of the job that asks. It stops once the lane is within budget.
+    Without `lane_budget_gb` only gone origins are pruned. The slot itself, and sets with
+    no origin, stay.
+34. **A slot is pruned only while held**: by the job it was given, before its command
+    starts (rule 35), or by `pressroom prune --apply`, which asks the daemon for a `prune`
+    lease on one free slot at a time (`prune-begin`, under the lock admission gives slots
+    out under) and skips a slot a job or lease holds. A slot with a `prune` lease is not
+    given out (rule 8); the next is. Before removing each path the tool checks its lease
+    still stands, and stops if not. The grace time (rule 16) does not apply inside a
+    lane: only build output goes, which the next build makes again.
+35. **The budget at admission.** With `lane_budget_gb` set, the daemon says so when it
+    admits a job with a lane (`laneBudgetGb`). If the lane's slots together are over
+    it, the job prunes its own slot by rule 33 before its command starts and says so in
+    one line: `pressroom: lane colophon/rust-1.99.1/0: pruned 6.2 GB of older builds and
+    builds of other work trees (budget 40 GB)`. Slots other than its own count at the
+    size last measured (`pressroom-size`, written by each job with a budget when it ends
+    and by each prune), and lose nothing: `prune` takes them when they are free. If the
+    lane is still over, the job runs anyway, and says so.
+
+`pressroom prune [--lane REPO[/TOOLCHAIN]] [--origin PATH]... [--budget-gb N] [--apply]
+[--json]` reads every slot and lists, by reason and origin, what would go and how many GB;
+it reads only, and needs no daemon, unless `--apply`. `--budget-gb` stands in for
+`lane_budget_gb`, to see what a budget would do. With `--json`, `[{"slot","lane","sizeGb",
+"heldBy","noOriginGb","wouldFreeGb" or "freedGb","error","picks":[{"why","origin","gb",
+"sets"}]}]`, `why` being `gone`, `older` or `unused`.
+
 ## Lease file
 
 ```json
@@ -140,7 +296,7 @@ A tool that is about to remove something uses `delete-begin`.
 |---|---|
 | `id` | Letters, digits, `-`, `_`. The file is `<id>.json`. |
 | `holder` | Who holds it. A label in this version, not a verified identity. |
-| `kind` | `cache`, `worktree`, `toolchain`, `registry`, `result`, `scratch`, or `delete` |
+| `kind` | `cache`, `worktree`, `toolchain`, `registry`, `result`, `scratch`, `delete`, or `prune` (rule 34) |
 | `mode` | `in-use` or `warm` |
 | `paths` | Absolute, no `.` or `..`, symbolic links resolved |
 | `created`, `expires` | Unix seconds |
@@ -156,7 +312,7 @@ One JSON object per line. The first line from the client names an `op`.
 
 | `op` | Client sends | Daemon answers |
 |---|---|---|
-| `run` | `holder`, `label`, `class`, `threads`, `memoryGb`, `pid`, optional `lane` (`repo`, `toolchain`), `leases` (paths), `leaseKind` | Zero or more `{"state":"waiting","reason","ahead"}`, then `{"state":"admitted","job","threads","lanePath","leases"}`, or `{"state":"refused","reason"}`. The job lasts while the connection is open. The client ends it with `{"op":"done","exit","missing"}`. |
+| `run` | `holder`, `label`, `class`, `threads`, `memoryGb`, `pid`, optional `lane` (`repo`, `toolchain`; the daemon makes `toolchain` canonical, rule 29, and takes `repo` as sent), `leases` (paths), `leaseKind`, `device` (true for rule 27), `within` (the outer job, rule 26) | Zero or more `{"state":"waiting","reason","ahead"}`, then `{"state":"admitted","job","threads","lanePath","leases","cap","capMemoryGb","within"}`, or `{"state":"refused","reason"}`. `cap` is `hold` or `measure`; `within` is the outer job or null. The job lasts while the connection is open. While it runs the client sends `{"op":"use","means","pgid","groups","pids"}` when the command starts and before a stop (rule 28), the same with `"threads","memoryGb","held","heldSecs"` every two seconds (rule 24), and `{"op":"event","event","text"}` for rule 25. It ends the job with `{"op":"done","exit","missing","heldSecs","means"}`. |
 | `status` | | The machine, what is running, what waits and why, live leases |
 | `lease` | `holder`, `kind`, `mode`, `paths`, `ttlSecs`, optional `pid` | `{"ok":true,"id","expires"}` |
 | `release` | `id` | `{"ok":true,"existed"}` |
@@ -182,7 +338,8 @@ One object. Numbers in GB may have fractions; seconds are whole.
 | `diskFreeGb`, `diskFloorGb` | Free disk and the floor below which nothing new starts |
 | `toolchains` | `[{"name","version"}]`, for `rustc`, `cargo`, `bun`, `node` and `xcode`: the first copy that answers, on the daemon's PATH, then in `/opt/homebrew/bin`, `/usr/local/bin`, and under the home folder `.local/bin`, `.cargo/bin`, `.local/share/mise/shims`, `.bun/bin`, and the newest `.rustup/toolchains/*/bin` and `.nvm/versions/node/*/bin` |
 | `managed` | The managed folders |
-| `running` | `[{"job","holder","label","class","threads","memoryGb","lane","pid","forSecs"}]`; `lane` and `pid` may be null |
+| `running` | `[{"job","holder","label","class","threads","memoryGb","lane","pid","forSecs","useThreads","useMemoryGb","over","held","heldSecs","means","device","within"}]`; `lane`, `pid`, `useThreads`, `useMemoryGb`, `means` and `within` may be null. `useThreads` and `useMemoryGb` are what it was last measured to use (rule 24); `over` flags it; `held` is whether it was being held back at the last measure; `means` is how it is held: `scope`, `stop`, `measure` (measured only), or `within` (by its outer job) |
+| `cap`, `deviceSlots`, `devicesInUse` | The `cap` setting, and the device slots (rule 27) and how many are taken |
 | `waiting` | `[{"holder","label","class","threads","reason","forSecs"}]`, in the order they will be admitted |
 | `leases` | Live leases, each as its lease file |
 | `unreadableLeases` | Names of lease files that cannot be read |
@@ -208,14 +365,38 @@ replaced by a default. A connection that sends nothing for ten seconds is closed
 - **It cannot stop work started outside it.** It counts that load against the machine
   (rule 2) and shows it in `status`, with the programs using the most processor, so its
   own work backs off when the machine is full.
-- **It does not cap a running job.** It tells the job how many threads to use through
+- **A hold covers the job's own processes only** (rule 23). In a Linux scope, what the
+  job has someone else start escapes it: a service started through systemd or D-Bus
+  (including another `systemd-run --user`), a container run by a system daemon such as
+  Docker's, and work handed to a server that was already running (a Gradle or Bazel
+  daemon started earlier or by another job, a tool's own background server). On macOS,
+  and on Linux without delegation, so does a process that starts a session or group of
+  its own (`setsid`) and whose parent ends before `run` has seen it, within a twentieth
+  of a second; a process of another user (`sudo`); and anything launchd starts for the
+  job: the iOS simulator runs under launchd, so it is outside load, not the job's. What
+  escapes is counted as outside load (rule 2), not charged to the job.
+- **Stopping is coarse.** A job held by stopping runs in bursts of a twentieth of a second
+  or so and then waits, and one held by a scope is throttled in tenths of a second. A test
+  that measures time can fail under its hold, as it would on a busy machine. Ask for the
+  threads a suite really uses.
+- **The thread count is still a hint to the tools.** The job is told it through
   `PRESSROOM_THREADS`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `MAKEFLAGS` and
-  `CMAKE_BUILD_PARALLEL_LEVEL`, and lowers the priority of batch work. A command that
-  ignores these uses what it likes. Xcode needs `-jobs "$PRESSROOM_THREADS"`.
+  `CMAKE_BUILD_PARALLEL_LEVEL`, and batch work runs at lower priority. A tool that starts
+  sixteen threads on a grant of two is held to two and runs slower than if it had started
+  two. Xcode needs `-jobs "$PRESSROOM_THREADS"`.
+- **What a job leaves running after its command ends is no longer held,** except in a
+  Linux scope, which lasts as long as anything in it: `run` returns when the command
+  does, as before. A run inside the job is the exception (rule 26).
+- **Past 8,192 processes a job is held by its process groups only.** Processes beyond
+  that are stopped with their groups but not measured, and a group first made by one of
+  them is not found. The job is told.
+- **Memory is held on Linux only.** On macOS a job above its memory is charged and
+  flagged (rule 24), not stopped.
 - **Rule 18 cannot tell who removed a path.** A job that removes what it leased and then
   fails is also reported as a fault of the machine.
 - **A `run` that is killed outright frees its place at once,** even if the command it
-  started is still going.
+  started is still going. In a Linux scope that command is still held; elsewhere it goes
+  on unheld, or, if it was stopped at that moment, the system hangs it up (rule 28).
 - **Holders are labels.** Anything running as the daemon's user can use the socket, and
   the process a job names is taken on trust beyond being alive. That includes
   `person-says`: an agent running as the person's user could say `give`. The events log
@@ -225,5 +406,7 @@ replaced by a default. A connection that sends nothing for ten seconds is closed
   machine is.
 - **The grace time looks at the path itself,** not at everything inside it.
 - **Many idle connections can use up the daemon's file handles** for up to ten seconds.
-- **Linux is untested.** Everything so far ran on macOS.
+- **Linux is tested on two machines only,** both with the cpu controller delegated.
+  Holding by stopping is tested on Linux with `cap` forced to it, not on a machine without
+  delegation.
 - No power, no energy figure, no data classes. The report to Galley is `report-v1.md`.
