@@ -102,6 +102,17 @@ impl Drop for Machine {
     }
 }
 
+/// Kills the listed processes when dropped, so a failed assertion leaves no spinner behind.
+struct Spinners(Vec<String>);
+
+impl Drop for Spinners {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            let _ = Command::new("kill").args(["-9", pid]).status();
+        }
+    }
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_string()
 }
@@ -1409,6 +1420,7 @@ fn a_killed_run_leaves_nothing_stopped() {
     std::thread::sleep(Duration::from_millis(500));
     let spinners = fs::read_to_string(&pids).unwrap();
     let pids: Vec<&str> = spinners.split_whitespace().collect();
+    let _guard = Spinners(pids.iter().map(|p| p.to_string()).collect());
     // Look a few times: none is left stopped (rule 28).
     for _ in 0..5 {
         let out = Command::new("ps")
@@ -1418,9 +1430,6 @@ fn a_killed_run_leaves_nothing_stopped() {
         let states = text(&out.stdout);
         assert!(!states.is_empty() && !states.contains('T'), "{states}");
         std::thread::sleep(Duration::from_millis(100));
-    }
-    for pid in pids {
-        let _ = Command::new("kill").arg(pid).status();
     }
 }
 
@@ -1569,6 +1578,7 @@ fn a_killed_run_leaves_no_group_of_its_job_stopped() {
     std::thread::sleep(Duration::from_millis(500));
     let listed = fs::read_to_string(&pids).unwrap();
     let pids: Vec<&str> = listed.split_whitespace().collect();
+    let guard = Spinners(pids.iter().map(|p| p.to_string()).collect());
     let mut states = String::new();
     for _ in 0..5 {
         let out = Command::new("ps")
@@ -1581,9 +1591,7 @@ fn a_killed_run_leaves_no_group_of_its_job_stopped() {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    for pid in &pids {
-        let _ = Command::new("kill").args(["-9", pid]).status();
-    }
+    drop(guard);
     assert!(
         !states.is_empty() && !states.contains('T'),
         "left stopped: {states}"
