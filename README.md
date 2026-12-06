@@ -8,6 +8,33 @@ This repository is the daemon and its contracts. The design is in the Galley rep
 (`docs/design/2026-11-15-device-capacity.md`). **Status:** the local half, the report to
 Galley, and the first slice of placing work on other machines.
 
+## Agents: `press`, the allowlist
+
+`press` is the one command an agent may run on a machine without asking anyone. It offers
+Pressroom's own commands except `run` (which runs any command) and `person` (the person's
+own say over their machine), devdisk's disk and simulator commands as `press disk …` and
+`press sim …`, and `press do KIND`, which runs the machine owner's recipe for the repository
+you are in. Nothing else. A harness allows `press` whole, and `press allowlist` prints the
+rule for each harness (Claude Code, Codex, and those that allow a program by its path).
+Contract: `contracts/agent-v1.md`.
+
+```sh
+press status
+press disk status --need 4G
+press disk clean --need 4G --apply
+UDID=$(press sim acquire --owner "$SESSION_ID" --device-type "iPhone 18 Pro" --boot)
+press do test                         # recipes/<repo>-test.conf, run here on a snapshot
+press help                            # everything it offers, and what it never will
+```
+
+The owner adds a build, test or release step to the allowlist by writing a recipe in
+`~/.pressroom/recipes/` (`contracts/job-v1.md`); the agent fills in only what the recipe's
+patterns allow. Do not allow `pressroom` or `devdisk` in a harness: `press` is the rule.
+
+devdisk lives in this repository (`apps/devdisk`, Swift, macOS) and ships in the same
+release: `pressroom`, `press` and `devdisk` sit side by side in the app, and press runs only
+the programs beside it.
+
 ## Install
 
 On a Mac with Apple silicon, the menu bar app with the daemon inside it:
@@ -17,7 +44,8 @@ brew install --cask luff-llc/tap/pressroom
 ```
 
 Open Pressroom once. It starts the daemon at login unless one is already running, and links
-the `pressroom` command. On Linux, build from source (below) and use `deploy/pressroom.service`.
+the `pressroom` and `press` commands. devdisk comes inside it and is the daemon's cleaner
+unless `machine.conf` names another. On Linux, build from source (below) and use `deploy/pressroom.service`.
 
 ## Use
 
@@ -63,9 +91,9 @@ says `--device`; one runs at a time. Rules 23 to 28 of the contract.
 
 ## Disk admission and leases
 
-`run --disk-gb` declares what a job will write above the free-space floor. Set
-`cleaner = /absolute/path/to/devdisk` in `~/.pressroom/machine.conf` to have Pressroom
-ask devdisk to free the shortfall when the head of the queue waits on disk or when
+`run --disk-gb` declares what a job will write above the free-space floor. Pressroom asks
+the devdisk shipped beside it (or the program `cleaner = /absolute/path` in
+`~/.pressroom/machine.conf` names) to free the shortfall when the head of the queue waits on disk or when
 measured free disk drops below the floor. `status` shows cleanup in progress and any
 remaining shortfall. The daemon measures actual free space before admitting work.
 Without a cleaner configured, work waits for room. Rules 37 to 39.

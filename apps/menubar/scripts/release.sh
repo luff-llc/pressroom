@@ -1,6 +1,6 @@
 #!/bin/sh
 # Make a notarized release of Pressroom for macOS (Apple silicon): the menu bar app with the
-# daemon inside, signed as LUFF LLC, notarized and stapled.
+# daemon, press and devdisk inside, signed as LUFF LLC, notarized and stapled.
 # Usage: scripts/release.sh VERSION    (VERSION must equal Cargo.toml's)
 # Needs: LUFF LLC's Developer ID in the keychain, and `asc` signed in with an App Store
 # Connect API key of the LUFF LLC team (asc auth status). Start it through pressroom:
@@ -17,7 +17,15 @@ out="$root/dist/$version"
 rm -rf "$out" && mkdir -p "$out"
 
 (cd "$root" && CARGO_TARGET_DIR="$root/target" cargo build --release --locked)
-PRESSROOM_DAEMON="$root/target/release/pressroom" "$here/scripts/bundle.sh" "$out" >/dev/null
+devdisk_version=$(sed -n 's/.*static let version = "\(.*\)"/\1/p' "$root/apps/devdisk/Sources/DevDiskCore/DevDiskCommandLine.swift")
+(cd "$root/apps/devdisk" && swift build -c release --jobs "${PRESSROOM_THREADS:-4}" --product devdisk)
+devdisk_bin=$(cd "$root/apps/devdisk" && swift build -c release --show-bin-path)/devdisk
+"$devdisk_bin" version | grep -qx "$devdisk_version" || { echo "release.sh: devdisk build does not say $devdisk_version" >&2; exit 1; }
+PRESSROOM_DAEMON="$root/target/release/pressroom" PRESSROOM_PRESS="$root/target/release/press" \
+    PRESSROOM_DEVDISK="$devdisk_bin" "$here/scripts/bundle.sh" "$out" >/dev/null
+for tool in pressroom press devdisk; do
+    [ -x "$out/Pressroom.app/Contents/MacOS/$tool" ] || { echo "release.sh: $tool missing from the app" >&2; exit 1; }
+done
 app="$out/Pressroom.app"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"

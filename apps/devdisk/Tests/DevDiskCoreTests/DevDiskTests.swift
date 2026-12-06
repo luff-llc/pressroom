@@ -1119,6 +1119,17 @@ final class DevDiskTests: XCTestCase {
         XCTAssertTrue(commands.contains { $0.contains("Claude") }, "an ancestor that is not this invocation still counts")
     }
 
+    func testInvocationThroughPressIsNotAUseOfThePathsItNames() {
+        let ps = """
+          100     1 /Applications/Claude.app/Contents/MacOS/Claude --project /tmp/work/site
+          200   100 /bin/zsh -c press disk clean --path /tmp/work/site --apply
+          300   200 /Applications/Pressroom.app/Contents/MacOS/devdisk clean --path /tmp/work/site --apply
+        """
+        let commands = Activity.othersCommands(psOutput: ps, pid: 300)
+        XCTAssertEqual(commands, ["/Applications/Claude.app/Contents/MacOS/Claude --project /tmp/work/site"],
+                       "the shell that ran press disk carries this invocation")
+    }
+
     func testFreshCachesNeedReview() throws {
         let o = try options([.caches])
         let registry = try make("home/.cargo/registry/cache/index.crates.io", daysOld: 2)

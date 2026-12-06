@@ -123,6 +123,7 @@ A pattern is literal text in which `*` stands for one or more of `A-Z a-z 0-9 _ 
    free threads, less a penalty for each job waiting. The choice is advisory: the chosen
    machine admits by its own rules, so two placers that choose it at once make one wait.
 
+
 **While it runs, and after.**
 
 10. A job does not depend on the connection that placed it. Its output goes to its
@@ -146,6 +147,11 @@ A pattern is literal text in which `*` stands for one or more of `A-Z a-z 0-9 _ 
     It runs `job probe`, `job run`, `job show ID` or `job fetch ID` from
     `SSH_ORIGINAL_COMMAND`, an id being letters, digits, `-` and `_`, and refuses anything
     else, so the key that places work cannot open a shell.
+14. **Here.** `place --here` places on this machine only, as a `local` machine named `here`,
+    without reading `machines.conf`, and its `--repo` defaults to the repository the source
+    folder is in (local rule 30's name). It is how `press do KIND` runs a recipe
+    (agent-v1.md rule A9). Every other rule holds: the recipe is the owner's, the work runs
+    on a snapshot in a lane, and its results come back to `pressroom-results/<id>`.
 
 ## The request
 

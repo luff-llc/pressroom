@@ -1,7 +1,7 @@
 import Foundation
 
 public enum DevDiskCommandLine {
-    public static let version = "0.10.9"
+    public static let version = "0.11.0"
 
     static let usage = """
     devdisk \(version): explain and reclaim disk space used by local development
@@ -12,7 +12,7 @@ public enum DevDiskCommandLine {
                                               safe findings make room (exit 3 when there is not room)
       devdisk scan   [filters] [--json]       list what is using space, by category and tier
       devdisk clean  <selection> [--apply]    remove findings; a dry run unless --apply is given
-      devdisk sim    <status|acquire|release|reap>   shared simulator pool; see `devdisk sim help`
+      devdisk sim    <status|acquire|release|reap>   shared simulator pool; see `press sim help`
       devdisk where [path] [--depth 4] [--min-size 2G] [--budget 60s] [--json]   size tree of a folder
                                               (default home), opening every part over --min-size, rule or
                                               no rule. Stops after --budget (0 = none) and says so.
@@ -273,7 +273,7 @@ public enum DevDiskCommandLine {
         let total = { (tier: String) in formatBytes(report.totals[tier] ?? 0) }
         print("\nScanned in \(report.seconds)s\(report.sizesFromCache > 0 ? ", \(report.sizesFromCache) sizes reused from the last hour (--no-cache to re-measure)" : "").")
         print("TOTAL  safe \(total("safe"))   review \(total("review"))   info \(total("info"))")
-        print("Reclaim the safe tier with `devdisk clean --all-safe` (dry run), then add --apply.")
+        print("Reclaim the safe tier with `press disk clean --all-safe` (dry run), then add --apply.")
     }
 
     static func printHidden(_ r: HiddenReport) {
@@ -307,7 +307,7 @@ public enum DevDiskCommandLine {
         }
         print("Not enough room for \(formatBytes(plan.needBytes)): \(formatBytes(max(0, room))) above the \(formatBytes(plan.floorBytes)) floor, short by \(formatBytes(plan.shortfallBytes)).")
         guard !plan.findings.isEmpty else {
-            print("No safe findings to clean; see `devdisk scan` for review items.")
+            print("No safe findings to clean; see `press disk scan` for review items.")
             return
         }
         print(plan.coverable ? "These safe findings would make room (\(formatBytes(plan.findingsBytes)) measured; shared APFS blocks can free less):"
@@ -330,7 +330,7 @@ public enum DevDiskCommandLine {
         let bytes = results.filter { $0.outcome == (apply ? "removed" : "would-remove") }.reduce(Int64(0)) { $0 + $1.bytes }
         if apply {
             let after = VolumeStatus.read()
-            print("\nRemoved \(formatBytes(bytes)). Free space: \(formatBytes(before.freeBytes)) -> \(formatBytes(after.freeBytes)). APFS can take minutes to report freed space; check again with `devdisk status`.")
+            print("\nRemoved \(formatBytes(bytes)). Free space: \(formatBytes(before.freeBytes)) -> \(formatBytes(after.freeBytes)). APFS can take minutes to report freed space; check again with `press disk status`.")
             let deleted = Cleaner.trackedDeletions(results)
             if !deleted.isEmpty {
                 print("\nWARNING: tracked files are gone in:")

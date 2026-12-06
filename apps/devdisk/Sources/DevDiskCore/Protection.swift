@@ -25,7 +25,8 @@ public struct Activity: Sendable {
 
     /// Command lines from `ps -axo pid=,ppid=,command=`, leaving out this process and the
     /// shells that launched it. `devdisk clean --path X` names X on its own command line, and
-    /// so does the `sh -c "devdisk clean --path X"` around it; neither is a use of X.
+    /// so does the `sh -c "press disk clean --path X"` (or `devdisk …`) around it; neither is a
+    /// use of X. press replaces itself with devdisk, so the shell names press, not devdisk.
     static func othersCommands(psOutput: String, pid: Int32) -> [String] {
         var rows: [Int32: (parent: Int32, command: String)] = [:]
         for line in psOutput.split(separator: "\n") {
@@ -36,7 +37,8 @@ public struct Activity: Sendable {
         var own: Set<Int32> = [pid]
         var cursor = rows[pid]?.parent
         // Only ancestors that carry this invocation; an editor or agent further up is a real process.
-        while let id = cursor, let row = rows[id], !own.contains(id), row.command.contains("devdisk") {
+        while let id = cursor, let row = rows[id], !own.contains(id),
+          row.command.contains("devdisk") || row.command.contains("press disk ") {
             own.insert(id)
             cursor = row.parent
         }

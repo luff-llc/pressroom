@@ -497,7 +497,7 @@ enum Rules {
                               temp?.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil,
                               (used ?? Int.max) >= Int(limits.tempAge / 86400) {
                         finding.tier = .safe
-                        finding.reason = "temporary simulator \(name) (\(runtimeName)) unused for \(simulatorAge(used)); `devdisk sim reap --apply` removes these too"
+                        finding.reason = "temporary simulator \(name) (\(runtimeName)) unused for \(simulatorAge(used)); `press sim reap --apply` removes these too"
                     } else if !leased.contains(udid), device["state"] as? String == "Shutdown",
                               stockNames.contains(name), (used ?? Int.max) >= 1 {
                         finding.tier = .review

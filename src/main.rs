@@ -91,6 +91,8 @@ pressroom: the gatekeeper for work on this machine
         --class CLASS       waiting, gate or batch (default batch)
         --id ID             the job's id (default made up)
         --holder WHO        who is asking
+        --here              this machine only, without machines.conf; --repo defaults to the
+                            repository the source folder is in
         --dry-run           show the choice and the request; run nothing
 
   pressroom job probe | run | show ID | fetch ID | ssh
@@ -99,6 +101,10 @@ pressroom: the gatekeeper for work on this machine
   pressroom job recipes             the recipes this machine has, and any it cannot read
 
 Files live in $PRESSROOM_HOME, else ~/.pressroom. Limits are in machine.conf there.
+
+Agents use `press`, which offers only what they may run without asking (no `run`, no
+`person`) plus devdisk's disk and simulator commands; `press help` lists it and `press
+allowlist` gives each agent harness its rule. contracts/agent-v1.md.
 ";
 
 fn usage(why: &str) -> ! {
@@ -372,7 +378,7 @@ fn main() {
                 "--id",
                 "--holder",
             ];
-            let (options, extra) = split(rest, &["--dry-run"], &valued);
+            let (options, extra) = split(rest, &["--dry-run", "--here"], &valued);
             if !extra.is_empty() {
                 usage("place takes options only; a request never carries a command");
             }
@@ -390,6 +396,7 @@ fn main() {
                 results: None,
                 id: None,
                 dry_run: false,
+                here: false,
             };
             let pair = |name: &str, value: &str| -> (String, String) {
                 match value.split_once('=') {
@@ -411,7 +418,19 @@ fn main() {
                     "--class" => a.class = value,
                     "--id" => a.id = Some(value),
                     "--holder" => a.holder = value,
+                    "--here" => a.here = true,
                     _ => a.dry_run = true,
+                }
+            }
+            if a.here && a.machine.is_some() {
+                usage("place takes --here or --machine, not both");
+            }
+            if a.repo.is_empty() && a.here {
+                // job-v1.md rule 14: here, the repository is the one the source folder is in.
+                let source = std::fs::canonicalize(&a.source).unwrap_or_else(|_| a.source.clone());
+                a.repo = lane::repository(&source).unwrap_or_default();
+                if a.repo.is_empty() {
+                    usage("place --here outside a git repository needs --repo");
                 }
             }
             if a.repo.is_empty() || a.kind.is_empty() {

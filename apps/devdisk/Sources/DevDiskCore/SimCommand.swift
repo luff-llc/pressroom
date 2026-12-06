@@ -135,7 +135,7 @@ enum SimCommand {
             case "--pool-max":
                 guard let n = value().flatMap(Int.init), n > 0 else { return fail("--pool-max needs a positive number") }
                 limits.poolMax = n
-            default: return fail("unknown option \(flag); run `devdisk sim help`")
+            default: return fail("unknown option \(flag); run `press sim help`")
             }
         }
         let now = Date()
@@ -312,7 +312,7 @@ enum SimCommand {
                 if json { emit(acquired) } else {
                     print(acquired.udid)
                     var note = "devdisk: lease \(acquired.lease) on \(acquired.name) for \(formatDuration(limits.leaseTTL)); "
-                        + "end it with `devdisk sim release --lease \(acquired.lease)`"
+                        + "end it with `press sim release --lease \(acquired.lease)`"
                     for name in acquired.shutStrays {
                         note += "\ndevdisk: shut down \(name), booted with no lease and unused, to make room"
                     }
@@ -326,10 +326,10 @@ enum SimCommand {
                 if json { emit(refusal) } else {
                     var lines = ["devdisk: no simulator available: \(refusal.message)"]
                     for lease in refusal.holders {
-                        lines.append("  held by \(lease.owner) (lease \(lease.leaseID)) for another \(formatDuration(lease.expiresAt.timeIntervalSince(now))); ask them to run `devdisk sim release --lease \(lease.leaseID)`")
+                        lines.append("  held by \(lease.owner) (lease \(lease.leaseID)) for another \(formatDuration(lease.expiresAt.timeIntervalSince(now))); ask them to run `press sim release --lease \(lease.leaseID)`")
                     }
                     if !refusal.unownedBooted.isEmpty {
-                        lines.append("  booted with no lease: \(refusal.unownedBooted.joined(separator: ", ")); `devdisk sim reap` can shut idle ones down")
+                        lines.append("  booted with no lease: \(refusal.unownedBooted.joined(separator: ", ")); `press sim reap` can shut idle ones down")
                     }
                     FileHandle.standardError.write(Data((lines.joined(separator: "\n") + "\n").utf8))
                 }
@@ -450,7 +450,7 @@ enum SimCommand {
             return actions.contains { $0.outcome == "failed" } ? 1 : 0
 
         default:
-            return fail("unknown sim command \(verb); run `devdisk sim help`")
+            return fail("unknown sim command \(verb); run `press sim help`")
         }
     }
 

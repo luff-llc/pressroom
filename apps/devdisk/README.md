@@ -5,13 +5,18 @@ that is safe to reclaim. It is built for coding agents as much as for people: ev
 has `--json`, removal is a dry run by default, and only paths the scanner itself found can be
 removed.
 
+devdisk is part of Pressroom (`../../README.md`) and ships inside its release. Agents run
+it through `press`, the command they may run without asking: `press disk status`,
+`press disk clean --need 4G --apply`, `press sim acquire …`. The examples below say
+`devdisk`; through press, put `press disk` in its place, and `press sim` for `devdisk sim`.
+
 ## Install
 
 ```sh
-brew install luff-llc/tap/devdisk
+brew install --cask luff-llc/tap/pressroom
 ```
 
-Or from source:
+Or from source (this folder):
 
 ```sh
 swift build -c release

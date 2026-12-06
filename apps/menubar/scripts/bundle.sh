@@ -22,5 +22,13 @@ if [ -n "${PRESSROOM_DAEMON:-}" ]; then
     mkdir -p "$app/Contents/Library/LaunchAgents"
     cp Resources/works.luff.pressroom.daemon.plist "$app/Contents/Library/LaunchAgents/"
 fi
+# press and devdisk sit beside pressroom (contracts/agent-v1.md rules A2 and A14): press runs
+# only the programs in its own folder. scripts/release.sh sets both.
+if [ -n "${PRESSROOM_PRESS:-}" ]; then
+    cp "$PRESSROOM_PRESS" "$app/Contents/MacOS/press"
+fi
+if [ -n "${PRESSROOM_DEVDISK:-}" ]; then
+    cp "$PRESSROOM_DEVDISK" "$app/Contents/MacOS/devdisk"
+fi
 "$here/scripts/sign.sh" "$app"
 echo "$app"

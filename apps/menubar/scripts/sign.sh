@@ -11,14 +11,22 @@ if [ -z "$identity" ] && security find-identity -v -p codesigning | grep -qF "\"
     identity=$luff
 fi
 daemon="$app/Contents/MacOS/pressroom"
+# The command-line tools inside, each signed as itself: pressroom, press, devdisk.
+tools="pressroom:works.luff.pressroom press:works.luff.press devdisk:works.luff.devdisk"
 if [ -z "$identity" ] || [ "$identity" = "-" ]; then
     echo "sign.sh: no LUFF LLC Developer ID on this Mac; signing ad hoc (fine on this Mac only)" >&2
-    [ -f "$daemon" ] && codesign --force --sign - --timestamp=none --identifier works.luff.pressroom "$daemon"
+    for t in $tools; do
+        f="$app/Contents/MacOS/${t%%:*}"
+        [ -f "$f" ] && codesign --force --sign - --timestamp=none --identifier "${t#*:}" "$f"
+    done
     codesign --force --sign - --timestamp=none "$app"
 else
     # Nested code first, then the app around it.
-    [ -f "$daemon" ] && codesign --force --options runtime --timestamp \
-        --identifier works.luff.pressroom --sign "$identity" "$daemon"
+    for t in $tools; do
+        f="$app/Contents/MacOS/${t%%:*}"
+        [ -f "$f" ] && codesign --force --options runtime --timestamp \
+            --identifier "${t#*:}" --sign "$identity" "$f"
+    done
     codesign --force --options runtime --timestamp --sign "$identity" "$app"
 fi
 codesign --verify --strict "$app"
