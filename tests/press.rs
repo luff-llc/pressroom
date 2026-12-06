@@ -1,14 +1,13 @@
 //! press, the agents' allowlist, end to end (contracts/agent-v1.md): it runs only what its
-//! table holds, only from its own folder, and `press do` runs an owner's recipe here.
+//! table holds, only from its own folder, with an environment of its own.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 
 const PRESS: &str = env!("CARGO_BIN_EXE_press");
-const PRESSROOM: &str = env!("CARGO_BIN_EXE_pressroom");
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_string()
@@ -35,14 +34,19 @@ fn kit(name: &str) -> PathBuf {
     script(&dir.join("pressroom"), "echo \"pressroom $*\"; exit 7");
     script(
         &dir.join("devdisk"),
-        "echo \"devdisk $*\"; echo \"PATH=$PATH\"",
+        "echo \"devdisk $*\"; echo \"PATH=$PATH\"; echo \"HOME=$HOME\"; echo \"ROOTS=[$DEVDISK_ROOTS]\"; echo \"HOLDER=$PRESSROOM_HOLDER\"",
     );
     dir
 }
 
 fn press(dir: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(dir.join("press"));
-    command.args(args).env("PATH", "/usr/bin:/bin");
+    command
+        .args(args)
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/tmp/not-the-home")
+        .env("DEVDISK_ROOTS", "/tmp/elsewhere")
+        .env("PRESSROOM_HOLDER", "agent:test");
     output(&mut command)
 }
 
@@ -77,18 +81,21 @@ fn passes_allowed_commands_to_the_programs_beside_it() {
     );
     let real = dir.canonicalize().unwrap();
     assert!(
-        said.contains(&format!("PATH={}:/usr/bin:/bin", real.display())),
-        "devdisk finds the pressroom shipped with it (rule A13): {said}"
+        said.contains(&format!("PATH={}:/opt/homebrew/bin:", real.display())),
+        "press's own folder first, then the system's, never the caller's (rule A13): {said}"
     );
+    assert!(
+        !said.contains("HOME=/tmp/not-the-home"),
+        "HOME from the user database: {said}"
+    );
+    assert!(
+        said.contains("ROOTS=[]"),
+        "DEVDISK_ROOTS is the owner's: {said}"
+    );
+    assert!(said.contains("HOLDER=agent:test"), "{said}");
 
     let out = press(&dir, &["sim", "acquire", "--owner", "s1", "--boot"]);
     assert!(text(&out.stdout).starts_with("devdisk sim acquire --owner s1 --boot"));
-
-    let out = press(&dir, &["do", "check", "--param", "script=checks/ok.sh"]);
-    assert_eq!(
-        text(&out.stdout),
-        "pressroom place --here --kind check --param script=checks/ok.sh"
-    );
 }
 
 #[test]
@@ -99,7 +106,14 @@ fn refuses_what_is_not_on_the_allowlist_and_runs_nothing() {
         &["person", "hold"],
         &["job", "run"],
         &["job", "ssh"],
-        &["disk", "clean", "--all-safe", "--allow-review", "--apply"],
+        &[
+            "disk",
+            "clean",
+            "--path",
+            "/tmp/x",
+            "--allow-review",
+            "--apply",
+        ],
         &["push"],
         &["disk"],
     ] {
@@ -110,7 +124,7 @@ fn refuses_what_is_not_on_the_allowlist_and_runs_nothing() {
     }
     let out = press(&dir, &["run", "--", "x"]);
     assert!(
-        text(&out.stderr).contains("press do KIND"),
+        text(&out.stderr).contains("ask for it"),
         "says what to do instead"
     );
 }
@@ -152,120 +166,47 @@ fn allowlist_names_press_alone_and_its_real_path() {
         json.contains(&format!("\"byPath\":[\"{}\"]", real.display())),
         "{json}"
     );
-    assert!(json.contains("\"claudeCode\":[\"Bash(press)\",\"Bash(press *)\"]"));
+    assert!(
+        json.contains(&format!(
+            "\"claudeCode\":[\"Bash({0})\",\"Bash({0} *)\",",
+            real.display()
+        )),
+        "the absolute path first: {json}"
+    );
     assert!(!json.contains("Bash(pressroom"));
     let help = text(&press(&dir, &["help"]).stdout);
     assert!(help.contains("press disk clean") && help.contains("Never here: press run"));
 }
 
-/// A real daemon and a real repository: `press do` runs the owner's recipe on this machine
-/// with no machines.conf, and refuses a parameter the recipe does not allow.
-struct World {
-    root: PathBuf,
-    home: PathBuf,
-    repo: PathBuf,
-    daemon: Child,
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        let _ = self.daemon.kill();
-        let _ = self.daemon.wait();
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn world() -> World {
-    let root = scratch("do");
-    let home = root.join("h");
-    let repo = root.join("demo");
-    fs::create_dir_all(home.join("recipes")).unwrap();
-    fs::write(
-        home.join("machine.conf"),
-        "kind = worker\nshare_away = 1\nmemory_reserve_gb = 0\ndisk_floor_gb = 0\ngrace_hours = 0\n",
-    )
-    .unwrap();
-    fs::write(
-        home.join("recipes/demo-check.conf"),
-        "repo = demo\nkind = check\nargv = sh {script} {results}\nparam script = checks/*.sh\nthreads = 1\nmemory_gb = 1\ntimeout_minutes = 1\n",
-    )
-    .unwrap();
-    fs::create_dir_all(repo.join("checks")).unwrap();
-    fs::write(repo.join("checks/ok.sh"), "echo made > \"$1/out.txt\"\n").unwrap();
-    let git = |args: &[&str]| {
-        let st = Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(st.status.success(), "git {args:?}");
-    };
-    git(&["init", "-q"]);
-    git(&["add", "checks/ok.sh"]);
-    git(&[
-        "-c",
-        "user.name=t",
-        "-c",
-        "user.email=t@example.com",
-        "commit",
-        "-q",
-        "-m",
-        "one",
-    ]);
-    let daemon = Command::new(PRESSROOM)
-        .arg("daemon")
-        .env("PRESSROOM_HOME", &home)
-        .env("PRESSROOM_TEST_LOAD", "0")
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let w = World {
-        root,
-        home,
-        repo,
-        daemon,
-    };
-    let until = Instant::now() + Duration::from_secs(10);
-    while !w.press(&["status", "--json"]).status.success() {
-        assert!(Instant::now() < until, "daemon did not start");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    w
-}
-
-impl World {
-    fn press(&self, args: &[&str]) -> Output {
-        Command::new(PRESS)
-            .args(args)
-            .current_dir(&self.repo)
-            .env("PRESSROOM_HOME", &self.home)
-            .env("PRESSROOM_HOLDER", "agent:test")
-            .output()
-            .unwrap()
+#[test]
+fn placed_work_and_recipes_are_not_on_the_allowlist() {
+    let dir = kit("place");
+    for args in [
+        &["do", "check"][..],
+        &["place", "--repo", "r", "--kind", "k"],
+        &["service", "restart"],
+    ] {
+        let out = press(&dir, args);
+        assert_eq!(out.status.code(), Some(64), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?} ran something");
     }
 }
 
 #[test]
-fn press_do_runs_the_recipe_here_without_machines_conf() {
-    let w = world();
-    assert!(!w.home.join("machines.conf").exists());
-    let out = w.press(&[
-        "do",
-        "check",
-        "--param",
-        "script=checks/ok.sh",
-        "--id",
-        "do-1",
-    ]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let made = fs::read_to_string(w.repo.join("pressroom-results/do-1/out/out.txt")).unwrap();
-    assert_eq!(made.trim(), "made");
-
-    let out = w.press(&["do", "check", "--param", "script=../../etc/passwd"]);
-    assert!(
-        !out.status.success(),
-        "a value outside the recipe's patterns is refused"
-    );
-    let out = w.press(&["do", "deploy"]);
-    assert!(!out.status.success(), "no recipe, no run");
+fn a_placement_id_that_is_not_a_plain_name_is_refused_before_anything() {
+    let out = Command::new(env!("CARGO_BIN_EXE_pressroom"))
+        .args([
+            "place",
+            "--repo",
+            "demo",
+            "--kind",
+            "check",
+            "--id",
+            "../../outside",
+        ])
+        .env("PRESSROOM_HOME", "/nonexistent-press-home")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(64));
+    assert!(text(&out.stderr).contains("--id is letters"));
 }

@@ -37,12 +37,21 @@ public struct Activity: Sendable {
         var own: Set<Int32> = [pid]
         var cursor = rows[pid]?.parent
         // Only ancestors that carry this invocation; an editor or agent further up is a real process.
-        while let id = cursor, let row = rows[id], !own.contains(id),
-          row.command.contains("devdisk") || row.command.contains("press disk ") {
+        while let id = cursor, let row = rows[id], !own.contains(id), carriesInvocation(row.command) {
             own.insert(id)
             cursor = row.parent
         }
         return rows.filter { !own.contains($0.key) }.map(\.value.command)
+    }
+
+    /// Whether an ancestor's command line is only this invocation: devdisk, or press passing a
+    /// disk or sim command on, perhaps inside `sh -c`. A shell running anything else as well
+    /// (`;`, `&&`, `|`, a new line) is a real use of what it names.
+    static func carriesInvocation(_ command: String) -> Bool {
+        guard command.contains("devdisk") || command.contains("press disk ") || command.contains("press sim ") else {
+            return false
+        }
+        return !command.contains(where: { ";&|\n`$(".contains($0) })
     }
 
     /// Every absolute path that appears in a LaunchAgent's program, arguments or working directory.

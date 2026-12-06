@@ -1130,6 +1130,35 @@ final class DevDiskTests: XCTestCase {
                        "the shell that ran press disk carries this invocation")
     }
 
+    func testAShellDoingMoreThanThisInvocationStillCounts() {
+        let ps = """
+          200     1 /bin/zsh -c press disk clean --path /tmp/work/site --apply; node /tmp/work/site/server.js
+          300   200 /Applications/Pressroom.app/Contents/MacOS/devdisk clean --path /tmp/work/site --apply
+        """
+        let commands = Activity.othersCommands(psOutput: ps, pid: 300)
+        XCTAssertEqual(commands.count, 1, "a shell that also runs the site is a use of it")
+    }
+
+    func testOnlyWhatWasMadeInTheLastDayCanBeClaimedAsBuildOrScratch() throws {
+        let o = try options([.tmp])
+        let store = try claimStore(o)
+        let fresh = try make("tmp/fresh-clone")
+        let old = try make("tmp/someone-elses-checkout")
+        try fm.setAttributes([.creationDate: Date().addingTimeInterval(-3 * 86400)], ofItemAtPath: old)
+        XCTAssertThrowsError(try Claims.claim([fresh, old], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store))
+        XCTAssertTrue(Claims.live(store).isEmpty, "a refusal claims nothing, not even the fresh path")
+        XCTAssertThrowsError(try Claims.claim([old], kind: .build, holder: "devdisk:a", ttl: 3600, store: store))
+        XCTAssertNoThrow(try Claims.claim([old], kind: .worktree, holder: "devdisk:a", ttl: 3600, store: store),
+                         "a worktree claim is removed only when clean and pushed, so age does not matter")
+        let first = try Claims.claim([fresh], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store)
+        XCTAssertEqual(first.count, 1)
+        try fm.setAttributes([.creationDate: Date().addingTimeInterval(-3 * 86400)], ofItemAtPath: fresh)
+        XCTAssertNoThrow(try Claims.claim([fresh], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store),
+                         "the same owner renews its own claim after a day")
+        XCTAssertThrowsError(try Claims.claim([fresh], kind: .scratch, holder: "devdisk:b", ttl: 3600, store: store),
+                             "another owner cannot take it over as scratch")
+    }
+
     func testFreshCachesNeedReview() throws {
         let o = try options([.caches])
         let registry = try make("home/.cargo/registry/cache/index.crates.io", daysOld: 2)

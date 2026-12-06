@@ -11,29 +11,27 @@ Galley, and the first slice of placing work on other machines.
 ## Agents: `press`, the allowlist
 
 `press` is the one command an agent may run on a machine without asking anyone. It offers
-Pressroom's own commands except `run` (which runs any command) and `person` (the person's
-own say over their machine), devdisk's disk and simulator commands as `press disk …` and
-`press sim …`, and `press do KIND`, which runs the machine owner's recipe for the repository
-you are in. Nothing else. A harness allows `press` whole, and `press allowlist` prints the
-rule for each harness (Claude Code, Codex, and those that allow a program by its path).
-Contract: `contracts/agent-v1.md`.
+Pressroom's commands that run nothing (status, leases, lanes, prune), and devdisk's disk and
+simulator commands as `press disk …` and `press sim …`. Never `run` (it runs any command),
+`person` (the person's own say over their machine), `service`, `place` or recipes (they run
+code from the agent's tree outside its harness), or cleaning review findings. A harness
+allows `press` whole; `press allowlist` prints the rule for each harness (Claude Code, Codex,
+and those that allow a program by its path). Contract: `contracts/agent-v1.md`.
 
 ```sh
 press status
 press disk status --need 4G
 press disk clean --need 4G --apply
 UDID=$(press sim acquire --owner "$SESSION_ID" --device-type "iPhone 18 Pro" --boot)
-press do test                         # recipes/<repo>-test.conf, run here on a snapshot
 press help                            # everything it offers, and what it never will
 ```
 
-The owner adds a build, test or release step to the allowlist by writing a recipe in
-`~/.pressroom/recipes/` (`contracts/job-v1.md`); the agent fills in only what the recipe's
-patterns allow. Do not allow `pressroom` or `devdisk` in a harness: `press` is the rule.
+press runs only the `pressroom` and `devdisk` beside it, with an environment of its own:
+the caller's `PATH`, `HOME` and devdisk's settings never reach them. Do not allow
+`pressroom` or `devdisk` in a harness: `press` is the rule.
 
 devdisk lives in this repository (`apps/devdisk`, Swift, macOS) and ships in the same
-release: `pressroom`, `press` and `devdisk` sit side by side in the app, and press runs only
-the programs beside it.
+release: `pressroom`, `press` and `devdisk` sit side by side in the app.
 
 ## Install
 

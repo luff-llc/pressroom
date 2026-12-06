@@ -164,7 +164,10 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
     let path = layout.config();
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(config),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            config.cleaner = shipped_cleaner();
+            return Ok(config);
+        }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
     for (i, line) in text.lines().enumerate() {

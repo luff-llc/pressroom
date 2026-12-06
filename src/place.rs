@@ -342,8 +342,6 @@ pub struct PlaceArgs {
     pub results: Option<PathBuf>,
     pub id: Option<String>,
     pub dry_run: bool,
-    /// This machine only, whatever `machines.conf` says or whether it exists (job-v1.md rule 14).
-    pub here: bool,
 }
 
 fn say(text: &str) {
@@ -415,22 +413,15 @@ fn probe(target: &Target) -> Result<Value, String> {
 /// `pressroom place`: choose a machine, run the work there, bring the results here.
 pub fn place(layout: &Layout, a: PlaceArgs) -> i32 {
     let conf = layout.home.join("machines.conf");
-    let targets = if a.here {
-        Ok(vec![Target {
-            name: "here".into(),
-            reach: Reach::Local,
-        }])
-    } else {
-        std::fs::read_to_string(&conf)
-            .map_err(|_| {
-                format!(
-                    "no {} saying which machines work may be placed on",
-                    conf.display()
-                )
-            })
-            .and_then(|t| parse_machines(&t))
-    };
-    let targets = match targets {
+    let targets = match std::fs::read_to_string(&conf)
+        .map_err(|_| {
+            format!(
+                "no {} saying which machines work may be placed on",
+                conf.display()
+            )
+        })
+        .and_then(|t| parse_machines(&t))
+    {
         Ok(t) if !t.is_empty() => t,
         Ok(_) => {
             say(&format!("{} names no machines", conf.display()));

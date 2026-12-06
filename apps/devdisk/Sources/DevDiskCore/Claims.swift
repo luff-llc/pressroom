@@ -67,12 +67,41 @@ public enum Claims {
         holder.range(of: keepMarker).map { String(holder[..<$0.lowerBound]) } ?? holder
     }
 
+    /// How long after it is made a folder may still be claimed as build or scratch.
+    public static let freshClaimWindow: TimeInterval = 86400
+
+    /// Why `path` is not fresh enough to claim as build or scratch, or nil when it is. `finish`
+    /// removes those whatever they hold, so only something made in the last day can be one:
+    /// an existing checkout or folder cannot be relabelled as this session's scratch.
+    static func notFresh(_ path: String, now: Date = Date()) -> String? {
+        guard let born = (try? FileManager.default.attributesOfItem(atPath: path))?[.creationDate] as? Date else {
+            return "cannot tell when \(path) was made"
+        }
+        let age = now.timeIntervalSince(born)
+        return age > freshClaimWindow ? "\(path) was made \(formatDuration(age)) ago" : nil
+    }
+
     /// Replace a lease only once the new lease is safely in place.
     static func claim(_ paths: [String], kind: ClaimKind, holder: String, ttl: TimeInterval,
                       store: ClaimStore) throws -> [ClaimStore.Receipt] {
         try store.withLock {
             let current = store.live()
             if let file = current.unreadable.first { throw ClaimError("cannot read pressroom lease file \(file)") }
+            // Every path is checked before any is claimed, so a refusal leaves nothing half done.
+            if kind == .build || kind == .scratch {
+                for path in paths {
+                    let key = PressroomLeases.pathKey(path)
+                    let renewing = current.leases.contains {
+                        claimKind(of: $0) != nil && baseHolder($0.holder) == baseHolder(holder)
+                            && PressroomLeases.pathKey($0.paths[0]) == key
+                    }
+                    if !renewing, let why = notFresh(path) {
+                        throw ClaimError("\(why). Only what this session made in the last day can be claimed as \(kind.rawValue), "
+                            + "because finish removes it whatever it holds. Claim a git worktree with --kind worktree "
+                            + "(removed only when clean and merged or pushed), or a folder of reusable entries with --kind cache.")
+                    }
+                }
+            }
             var seen: Set<String> = []
             var receipts: [ClaimStore.Receipt] = []
             for path in paths {

@@ -28,7 +28,8 @@ enum Guide {
     - Run cargo builds through `pressroom run --lane <repo> --toolchain <the pinned toolchain>
       --holder claude:$CLAUDE_CODE_SESSION_ID`, so output lands in pressroom's shared lane and the
       job is attributed to you. Leaving out `--toolchain` creates a second full lane.
-    - Claim every scratch clone, build folder and worktree right after creating it:
+    - Claim every scratch clone, build folder and worktree right after creating it (build and
+      scratch only within a day of making it; older folders can only be claimed as worktree or cache):
       `press disk claim <path> --kind scratch|build|worktree`. Your session id is the owner. Each
       path gets its own Pressroom lease, which lasts 7 days and is renewed by claiming again
       with the same owner and scope.
@@ -75,9 +76,9 @@ enum Guide {
     Cleaning up:
     - `press disk scan --json` lists findings with a `tier`. `safe` is regenerable and unused;
       `press disk clean --category <name> --apply` removes it without asking.
-    - `review` findings need a reason. Remove one with
-      `press disk clean --path <path> --allow-review --apply` only if you created it in this task
-      or the user approved it. Otherwise report it to the user with its size.
+    - `review` findings need a person's decision; `press` does not remove them. Report each to
+      the user with its size. For something you made, claim it when you make it and let
+      `press disk finish` remove it.
     - Never delete `info` findings (models, transcripts, container images) on your own initiative.
     - Do not use `rm -rf` on paths from memory. Remove through devdisk so the path is re-checked
       and the removal is logged in `~/Library/Logs/devdisk.log`.
