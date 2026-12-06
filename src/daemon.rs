@@ -402,15 +402,19 @@ fn claim(layout: &Layout) -> Result<(), String> {
                     .ok()
                     .and_then(|t| t.elapsed().ok())
                     .is_none_or(|age| age < Duration::from_secs(5));
-                let answering = UnixStream::connect(layout.socket()).is_ok();
-                if let Some(pid) = other.filter(|pid| lease::pid_alive(*pid)) {
-                    // Alive and answering, or alive and only just started.
-                    if answering || young {
-                        return Err(format!(
-                            "a pressroom daemon (process {pid}) is already running on {}",
-                            layout.home.display()
-                        ));
-                    }
+                // A live daemon is never replaced, even when its socket does not answer this
+                // process (a sandbox can refuse the connection). Only a file left by a process
+                // that is gone, or whose number now belongs to another program, is replaced.
+                let running = match other {
+                    Some(pid) => lease::pid_alive(pid) && is_pressroom(pid),
+                    None => young,
+                };
+                if running {
+                    return Err(format!(
+                        "a pressroom daemon (process {}) is already running on {}",
+                        other.map_or("starting".to_string(), |p| p.to_string()),
+                        layout.home.display()
+                    ));
                 }
                 let _ = fs::remove_file(&file);
             }
@@ -418,6 +422,22 @@ fn claim(layout: &Layout) -> Result<(), String> {
         }
     }
     Err("another pressroom daemon is starting on this home".into())
+}
+
+/// Whether process `pid` runs a program named pressroom. When it cannot be told, it is
+/// taken to be one: keeping a daemon is the safe mistake.
+fn is_pressroom(pid: u32) -> bool {
+    match std::process::Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let name = String::from_utf8_lossy(&out.stdout);
+            let name = name.trim();
+            name.is_empty() || name.rsplit('/').next().is_some_and(|n| n.starts_with("pressroom"))
+        }
+        _ => true,
+    }
 }
 
 fn send(stream: &mut UnixStream, value: &Value) -> Result<(), String> {
