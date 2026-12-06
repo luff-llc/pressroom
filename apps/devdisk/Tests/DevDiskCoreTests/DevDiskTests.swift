@@ -1195,6 +1195,199 @@ final class DevDiskTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: wt))
     }
 
+    /// Clones and scratch beside claimed or built work: found without configuration, and judged
+    /// as plain clones, bare repositories and folders that are not git.
+    func testDiscoveredRootsJudgeClonesBareReposAndScratch() throws {
+        var o = try options([.worktrees])
+        let home = o.home.path
+        let leases = home + "/.pressroom/leases"
+        try fm.createDirectory(atPath: leases, withIntermediateDirectories: true)
+        func claim(_ id: String, _ path: String, kind: String, expires: Double) throws {
+            try #"{"version":"pressroom.lease/1","id":"\#(id)","holder":"devdisk:claude:t","kind":"\#(kind)","mode":"in-use","paths":["\#(path)"],"created":1,"expires":\#(UInt64(expires))}"#
+                .write(toFile: leases + "/\(id).json", atomically: true, encoding: .utf8)
+        }
+        let now = Date().timeIntervalSince1970
+        let live = try make("home/ci/live")
+        try claim("c1", live, kind: "scratch", expires: now + 86400)
+        let slot = try make("home/.pressroom/lanes/colophon/rust-1.99.1/slot-0")
+        try make("home/luff-ci/wt/colophon-a")
+        try #"{"k":{"origin":"\#(home)/luff-ci/wt/colophon-a"}}"#.write(toFile: slot + "/pressroom-origins.json", atomically: true, encoding: .utf8)
+        try make("home/projects/elsewhere/x")
+        let found = Options.discoveredRoots(home: o.home, existing: o.roots, pressroom: URL(fileURLWithPath: home + "/.pressroom"))
+        XCTAssertEqual(Set(found.map(\.path)), [home + "/ci", home + "/luff-ci/wt"])
+
+        // A remote outside the home, and clones of it under ~/ci.
+        let remote = base.appendingPathComponent("remote.git").path
+        let seed = try make("seed")
+        git("init", "-q", "-b", "main", in: seed)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "one", in: seed)
+        git("clone", "-q", "--bare", seed, remote, in: base.path)
+        func clone(_ name: String) -> String {
+            git("clone", "-q", remote, home + "/ci/" + name, in: base.path)
+            return home + "/ci/" + name
+        }
+        func age(_ path: String, gitDir: String) throws {
+            let old = Date().addingTimeInterval(-40 * 86400)
+            for item in [path] + Files.children(path) + ["index", "HEAD", "FETCH_HEAD", "logs/HEAD"].map({ gitDir + "/" + $0 })
+                where fm.fileExists(atPath: item) {
+                try fm.setAttributes([.modificationDate: old], ofItemAtPath: item)
+            }
+        }
+        let clean = clone("clean")
+        let branch = clone("branch")
+        git("checkout", "-q", "-b", "side", in: branch)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "two", in: branch)
+        git("checkout", "-q", "main", in: branch)
+        let stashed = clone("stashed")
+        try "x".write(toFile: stashed + "/notes.txt", atomically: true, encoding: .utf8)
+        git("add", "notes.txt", in: stashed)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "stash", "-q", in: stashed)
+        let recent = clone("recent")
+        let mirror = home + "/ci/mirror.git"
+        git("clone", "-q", "--bare", remote, mirror, in: base.path)
+        for path in [clean, branch, stashed] { try age(path, gitDir: path + "/.git") }
+        try age(mirror, gitDir: mirror)
+        let notes = try make("home/ci/notes", daysOld: 40)
+        let keys = try make("home/ci/stash-of-keys", daysOld: 40)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: keys)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-40 * 86400)], ofItemAtPath: keys)
+        let scratch = try make("home/ci/old-scratch", daysOld: 40)
+        try claim("c2", scratch, kind: "scratch", expires: now - 10 * 86400)
+
+        o.scratchRoots = found
+        o.roots += found
+        o.activity = Activity(openFiles: [])
+        o.minBytes = 1 << 30
+
+        // Fresh work in ~/ci (the live claim, the recent clone) keeps all of it out of safe.
+        let busy = Scanner.scan(o)
+        let held = busy.findings.first { $0.path == scratch }
+        XCTAssertEqual(held?.tier, .review)
+        XCTAssertTrue(held?.reason.contains("changed within 24 hours") ?? false, held?.reason ?? "missing")
+
+        // Once nothing there is fresh, a process working in it still does.
+        let old = Date().addingTimeInterval(-40 * 86400)
+        try age(recent, gitDir: recent + "/.git")
+        for item in [live] + Files.children(live) { try fm.setAttributes([.modificationDate: old], ofItemAtPath: item) }
+        o.activity = Activity(workingDirectories: [notes], openFiles: [])
+        XCTAssertEqual(Scanner.scan(o).findings.first { $0.path == scratch }?.tier, .review)
+        o.activity = Activity(openFiles: [notes + "/data.bin"])
+        XCTAssertEqual(Scanner.scan(o).findings.first { $0.path == scratch }?.tier, .review)
+
+        o.activity = Activity(openFiles: [])
+        let report = Scanner.scan(o)
+        func finding(_ path: String) -> Finding? { report.findings.first { $0.path == path } }
+        // Every child of a discovered root is listed, whatever its size.
+        XCTAssertNotNil(finding(notes))
+        XCTAssertEqual(finding(keys)?.tier, .info)
+        // Git can see a clone, so devdisk lists it and never removes it, however clean.
+        XCTAssertEqual(finding(clean)?.tier, .review, finding(clean)?.reason ?? "missing")
+        XCTAssertEqual(finding(clean)?.action, Action.none)
+        XCTAssertTrue(finding(clean)?.reason.hasPrefix("plain clone, clean, every commit pushed") ?? false)
+        XCTAssertEqual(finding(branch)?.tier, .review)
+        XCTAssertEqual(finding(branch)?.reason, "plain clone has branches with unpushed commits")
+        XCTAssertEqual(finding(stashed)?.reason, "plain clone has stashes")
+        XCTAssertEqual(finding(mirror)?.tier, .review, finding(mirror)?.reason ?? "missing")
+        XCTAssertEqual(finding(mirror)?.action, Action.none)
+        XCTAssertEqual(finding(notes)?.tier, .review)
+        XCTAssertEqual(finding(scratch)?.tier, .safe, finding(scratch)?.reason ?? "missing")
+        XCTAssertEqual(finding(live)?.tier, .info)
+        XCTAssertNil(finding(remote))
+
+        var request = CleanRequest()
+        request.paths = [clean, scratch]
+        request.apply = true
+        let results = Cleaner.clean(report.findings, request, options: o)
+        XCTAssertNil(results.first { $0.path == clean }, "a clone is never chosen")
+        XCTAssertTrue(fm.fileExists(atPath: clean))
+        XCTAssertEqual(results.first { $0.path == scratch }?.outcome, "removed")
+        XCTAssertFalse(fm.fileExists(atPath: scratch))
+    }
+
+    /// A tool installed in a discovered root (a CI runner) is never offered, not even for review.
+    func testInstalledToolInADiscoveredRootIsKept() throws {
+        var o = try options([.worktrees])
+        let runner = o.home.path + "/actions-runner"
+        let bin = try make("home/actions-runner/bin", daysOld: 40, file: "Runner.Listener")
+        let externals = try make("home/actions-runner/externals", daysOld: 40, file: "node")
+        let diag = try make("home/actions-runner/_diag", daysOld: 40)
+        try make("home/actions-runner", daysOld: 40, file: "runsvc.sh")
+        let old = Date().addingTimeInterval(-40 * 86400)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: runner)
+        let loose = try make("home/ci/pressroom-rel", daysOld: 40, file: "pressroom")
+        let notes = try make("home/ci/notes", daysOld: 40)
+        o.scratchRoots = [URL(fileURLWithPath: runner), URL(fileURLWithPath: o.home.path + "/ci")]
+        o.roots += o.scratchRoots
+        o.minBytes = 1 << 30
+        for activity in [Activity(commands: ["/bin/bash \(runner)/runsvc.sh", "\(bin)/Runner.Listener run"], openFiles: []),
+                         Activity(scheduled: [runner + "/runsvc.sh"], openFiles: [])] {
+            o.activity = activity
+            let report = Scanner.scan(o)
+            for path in [externals, diag] {
+                let finding = report.findings.first { $0.path == path }
+                XCTAssertEqual(finding?.tier, .info, path)
+                XCTAssertTrue(finding?.reason.hasPrefix("kept: part of the tool installed in") ?? false, finding?.reason ?? path)
+            }
+            XCTAssertEqual(report.findings.first { $0.path == bin }?.tier, .info)
+        }
+        // A program running from one folder keeps that folder, not its neighbours.
+        o.activity = Activity(commands: ["\(loose)/pressroom daemon"], openFiles: [])
+        let report = Scanner.scan(o)
+        XCTAssertEqual(report.findings.first { $0.path == loose }?.tier, .info)
+        XCTAssertEqual(report.findings.first { $0.path == notes }?.tier, .review)
+    }
+
+    /// A cache claim inside a discovered root keeps its own rules: an entry quiet past its
+    /// keep-days goes even while a sibling is fresh and CI stays busy around it.
+    func testCacheEntriesIgnoreTheRootWideGuard() throws {
+        var o = try options([.caches, .worktrees])
+        let home = o.home.path
+        let leases = home + "/.pressroom/leases"
+        try fm.createDirectory(atPath: leases, withIntermediateDirectories: true)
+        let quiet = try make("home/luff-ci/wt/colophon-old", daysOld: 4)
+        let fresh = try make("home/luff-ci/wt/colophon-new")
+        try make("home/luff-ci/cargo-target")
+        try #"{"version":"pressroom.lease/1","id":"c1","holder":"devdisk:luff-ci-runner#keep=3","kind":"cache","mode":"in-use","paths":["\#(home)/luff-ci/wt"],"created":1,"expires":\#(UInt64(Date().timeIntervalSince1970 + 86400))}"#
+            .write(toFile: leases + "/c1.json", atomically: true, encoding: .utf8)
+        o.scratchRoots = [URL(fileURLWithPath: home + "/luff-ci")]
+        o.roots += o.scratchRoots
+        o.activity = Activity(openFiles: [])
+        var report = Scanner.scan(o)
+        let entry = report.findings.first { $0.path == quiet && $0.category == .caches }
+        XCTAssertEqual(entry?.tier, .safe, entry?.reason ?? "missing")
+        XCTAssertEqual(report.findings.first { $0.path == fresh && $0.category == .caches }?.tier, .info)
+
+        // Its own open file still keeps it.
+        o.activity = Activity(openFiles: [quiet + "/data.bin"])
+        report = Scanner.scan(o)
+        XCTAssertEqual(report.findings.first { $0.path == quiet && $0.category == .caches }?.tier, .review)
+    }
+
+    /// The runner's install is kept, but entries of its cache-claimed _work folder still go by
+    /// their own keep-days: the install rule never reaches inside the claim.
+    func testRunnerWorkEntriesStayCacheJudged() throws {
+        var o = try options([.caches, .worktrees])
+        let home = o.home.path
+        let runner = home + "/actions-runner"
+        let leases = home + "/.pressroom/leases"
+        try fm.createDirectory(atPath: leases, withIntermediateDirectories: true)
+        let externals = try make("home/actions-runner/externals", daysOld: 40, file: "node")
+        let stale = try make("home/actions-runner/_work/colophon", daysOld: 5)
+        let fresh = try make("home/actions-runner/_work/taupe")
+        try make("home/actions-runner", file: "runsvc.sh")
+        try #"{"version":"pressroom.lease/1","id":"c1","holder":"devdisk:luff-ci-runner#keep=3","kind":"cache","mode":"in-use","paths":["\#(runner)/_work"],"created":1,"expires":\#(UInt64(Date().timeIntervalSince1970 + 86400))}"#
+            .write(toFile: leases + "/c1.json", atomically: true, encoding: .utf8)
+        o.scratchRoots = [URL(fileURLWithPath: runner)]
+        o.roots += o.scratchRoots
+        o.activity = Activity(commands: ["/bin/bash \(runner)/runsvc.sh"], scheduled: [runner + "/runsvc.sh"], openFiles: [])
+        let report = Scanner.scan(o)
+        func finding(_ path: String) -> Finding? { report.findings.first { $0.path == path && $0.category == .caches } ?? report.findings.first { $0.path == path } }
+        XCTAssertEqual(finding(externals)?.tier, .info)
+        XCTAssertEqual(finding(runner + "/_work")?.tier, .info)
+        XCTAssertEqual(finding(stale)?.tier, .safe, finding(stale)?.reason ?? "missing")
+        XCTAssertEqual(finding(fresh)?.tier, .info)
+    }
+
     func testCheckoutsAnAppPinsAreNeverRemoved() throws {
         var o = try options([.tmp])
         let store = try claimStore(o)

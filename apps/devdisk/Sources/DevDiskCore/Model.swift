@@ -67,6 +67,9 @@ public struct Options: Sendable {
     public var home: URL
     public var tmpDirs: [URL]
     public var roots: [URL]
+    /// Roots found from claims and lane origins rather than configured. Plain clones and
+    /// folders that are not git under them are judged too, not only worktrees and build output.
+    public var scratchRoots: [URL] = []
     public var categories: Set<Category>
     public var minBytes: Int64 = 100 << 20
     public var tmpDays = 3
@@ -98,6 +101,60 @@ public struct Options: Sendable {
         self.categories = categories
         self.tmpDirs = tmpDirs ?? Options.defaultTmpDirs()
         self.roots = roots ?? Options.defaultRoots(home: home) + Rules.openclawRoots(home: home)
+        // Where work actually happens: beside what sessions claimed and what Pressroom built.
+        if roots == nil, (ProcessInfo.processInfo.environment["DEVDISK_ROOTS"] ?? "").isEmpty {
+            scratchRoots = Options.discoveredRoots(home: home, existing: self.roots)
+            self.roots += scratchRoots
+        }
+    }
+
+    /// The folders holding claimed paths and the work trees Pressroom's lane builds came from
+    /// (`pressroom-origins.json`, `pressroom-uses.json`): `~/ci`, `~/luff-ci/wt` and the like.
+    /// Only folders inside the home and outside ~/Library and Pressroom's own folder, and none
+    /// inside, or holding, another root, so nothing is walked twice.
+    static func discoveredRoots(home: URL, existing: [URL],
+                                pressroom: URL? = nil) -> [URL] {
+        let folder = pressroom ?? PressroomLeases.folder(home: home)
+        var hints: [String] = PressroomLeases.load(from: folder).leases
+            .filter { Claims.claimKind(of: $0) != nil }
+            .flatMap(\.paths)
+        hints += laneOrigins(pressroom: folder)
+        let homePath = home.path
+        let taken = existing.map(\.path)
+        let parents = Set(hints.map { ($0 as NSString).deletingLastPathComponent })
+            .filter { parent in
+                parent != homePath && Files.contains(homePath, parent)
+                    && !Files.contains(homePath + "/Library", parent)
+                    && !Files.contains(folder.path, parent)
+                    && !taken.contains { Files.contains($0, parent) || Files.contains(parent, $0) }
+                    && isDirectory(parent)
+            }
+            .sorted { $0.count < $1.count }
+        var kept: [String] = []
+        for parent in parents where !kept.contains(where: { Files.contains($0, parent) }) { kept.append(parent) }
+        return kept.map { URL(fileURLWithPath: $0) }
+    }
+
+    /// The work trees Pressroom's lane builds came from: `pressroom-origins.json` origins and
+    /// `pressroom-uses.json` keys in every lane slot.
+    static func laneOrigins(pressroom folder: URL) -> [String] {
+        var origins: [String] = []
+        for repo in Files.children(folder.path + "/lanes") {
+            for toolchain in Files.children(repo) {
+                for slot in Files.children(toolchain) {
+                    for name in ["pressroom-origins.json", "pressroom-uses.json"] {
+                        guard let data = FileManager.default.contents(atPath: slot + "/" + name),
+                              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                        if name == "pressroom-uses.json" {
+                            origins += object.keys
+                        } else {
+                            origins += object.values.compactMap { ($0 as? [String: Any])?["origin"] as? String }.filter { !$0.isEmpty }
+                        }
+                    }
+                }
+            }
+        }
+        return origins
     }
 
     static func defaultTmpDirs() -> [URL] {

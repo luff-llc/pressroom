@@ -468,8 +468,13 @@ enum Rules {
     static func worktrees(_ o: Options) -> [Finding] {
         var repos: [String] = []
         for root in o.roots {
-            for path in [root.path] + Files.children(root.path) where isDirectory(path + "/.git") {
-                repos.append(path)
+            for path in [root.path] + Files.children(root.path) {
+                if isDirectory(path + "/.git") {
+                    if !repos.contains(path) { repos.append(path) }
+                } else if let repo = linkedWorktreeRepository(path), !repos.contains(repo) {
+                    // A folder of worktrees whose repository lives elsewhere (a CI mirror).
+                    repos.append(repo)
+                }
             }
         }
         // OpenClaw keeps worktrees in one folder, away from the repositories they belong to.

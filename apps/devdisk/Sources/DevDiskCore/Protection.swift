@@ -9,11 +9,39 @@ public struct Activity: Sendable {
     /// Paths named by this user's LaunchAgents: jobs that run on a timer and so may not be
     /// running at the moment of the scan.
     public var scheduled: [String]
+    /// Paths of files this user's processes hold open. nil: not read yet; read only when a
+    /// discovered root needs it.
+    public var openFiles: [String]?
 
-    public init(commands: [String] = [], workingDirectories: [String] = [], scheduled: [String] = []) {
+    public init(commands: [String] = [], workingDirectories: [String] = [], scheduled: [String] = [],
+                openFiles: [String]? = nil) {
         self.commands = commands
         self.workingDirectories = workingDirectories
         self.scheduled = scheduled
+        self.openFiles = openFiles
+    }
+
+    /// The programs running processes were started from: the executable, or the script a shell
+    /// or interpreter runs.
+    var executables: [String] {
+        let interpreters: Set<String> = ["sh", "bash", "zsh", "dash", "node", "python", "python3", "ruby", "perl"]
+        return commands.flatMap { command -> [String] in
+            let tokens = command.split(separator: " ").map(String.init)
+            guard let first = tokens.first else { return [] }
+            var found = first.hasPrefix("/") ? [first] : []
+            if interpreters.contains((first as NSString).lastPathComponent),
+               let script = tokens.dropFirst().first(where: { !$0.hasPrefix("-") }), script.hasPrefix("/") {
+                found.append(script)
+            }
+            return found
+        }
+    }
+
+    /// Every path this user's processes hold open, or nil when lsof gave nothing.
+    static func readOpenFiles() -> [String]? {
+        let output = Shell.run("/usr/sbin/lsof", ["-nP", "-u", String(getuid()), "-Fn"], timeout: 60).output
+        let paths = output.split(separator: "\n").filter { $0.hasPrefix("n/") }.map { String($0.dropFirst()) }
+        return paths.isEmpty ? nil : paths
     }
 
     static func current(home: URL) -> Activity {
@@ -152,8 +180,19 @@ enum Protection {
         let index = InUseIndex(activity)
         let leases = o.pressroom ?? PressroomLeases.load(from: PressroomLeases.folder(home: o.home), now: o.now)
         let pins = o.pins ?? Pins.load(o)
+        let guards = RootGuards(o, activity: activity, index: index, leases: leases)
         return findings.map { finding in
             var finding = finding
+            if let why = guards.installed(finding.path) {
+                finding.tier = .info
+                finding.action = .none
+                finding.reason = "kept: " + why
+                return finding
+            }
+            if finding.tier == .safe, let why = guards.busy(finding.path) {
+                finding.tier = .review
+                finding.reason = why
+            }
             if let by = pins.pinnedBy(finding.path) {
                 finding.tier = .info
                 finding.action = .none
@@ -260,5 +299,78 @@ enum Protection {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !$0.hasPrefix("#") }
             .map { $0.hasPrefix("!") ? "!" + expandTilde(String($0.dropFirst()), home: home) : expandTilde($0, home: home) }
+    }
+}
+
+/// Guards for discovered roots, which hold whatever sessions and tools left beside their work.
+struct RootGuards {
+    static let busyHours: Double = 24
+
+    /// Discovered roots that something uses now, and why.
+    var busyRoots: [String: String] = [:]
+    /// Programs that run from a discovered root: a running process's executable or script, or a
+    /// LaunchAgent's path.
+    var programs: [String] = []
+    var roots: [String] = []
+
+    /// Folders under a live cache claim. Their children are judged one by one (their own use,
+    /// their own open files), so the root-wide guard leaves them, and any root holding one, alone.
+    var cacheFolders: [String] = []
+    /// Open files of this user's processes; nil when they could not be read.
+    var open: [String]?
+
+    init(_ o: Options, activity: Activity, index: Protection.InUseIndex, leases: PressroomLeases) {
+        roots = o.scratchRoots.map(\.path)
+        guard !roots.isEmpty else { return }
+        programs = (activity.executables + activity.scheduled).filter { path in roots.contains { Files.contains($0, path) } }
+        cacheFolders = leases.leases.filter { Claims.keepDays(of: $0) != nil }.map { $0.paths[0] }
+        open = activity.openFiles ?? Activity.readOpenFiles()
+        let since = o.now.addingTimeInterval(-Self.busyHours * 3600)
+        for root in roots {
+            // A root holding a cache claim (~/luff-ci, ~/actions-runner) has its entries judged on their own.
+            if cacheFolders.contains(where: { Files.contains(root, $0) }) { continue }
+            if index.working.contains(root) { busyRoots[root] = "a running process is working in \(root)"; continue }
+            if let child = Files.children(root).first(where: { child in
+                (Files.newest(child, depth: 1) ?? .distantFuture) > since
+            }) {
+                busyRoots[root] = "\(child) changed within \(Int(Self.busyHours)) hours, so \(root) is in use"
+                continue
+            }
+            guard let open else {
+                busyRoots[root] = "open files could not be read, so \(root) may be in use"
+                continue
+            }
+            if let file = open.first(where: { Files.contains(root, $0) }) {
+                busyRoots[root] = "a running process holds \(file) open"
+            }
+        }
+    }
+
+    /// Why a path inside a discovered root is part of an installed tool, or nil: it holds a
+    /// program that runs, or it is a folder that is not git in a root a program runs from.
+    func installed(_ path: String) -> String? {
+        guard let root = roots.first(where: { $0 != path && Files.contains($0, path) }) else { return nil }
+        if let program = programs.first(where: { Files.contains(path, $0) }) {
+            return "\(program) runs from here (a running process or LaunchAgent)"
+        }
+        // A program that runs from the root itself (a CI runner's service script) makes the root
+        // an installed tool: its folders that are not git are the install.
+        guard (path as NSString).deletingLastPathComponent == root, !Self.isGit(path),
+              let program = programs.first(where: { ($0 as NSString).deletingLastPathComponent == root })
+        else { return nil }
+        return "part of the tool installed in \(root) (\(program) runs from it)"
+    }
+
+    func busy(_ path: String) -> String? {
+        guard let root = roots.first(where: { Files.contains($0, path) }) else { return nil }
+        if let reason = busyRoots[root] { return reason }
+        // Judged on its own: something it holds is open (its cwd and job leases are checked elsewhere).
+        guard let open else { return "open files could not be read, so it may be in use" }
+        return open.first { Files.contains(path, $0) }.map { "a running process holds \($0) open" }
+    }
+
+    static func isGit(_ path: String) -> Bool {
+        FileManager.default.fileExists(atPath: path + "/.git")
+            || (FileManager.default.fileExists(atPath: path + "/HEAD") && isDirectory(path + "/objects"))
     }
 }
