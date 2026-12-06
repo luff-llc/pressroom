@@ -1205,6 +1205,16 @@ final class DevDiskTests: XCTestCase {
         let results = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .scope(nil))
         XCTAssertEqual(results.map(\.outcome), ["kept"], results.map(\.detail).joined(separator: "; "))
         XCTAssertTrue(fm.fileExists(atPath: clone + "/b.txt"))
+
+        // A fresh checkout whose history a linked worktree elsewhere shares, and a bare repository.
+        let shared = try make("tmp/scratch-shared")
+        git("clone", "-q", repo, shared + "/main", in: shared)
+        git("worktree", "add", "-q", "--detach", base.appendingPathComponent("tmp/elsewhere-wt").path, in: shared + "/main")
+        let bare = try make("tmp/scratch-bare")
+        git("clone", "-q", "--bare", repo, bare + "/mirror.git", in: bare)
+        _ = try Claims.claim([shared, bare], kind: .scratch, holder: "devdisk:b", ttl: 3600, store: store)
+        let more = try Claims.finish(owner: "b", apply: true, options: o, store: store, selection: .scope(nil))
+        XCTAssertEqual(more.map(\.outcome), ["kept", "kept"], more.map(\.detail).joined(separator: "; "))
     }
 
     func testAnOldWorktreeClaimCannotBeRenewedAsScratch() throws {

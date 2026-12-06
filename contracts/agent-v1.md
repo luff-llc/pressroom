@@ -3,7 +3,7 @@
 What an agent may do on a machine without asking anyone, and the one command that holds
 it: `press`. Tested by `tests/press.rs`, the unit tests in `src/bin/press.rs`, and devdisk's
 tests in `apps/devdisk/Tests`. Checked by Codex on 2026-12-06
-(`luff-project-handoff/reviews/2026-12-06-press-codex.md`, then `-2.md` to `-5.md` for the
+(`luff-project-handoff/reviews/2026-12-06-press-codex.md`, then `-2.md` to `-6.md` for the
 fix rounds);
 rules A6, A8, A10 to A14, A16 and A17 are what those checks changed.
 
@@ -118,8 +118,9 @@ A17. A claim of kind `build` or `scratch`, which `finish` removes whatever it ho
      inside it, a build tool reading it, a LaunchAgent running from it, and, when its parent
      is a git checkout, a process or LaunchAgent at work in that project), and keep a build
      or scratch claim while any git checkout in it, at any depth outside regenerable output
-     folders, has uncommitted or untracked files, stashed work, or a HEAD or local branch on
-     no remote. A linked worktree is claimed only as `worktree`. Past 50,000 folders the walk stops and the claim is kept. Neither prunes pressroom's lanes; the daemon does when it needs room.
+     folders, has uncommitted or untracked files, stashed work, linked worktrees sharing its
+     history, or a commit any ref or HEAD names that is on no remote branch, and while it
+     holds a bare repository. A linked worktree is claimed only as `worktree`. Past 50,000 folders the walk stops and the claim is kept. Neither prunes pressroom's lanes; the daemon does when it needs room.
      `sim release` shuts down and erases under the pool's lock. A shell that ran
      `press disk …` counts as carrying devdisk's own invocation only when its command is
      that and nothing else. devdisk runs git with `core.fsmonitor` off, no hooks, no

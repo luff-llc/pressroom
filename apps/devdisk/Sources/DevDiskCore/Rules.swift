@@ -83,7 +83,8 @@ enum Rules {
     }
 
     /// Why a git checkout holds something unsaved, or nil when its tree is clean, nothing is
-    /// stashed, and HEAD and every local branch are on a remote branch.
+    /// stashed, no linked worktree shares its history, and every commit any ref or HEAD names
+    /// is on a remote branch.
     static func unsavedCheckout(_ path: String) -> String? {
         let status = Shell.run("git", ["-C", path, "-c", "status.showUntrackedFiles=all", "-c", "core.excludesFile=/dev/null",
                                        "status", "--porcelain", "--untracked-files=all"], timeout: 30)
@@ -91,11 +92,19 @@ enum Rules {
         if !status.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "a git checkout with uncommitted changes"
         }
-        let stash = Shell.run("git", ["-C", path, "stash", "list"], timeout: 30)
-        guard stash.status == 0 else { return "a git checkout whose stash cannot be read" }
-        if !stash.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "a git checkout with stashed work" }
-        // HEAD too: a detached HEAD's commits are on no branch.
-        let ahead = Shell.run("git", ["-C", path, "rev-list", "--count", "HEAD", "--branches", "--not", "--remotes"], timeout: 30)
+        // Read as a ref, not through `stash list`, which is git's log and can verify signatures.
+        if Shell.run("git", ["-C", path, "rev-parse", "--verify", "-q", "refs/stash"], timeout: 30).status == 0 {
+            return "a git checkout with stashed work"
+        }
+        // Its object store is shared with linked worktrees elsewhere, which may hold work.
+        let worktrees = Shell.run("git", ["-C", path, "worktree", "list", "--porcelain"], timeout: 30)
+        guard worktrees.status == 0 else { return "a git checkout whose worktrees cannot be listed" }
+        if worktrees.output.split(separator: "\n").filter({ $0.hasPrefix("worktree ") }).count > 1 {
+            return "a git checkout with linked worktrees, which share its history"
+        }
+        // Every ref and HEAD: a detached HEAD's commits are on no branch, a tag may be the only
+        // name for a commit.
+        let ahead = Shell.run("git", ["-C", path, "rev-list", "--count", "--all", "--not", "--remotes"], timeout: 30)
         guard ahead.status == 0 else { return "a git checkout whose commits cannot be checked" }
         return ahead.output.trimmingCharacters(in: .whitespacesAndNewlines) == "0" ? nil
             : "a git checkout with commits on no remote branch"
@@ -114,6 +123,11 @@ enum Rules {
             if walked > limit { return "more than \(limit) folders inside, too many to check for git checkouts" }
             if FileManager.default.fileExists(atPath: dir + "/.git"), let why = unsavedCheckout(dir) {
                 return dir == root ? why : "\(why) at \(dir)"
+            }
+            // A bare repository (or a .git folder copied loose) holds history with no work tree
+            // to compare: always kept.
+            if ["HEAD", "objects", "refs"].allSatisfy({ FileManager.default.fileExists(atPath: dir + "/" + $0) }) {
+                return "a bare git repository at \(dir)"
             }
             for child in Files.children(dir) {
                 let name = (child as NSString).lastPathComponent
