@@ -191,8 +191,8 @@ public enum Claims {
                 if let why = Protection.inUse(asFinding, index) ?? Protection.scheduledUse(asFinding, index, o) {
                     return result("kept", why)
                 }
-                // A build or scratch folder goes only when no checkout in it holds unsaved work.
-                if kind != .worktree, let why = Rules.unsavedCheckout(within: path) {
+                // A build or scratch folder never goes while it holds a git repository.
+                if kind != .worktree, let why = Rules.holdsRepository(path) {
                     return result("kept", why)
                 }
 
@@ -375,8 +375,7 @@ enum ClaimCommand {
         merged or pushed. A dry run unless --apply. With no scope, finishes the owner's
         unscoped claims. --all includes every scope. --hook reads the owner from a Claude Code
         SessionEnd hook on standard input and includes every scope.
-        A checkout claimed as build or scratch is kept while it has uncommitted changes or
-        commits on no remote. The daemon prunes builds made from what it removes when it
+        A build or scratch claim holding any git repository is kept. The daemon prunes builds made from what it removes when it
         needs room.
         Another owner's claim around a path never stops its owner finishing it. Another owner's
         claim inside it holds it only while in use (a process in it, or a change within the

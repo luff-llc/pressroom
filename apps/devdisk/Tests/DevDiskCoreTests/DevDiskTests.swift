@@ -1217,6 +1217,24 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(more.map(\.outcome), ["kept", "kept"], more.map(\.detail).joined(separator: "; "))
     }
 
+    func testABuildOrScratchClaimHoldingAnyRepositoryIsKept() throws {
+        var o = try options([.tmp])
+        o.activity = Activity()
+        let store = try claimStore(o)
+        let repo = try make("tmp/upstream", file: "a.txt")
+        git("init", "-q", "-b", "main", in: repo)
+        git("add", "a.txt", in: repo)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init", in: repo)
+        let outer = try make("tmp/scratch-clean-clone")
+        git("clone", "-q", repo, outer + "/deep/node_modules/clone", in: outer)
+        let plain = try make("tmp/scratch-plain")
+        _ = try Claims.claim([outer, plain], kind: .scratch, holder: "devdisk:c", ttl: 3600, store: store)
+        let results = try Claims.finish(owner: "c", apply: true, options: o, store: store, selection: .scope(nil))
+        let by = Dictionary(uniqueKeysWithValues: results.map { ($0.path, $0.outcome) })
+        XCTAssertEqual(by[outer], "kept", "even a clean, pushed clone, at any depth")
+        XCTAssertEqual(by[plain], "removed")
+    }
+
     func testAnOldWorktreeClaimCannotBeRenewedAsScratch() throws {
         let o = try options([.tmp])
         let store = try claimStore(o)

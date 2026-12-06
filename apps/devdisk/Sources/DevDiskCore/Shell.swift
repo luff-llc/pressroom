@@ -15,10 +15,13 @@ enum Shell {
         let started = Date()
         let process = Process()
         // A repository's own config can name programs git runs on status (core.fsmonitor), on a
-        // commit (hooks) or to fetch a missing object in a partial clone (its transport);
+        // commit (hooks), to fetch a missing object in a partial clone (its transport) or to
+        // verify a signature (gpg programs);
         // devdisk only reads, so none is ever run for it, and git never fetches for it.
         let arguments = (executable as NSString).lastPathComponent == "git"
-            ? ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never"] + arguments
+            ? ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
+               "-c", "log.showSignature=false", "-c", "gpg.program=/usr/bin/false",
+               "-c", "gpg.ssh.program=/usr/bin/false", "-c", "gpg.x509.program=/usr/bin/false"] + arguments
             : arguments
         if executable.hasPrefix("/") {
             process.executableURL = URL(fileURLWithPath: executable)

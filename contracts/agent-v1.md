@@ -3,7 +3,7 @@
 What an agent may do on a machine without asking anyone, and the one command that holds
 it: `press`. Tested by `tests/press.rs`, the unit tests in `src/bin/press.rs`, and devdisk's
 tests in `apps/devdisk/Tests`. Checked by Codex on 2026-12-06
-(`luff-project-handoff/reviews/2026-12-06-press-codex.md`, then `-2.md` to `-6.md` for the
+(`luff-project-handoff/reviews/2026-12-06-press-codex.md`, then `-2.md` to `-7.md` for the
 fix rounds);
 rules A6, A8, A10 to A14, A16 and A17 are what those checks changed.
 
@@ -112,22 +112,22 @@ A16. With no `cleaner` in `machine.conf`, or no `machine.conf` at all, the daemo
 
 A17. A claim of kind `build` or `scratch`, which `finish` removes whatever it holds, is
      taken only for a path made within the last day, or as a renewal by the owner that
-     already holds as build or scratch. An existing checkout can be claimed only as
-     `worktree` (removed only when clean and merged or pushed). `finish` and `release` keep
-     a claimed path for the uses `clean` keeps a finding for (a process naming it or working
-     inside it, a build tool reading it, a LaunchAgent running from it, and, when its parent
-     is a git checkout, a process or LaunchAgent at work in that project), and keep a build
-     or scratch claim while any git checkout in it, at any depth outside regenerable output
-     folders, has uncommitted or untracked files, stashed work, linked worktrees sharing its
-     history, or a commit any ref or HEAD names that is on no remote branch, and while it
-     holds a bare repository. A linked worktree is claimed only as `worktree`. Past 50,000 folders the walk stops and the claim is kept. Neither prunes pressroom's lanes; the daemon does when it needs room.
-     `sim release` shuts down and erases under the pool's lock. A shell that ran
+     already holds it as build or scratch. A linked worktree or an existing checkout can be
+     claimed only as `worktree` (removed only when clean and merged or pushed). `finish` and
+     `release` keep a claimed path for the uses `clean` keeps a finding for (a process
+     naming it or working inside it, a build tool reading it, a LaunchAgent running from it,
+     and, when its parent is a git checkout, a process or LaunchAgent at work in that
+     project). They never remove a build or scratch claim that holds a git repository of
+     any kind at any depth (a `.git` folder or file, or a bare repository): a repository has
+     too many places to hold the only copy of work. Past 100,000 folders the walk stops and
+     the claim is kept. Neither prunes pressroom's lanes; the daemon does when it needs
+     room. `sim release` shuts down and erases under the pool's lock. A shell that ran
      `press disk …` counts as carrying devdisk's own invocation only when its command is
      that and nothing else. devdisk runs git with `core.fsmonitor` off, no hooks, no
-     transport (`protocol.allow=never`) and no lazy fetch, so a repository's config names no
-     program devdisk runs for those. Accepted: a clean or smudge filter a repository names
-     can still run on `git status`, as it does for anyone who runs it there, and a
-     repository's own ignore rules decide which of its files count as untracked.
+     transport (`protocol.allow=never`), no lazy fetch and no signature programs, so a
+     repository's config names none of those for devdisk to run. Accepted: a clean or smudge
+     filter a repository names can still run on `git status`, as it does for anyone who runs
+     it there.
 
 **The rule a harness writes.**
 

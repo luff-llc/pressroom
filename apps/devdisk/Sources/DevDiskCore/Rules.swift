@@ -82,58 +82,25 @@ enum Rules {
         }
     }
 
-    /// Why a git checkout holds something unsaved, or nil when its tree is clean, nothing is
-    /// stashed, no linked worktree shares its history, and every commit any ref or HEAD names
-    /// is on a remote branch.
-    static func unsavedCheckout(_ path: String) -> String? {
-        let status = Shell.run("git", ["-C", path, "-c", "status.showUntrackedFiles=all", "-c", "core.excludesFile=/dev/null",
-                                       "status", "--porcelain", "--untracked-files=all"], timeout: 30)
-        guard status.status == 0 else { return "a git checkout whose state cannot be read" }
-        if !status.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "a git checkout with uncommitted changes"
-        }
-        // Read as a ref, not through `stash list`, which is git's log and can verify signatures.
-        if Shell.run("git", ["-C", path, "rev-parse", "--verify", "-q", "refs/stash"], timeout: 30).status == 0 {
-            return "a git checkout with stashed work"
-        }
-        // Its object store is shared with linked worktrees elsewhere, which may hold work.
-        let worktrees = Shell.run("git", ["-C", path, "worktree", "list", "--porcelain"], timeout: 30)
-        guard worktrees.status == 0 else { return "a git checkout whose worktrees cannot be listed" }
-        if worktrees.output.split(separator: "\n").filter({ $0.hasPrefix("worktree ") }).count > 1 {
-            return "a git checkout with linked worktrees, which share its history"
-        }
-        // Every ref and HEAD: a detached HEAD's commits are on no branch, a tag may be the only
-        // name for a commit.
-        let ahead = Shell.run("git", ["-C", path, "rev-list", "--count", "--all", "--not", "--remotes"], timeout: 30)
-        guard ahead.status == 0 else { return "a git checkout whose commits cannot be checked" }
-        return ahead.output.trimmingCharacters(in: .whitespacesAndNewlines) == "0" ? nil
-            : "a git checkout with commits on no remote branch"
-    }
-
-    /// Folders a checkout is not looked for inside: regenerable output, never a place for work.
-    static let outputFolders: Set<String> = ["node_modules", "target", ".build", "DerivedData", ".next", "Pods"]
-
-    /// Why a folder, or any checkout inside it, holds unsaved work, or nil. Walks at most
-    /// `limit` folders, not following links; past that it says so, and the folder is kept.
-    static func unsavedCheckout(within root: String, limit: Int = 50_000) -> String? {
+    /// Why a build or scratch folder must be kept because it holds a git repository, or nil.
+    /// Any repository at any depth (a `.git` folder or file, a bare repository) keeps it:
+    /// history, submodules, alternates and index flags give a repository too many places to
+    /// hold the only copy of work, so finish never removes one as build or scratch. Walks at
+    /// most `limit` folders, not following links; past that the folder is kept too.
+    static func holdsRepository(_ root: String, limit: Int = 100_000) -> String? {
         var stack = [root]
         var walked = 0
         while let dir = stack.popLast() {
             walked += 1
-            if walked > limit { return "more than \(limit) folders inside, too many to check for git checkouts" }
-            if FileManager.default.fileExists(atPath: dir + "/.git"), let why = unsavedCheckout(dir) {
-                return dir == root ? why : "\(why) at \(dir)"
+            if walked > limit { return "more than \(limit) folders inside, too many to check for git repositories" }
+            if FileManager.default.fileExists(atPath: dir + "/.git") {
+                return "holds a git repository at \(dir); claim a checkout with --kind worktree"
             }
-            // A bare repository (or a .git folder copied loose) holds history with no work tree
-            // to compare: always kept.
             if ["HEAD", "objects", "refs"].allSatisfy({ FileManager.default.fileExists(atPath: dir + "/" + $0) }) {
-                return "a bare git repository at \(dir)"
+                return "holds a bare git repository at \(dir)"
             }
-            for child in Files.children(dir) {
-                let name = (child as NSString).lastPathComponent
-                guard name != ".git", !outputFolders.contains(name),
-                      (try? FileManager.default.attributesOfItem(atPath: child))?[.type] as? FileAttributeType == .typeDirectory
-                else { continue }
+            for child in Files.children(dir)
+            where (try? FileManager.default.attributesOfItem(atPath: child))?[.type] as? FileAttributeType == .typeDirectory {
                 stack.append(child)
             }
         }
