@@ -749,6 +749,28 @@ fn bad_requests_are_refused_in_words() {
 }
 
 #[test]
+fn a_long_lease_keeps_its_length_and_a_longer_one_is_refused() {
+    let m = Machine::start("long-lease", WORKER);
+    let tree = fs::canonicalize(&m.home).unwrap().join("scratch/kept");
+    fs::create_dir_all(&tree).unwrap();
+    let path = tree.to_str().unwrap();
+    // Ten years, as a claim on a CI cache asks: never shortened.
+    let add = m.cmd(&["lease", "add", "--kind", "build", "--ttl-hours", "87600", "--json", path]);
+    assert!(add.status.success(), "{}", text(&add.stderr));
+    let reply = text(&add.stdout);
+    let expires: u64 = reply.split("\"expires\":").nth(1).unwrap()
+        .trim_end_matches('}').trim().parse().unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(expires >= now + 3649 * 86400, "{reply}");
+    // Longer than ten years is refused in words, not quietly cut.
+    let longer = m.cmd(&["lease", "add", "--kind", "build", "--ttl-hours", "90000", path]);
+    assert_eq!(longer.status.code(), Some(1));
+    assert!(text(&longer.stderr).contains("3650 days"), "{}", text(&longer.stderr));
+    // The daemon says which version it is, so tools can tell an old one from a new one.
+    assert!(m.status().contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))));
+}
+
+#[test]
 fn one_daemon_per_home() {
     let m = Machine::start("twice", WORKER);
     let second = Command::new(BIN)

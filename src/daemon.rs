@@ -1182,10 +1182,10 @@ pub fn add_lease(store: &Store, request: &Value) -> Result<Value, String> {
     if leased.is_empty() {
         return Err("a lease names at least one path".into());
     }
-    let ttl = request
-        .u64("ttlSecs")
-        .unwrap_or(24 * 3600)
-        .clamp(1, lease::MAX_TTL_SECS);
+    let ttl = request.u64("ttlSecs").unwrap_or(24 * 3600).max(1);
+    if ttl > lease::MAX_TTL_SECS {
+        return Err("ttlSecs is at most 3650 days; a longer lease is refused, not shortened".into());
+    }
     let pid = match request.get("pid") {
         None => None,
         Some(Value::Num(_)) => Some(
@@ -1482,6 +1482,7 @@ fn status(shared: &Arc<Shared>) -> Value {
         .collect();
     obj(vec![
         ("protocol", s(PROTOCOL)),
+        ("version", s(env!("CARGO_PKG_VERSION"))),
         ("name", s(&state.config.name)),
         ("os", s(&state.os)),
         ("arch", s(std::env::consts::ARCH)),
