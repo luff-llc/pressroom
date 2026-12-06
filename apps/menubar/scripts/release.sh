@@ -41,5 +41,8 @@ rm "$out/submit.zip"
 xcrun stapler staple "$app"
 xcrun stapler validate "$app"
 spctl --assess --type execute --verbose "$app"
-ditto -c -k --keepParent "$app" "$zip"
+# No extended attributes or resource forks in the zip: plain `unzip` (Homebrew's) would write
+# them out as `._` files inside the app and break its seal.
+ditto -c -k --norsrc --noextattr --keepParent "$app" "$zip"
+! unzip -Z1 "$zip" | grep -q -e '__MACOSX/' -e '/\._' || { echo "release.sh: zip carries ._ entries" >&2; exit 1; }
 shasum -a 256 "$zip" | tee "$zip.sha256"
