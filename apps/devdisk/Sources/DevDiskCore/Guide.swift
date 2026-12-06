@@ -51,13 +51,14 @@ enum Guide {
     - Add `--erase` on release if you installed test data the next owner should not see.
 
     When the task is done:
-    - Give up each worktree as soon as it is merged: `press disk release <path> --apply`. Mid-session is fine.
+    - Remove each worktree as soon as it is merged: `press disk finish <path> --apply`. Mid-session is fine.
+      `press disk release <path>` only drops your claim and never removes files.
     - At the end of the session itself, run `press disk finish --all --apply` (a subagent: `--scope`).
       It removes what you claimed: build and scratch folders, and worktrees that are clean and
       merged or pushed (others are kept and listed). You know they are finished; no later tool can
       know that as cheaply. A SessionEnd hook may also run it for you. A build or scratch
-      claim holding any git repository is always kept: claim a worktree as worktree, and ask
-      before removing a clone. Builds leave pressroom's lanes when the daemon needs the room.
+      claim on anything git can see (a repository, or unignored files in a checkout) is always
+      kept: claim a worktree as worktree, and ask before removing a clone. Builds leave pressroom's lanes when the daemon needs the room.
     - Release what you hold: `press sim release --owner <id> --all`, `pressroom lease release <id>` (ask first; it is not in press).
     - Keep evidence small: keep logs, screenshots and reports, not the build tree that produced them.
 

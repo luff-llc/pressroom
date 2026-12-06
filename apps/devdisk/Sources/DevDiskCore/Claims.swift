@@ -40,6 +40,22 @@ public enum Claims {
     public static let defaultKeepDays = 3
     /// A cache claim carries its keep-days in its holder: `devdisk:OWNER[/SCOPE]#keep=N`.
     static let keepMarker = "#keep="
+    /// A build or scratch claim carries the identity (device and inode) of what it claimed:
+    /// `devdisk:OWNER[/SCOPE]#id=DEV:INO`. finish removes only that same folder.
+    static let idMarker = "#id="
+
+    /// The device and inode at `path`, not following a final link; nil for a link or nothing.
+    static func identity(_ path: String) -> String? {
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT != S_IFLNK else { return nil }
+        return "\(info.st_dev):\(info.st_ino)"
+    }
+
+    /// The identity a claim recorded, or nil.
+    static func recordedIdentity(_ holder: String) -> String? {
+        guard let range = holder.range(of: idMarker) else { return nil }
+        return String(holder[range.upperBound...].prefix { $0 != "#" })
+    }
 
     static func live(_ store: ClaimStore) -> [PressroomLeases.Lease] {
         store.live().leases.filter { claimKind(of: $0) != nil }
@@ -64,7 +80,7 @@ public enum Claims {
 
     /// The holder without a cache claim's keep-days.
     static func baseHolder(_ holder: String) -> String {
-        holder.range(of: keepMarker).map { String(holder[..<$0.lowerBound]) } ?? holder
+        holder.firstIndex(of: "#").map { String(holder[..<$0]) } ?? holder
     }
 
     /// How long after it is made a folder may still be claimed as build or scratch.
@@ -74,6 +90,7 @@ public enum Claims {
     /// removes those whatever they hold, so only something made in the last day can be one:
     /// an existing checkout or folder cannot be relabelled as this session's scratch.
     static func notFresh(_ path: String, now: Date = Date()) -> String? {
+        if Files.isSymlink(path) { return "\(path) is a symbolic link" }
         guard let born = (try? FileManager.default.attributesOfItem(atPath: path))?[.creationDate] as? Date else {
             return "cannot tell when \(path) was made"
         }
@@ -88,18 +105,24 @@ public enum Claims {
             let current = store.live()
             if let file = current.unreadable.first { throw ClaimError("cannot read pressroom lease file \(file)") }
             // Every path is checked before any is claimed, so a refusal leaves nothing half done.
+            var holders: [String: String] = [:]
             if kind == .build || kind == .scratch {
                 for path in paths {
                     let key = PressroomLeases.pathKey(path)
-                    // A renewal of a build or scratch claim the same owner holds; an old
-                    // worktree or cache claim cannot be turned into one.
+                    guard let id = identity(path) else {
+                        throw ClaimError("\(path) is a symbolic link or cannot be read: claim the folder it points to.")
+                    }
+                    holders[key] = baseHolder(holder) + idMarker + id
+                    // A renewal of a build or scratch claim the same owner holds on the same
+                    // folder; an old worktree or cache claim cannot be turned into one.
                     let renewing = current.leases.contains { lease in
                         let held = claimKind(of: lease)
                         return (held == .build || held == .scratch) && baseHolder(lease.holder) == baseHolder(holder)
-                            && PressroomLeases.pathKey(lease.paths[0]) == key
+                            && PressroomLeases.pathKey(lease.paths[0]) == key && recordedIdentity(lease.holder) == id
                     }
-                    if let why = Rules.insideRepositoryStore(path) {
-                        throw ClaimError("\(why): a repository's own store is never build or scratch.")
+                    if let why = Rules.gitSees(path) {
+                        throw ClaimError("\(why): finish removes a build or scratch folder whatever it holds, so "
+                            + "nothing git can see is one. Claim a linked worktree with --kind worktree.")
                     }
                     if (try? String(contentsOfFile: path + "/.git", encoding: .utf8))?.hasPrefix("gitdir:") == true {
                         throw ClaimError("\(path) is a linked git worktree: claim it with --kind worktree, "
@@ -117,7 +140,7 @@ public enum Claims {
             for path in paths {
                 let key = PressroomLeases.pathKey(path)
                 guard seen.insert(key).inserted else { continue }
-                let receipt = try store.add(path, kind: kind, holder: holder, ttl: ttl)
+                let receipt = try store.add(path, kind: kind, holder: holders[key] ?? holder, ttl: ttl)
                 for old in current.leases where baseHolder(old.holder) == baseHolder(holder) && claimKind(of: old) != nil &&
                     PressroomLeases.pathKey(old.paths[0]) == key {
                     try store.release(old.id)
@@ -194,26 +217,28 @@ public enum Claims {
                 if let why = Protection.inUse(asFinding, index) ?? Protection.scheduledUse(asFinding, index, o) {
                     return result("kept", why)
                 }
-                // A build or scratch folder never goes while it holds a git repository.
-                if kind != .worktree, let why = Rules.insideRepositoryStore(path) ?? Rules.holdsRepository(path) {
-                    return result("kept", why)
+                // A build or scratch claim removes only the folder it claimed, and nothing git can see.
+                if kind != .worktree {
+                    guard let recorded = recordedIdentity(claim.holder) else {
+                        return result("kept", "claimed before devdisk recorded what it claimed; claim it again")
+                    }
+                    guard identity(path) == recorded else {
+                        return result("kept", "not the folder that was claimed (it was moved or replaced)")
+                    }
+                    if let why = Rules.gitSees(path) { return result("kept", why) }
                 }
 
                 let repo: String?
-                var pushedNote: String?
                 if kind == .worktree {
                     guard let linked = Rules.linkedWorktreeRepository(path) else { return result("kept", "not a linked git worktree") }
-                    let state = Rules.worktreeState(worktree: path, repo: linked)
-                    if case .unsaved(let unsaved) = state {
+                    if case .unsaved(let unsaved) = Rules.worktreeState(worktree: path, repo: linked) {
                         return result("kept", "worktree has " + unsaved)
                     }
                     repo = linked
-                    if case .pushed = state { pushedNote = state.note }
                 } else {
                     repo = nil
                 }
-                let detail = repo.map { r in pushedNote.map { "worktree of \(r) with " + $0 } ?? "clean worktree of " + r }
-                    ?? "claimed \(kind.rawValue) folder"
+                let detail = repo.map { "clean worktree of " + $0 } ?? "claimed \(kind.rawValue) folder"
                 guard apply else { return result("would-remove", detail) }
 
                 guard Double(claim.expires) > Date().timeIntervalSince1970 else {
@@ -234,6 +259,9 @@ public enum Claims {
                 }
 
                 if let why = Claims.blocker(path, except: nil, store.live(), index) { return restore("kept", why) }
+                if kind != .worktree, identity(path) != recordedIdentity(claim.holder) {
+                    return restore("kept", "not the folder that was claimed (it was moved or replaced)")
+                }
                 if let repo {
                     let removed = Rules.removeWorktree(path, repo: repo)
                     return removed.ok ? result("removed", "git worktree remove; " + removed.detail)
@@ -370,11 +398,10 @@ enum ClaimCommand {
         finishes only that scope.
     devdisk claims [--owner ID] [--json]       list live claims
     devdisk unclaim [<path>...] [--owner ID]   drop claims, removing nothing
-    devdisk release <path>... [--owner ID] [--apply] [--json]
-        Give up claimed paths now, mid-session: remove them as finish would (a dry run unless
-        --apply), and drop their claims.
-    devdisk finish [--owner ID | --hook] [--scope NAME | --all] [--apply] [--json]
-        Remove what the owner claimed: build and scratch folders, and worktrees that are clean and
+    devdisk release <path>... [--owner ID]
+        Give up claims on these paths now, mid-session. Removes nothing, ever: the files stay.
+    devdisk finish [<path>...] [--owner ID | --hook] [--scope NAME | --all] [--apply] [--json]
+        Remove what the owner claimed (only the named paths, when given): build and scratch folders, and worktrees that are clean and
         merged or pushed. A dry run unless --apply. With no scope, finishes the owner's
         unscoped claims. --all includes every scope. --hook reads the owner from a Claude Code
         SessionEnd hook on standard input and includes every scope.
@@ -385,7 +412,7 @@ enum ClaimCommand {
         hour); otherwise the whole tree goes.
     """
 
-    static func run(_ command: String, _ arguments: [String]) -> Int32 {
+    static func run(_ command: String, _ arguments: [String], store given: ClaimStore? = nil) -> Int32 {
         var args = arguments
         var paths: [String] = []
         var owner = Claims.defaultOwner()
@@ -394,7 +421,7 @@ enum ClaimCommand {
         var scope = ProcessInfo.processInfo.environment["DEVDISK_SCOPE"].flatMap { $0.isEmpty ? nil : $0 }
         var all = false
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let store = ClaimStore(folder: PressroomLeases.folder(home: home), tool: Rules.pressroomTool())
+        let store = given ?? ClaimStore(folder: PressroomLeases.folder(home: home), tool: Rules.pressroomTool())
         func fail(_ message: String) -> Int32 {
             FileHandle.standardError.write(Data("devdisk: \(message)\n".utf8))
             return 2
@@ -471,27 +498,26 @@ enum ClaimCommand {
                         print("\(claim.kind)\t\(claim.holder)\t\(formatDuration(remaining)) left\t\(claim.paths[0])")
                     }
                 }
-            case "unclaim":
+            case "unclaim", "release":
+                // Giving up a claim never removes anything; removal is finish's alone.
                 guard let owner else { return fail("no owner: pass --owner or set DEVDISK_OWNER") }
-                let selection: Claims.Selection = paths.isEmpty ? .all : .paths(paths)
-                let count = try Claims.unclaim(owner: owner, selection: selection, store: store)
-                print("dropped \(count) claim(s)")
-            case "finish", "release":
-                guard let owner else { return fail("no owner: pass --owner, --hook, or set DEVDISK_OWNER") }
-                let selection: Claims.Selection
                 if command == "release" {
                     guard !paths.isEmpty else { return fail("release needs the claimed paths to give up") }
-                    selection = .paths(paths)
-                } else {
-                    selection = hook || all ? .all : .scope(scope)
+                    if apply { return fail("release never removes files; to remove a claimed path now: devdisk finish <path> --apply") }
                 }
+                let selection: Claims.Selection = paths.isEmpty ? .all : .paths(paths)
+                let count = try Claims.unclaim(owner: owner, selection: selection, store: store)
+                print("dropped \(count) claim(s); files left in place")
+            case "finish":
+                guard let owner else { return fail("no owner: pass --owner, --hook, or set DEVDISK_OWNER") }
+                let selection: Claims.Selection = !paths.isEmpty ? .paths(paths) : (hook || all ? .all : .scope(scope))
                 var options = Options()
                 options.excludes = Protection.loadExcludes(home: options.home)
                 let results = try Claims.finish(owner: owner, apply: apply, options: options, store: store,
                                                 selection: selection)
                 if json { print(String(decoding: try encoder.encode(results), as: UTF8.self)) }
                 else if results.isEmpty {
-                    if !hook { print(command == "release" ? "none of those is claimed by \(owner)" : "nothing claimed by \(owner)") }
+                    if !hook { print(paths.isEmpty ? "nothing claimed by \(owner)" : "none of those is claimed by \(owner)") }
                 } else {
                     for r in results { print("\(r.outcome)\t\(r.kind.rawValue)\t\(r.path)\t\(r.detail)") }
                 }

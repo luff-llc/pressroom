@@ -40,7 +40,8 @@ devdisk where ~ --min-size 3G  # size tree that opens every folder over 3 GB, ru
 devdisk where --growth          # folders that grew since the last `where` (each scan is saved); 60 s budget by default
 devdisk hidden                 # in use on the volume minus everything readable: root-only space, Spotlight
 devdisk claim <path> --kind build   # mark what this session created; `devdisk finish --all --apply` removes it
-devdisk release <path> --apply # remove one claimed worktree now (a dry run without --apply)
+devdisk finish <path> --apply  # remove one claimed path now (a dry run without --apply)
+devdisk release <path>         # drop the claim, leave the files
 devdisk guide                  # conventions to paste into AGENTS.md / CLAUDE.md
 ```
 

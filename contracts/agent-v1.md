@@ -44,13 +44,14 @@ A5. Anything not in the table is refused with exit 64, naming the verb and what 
 **What is in the table.**
 
 A6. From `pressroom`: `status`, `version`, `lanes`, `leases`, `may-delete`, `job show`,
-    `job fetch` and `job recipes`, each passed on unchanged. They only read; none of them
-    runs a program or removes anything.
+    `job fetch` and `job recipes`, each passed on unchanged. They only read and remove
+    nothing; `lanes` runs `df` and `job fetch` runs `tar`, from the fixed `PATH` of A13.
 A7. From `devdisk`, as `press disk VERB` (`help`, `status`, `scan`, `where`, `hidden`,
     `guide`, `clean`, `claim`, `claims`, `release`, `finish`, `version`) and `press sim VERB`
     (`help`, `status`, `acquire`, `renew`, `release`, `reap`). devdisk removes only what its
-    own scan found, keeps what any lease covers, and is a dry run without `--apply`,
-    `release` included.
+    own scan found, keeps what any lease covers, and is a dry run without `--apply`.
+    `disk release` gives up claims and never removes a file, with or without `--apply`;
+    removing a claimed path is `disk finish`'s alone (`finish PATH --apply` for one now).
 A8. Some options are the owner's and refused (exit 64): under `disk clean`, `--allow-review`
     (review findings need a person's decision), `--root`, `--exclude` (an exclusion can
     un-protect a path), `--older-than` and `--tmp-older-than`; under `disk claim`,
@@ -110,28 +111,36 @@ A16. With no `cleaner` in `machine.conf`, or no `machine.conf` at all, the daemo
 
 **What devdisk adds for press.**
 
-A17. A claim of kind `build` or `scratch`, which `finish` removes whatever it holds, is
-     taken only for a path made within the last day, or as a renewal by the owner that
-     already holds it as build or scratch. A linked worktree or an existing checkout can be
-     claimed only as `worktree` (removed only when clean and merged or pushed). `finish` and
-     `release` keep a claimed path for the uses `clean` keeps a finding for (a process
-     naming it or working inside it, a build tool reading it, a LaunchAgent running from it,
-     and, when its parent is a git checkout, a process or LaunchAgent at work in that
-     project). They never remove a build or scratch claim that holds a git repository of
-     any kind at any depth (a `.git` folder or file, or a bare repository): a repository has
-     too many places to hold the only copy of work. Past 100,000 folders the walk stops and
-     the claim is kept. A path inside a repository's own store (below a folder named `.git`,
-     or below a bare repository) is never claimed as build or scratch, and `finish` keeps
-     one. A worktree counts as clean or pushed only when no file is marked assume-unchanged
-     or skip-worktree and no staged version differs from both its file and `HEAD`, since
-     removing a pushed worktree uses `git worktree remove --force`. Neither prunes pressroom's lanes; the daemon does when it needs
-     room. `sim release` shuts down and erases under the pool's lock. A shell that ran
-     `press disk …` counts as carrying devdisk's own invocation only when its command is
-     that and nothing else. devdisk runs git with `core.fsmonitor` off, no hooks, no
-     transport (`protocol.allow=never`), no lazy fetch and no signature programs, so a
-     repository's config names none of those for devdisk to run. Accepted: a clean or smudge
-     filter a repository names can still run on `git status`, as it does for anyone who runs
-     it there.
+A17. devdisk deletes nothing git can see, except a clean linked worktree through
+     `git worktree remove` without `--force`. Git can see a path when it is or is inside a
+     repository's store (a `.git` folder, a bare repository, or an object directory with
+     `pack` and `info`, which alternates can put anywhere), when it is inside a checkout that
+     does not ignore it or tracks a file in it, or when it holds any of those at any depth
+     (past 100,000 folders the walk stops and the path is kept). Both spellings of the path,
+     as given and with links resolved, are checked. This holds for `finish`, for `clean`
+     (dry run included) and for a claim of kind `build` or `scratch`, which is refused.
+     A `build` or `scratch` claim is taken only for a folder made within the last day
+     (not a symbolic link), or as a renewal of the same folder by the owner that holds it.
+     It records the folder's device and inode, and `finish` removes only that same folder,
+     checking again just before removal; a folder moved or put in its place is kept.
+     A linked worktree counts as clean only when every commit its HEAD has pointed at (its
+     reflog, which goes with it) is merged into the main checkout's HEAD or pushed, no file is
+     marked assume-unchanged or skip-worktree, `git status` (submodules included, untracked
+     files all listed) is empty, and no ignored folder in it holds a repository. Git itself
+     then refuses a worktree with submodules or changes made since. `finish` and `clean`
+     also keep a path for the uses `clean` keeps a finding for (a process naming it or
+     working inside it, a build tool reading it, a LaunchAgent running from it, and, when
+     its parent is a git checkout, a process or LaunchAgent at work in that project).
+     Neither prunes pressroom's lanes; the daemon does when it needs room. `sim release`
+     shuts down and erases under the pool's lock. A shell that ran `press disk …` counts as
+     carrying devdisk's own invocation only when its command is that and nothing else.
+     devdisk runs git with `core.fsmonitor` off, no hooks, no transport
+     (`protocol.allow=never`), no lazy fetch and no signature programs, and never hashes
+     working files. Accepted: a clean or smudge filter a repository names can still run on
+     `git status`, as it does for anyone who runs it there; a worktree set up only through
+     `GIT_DIR` or `core.worktree`, with no `.git` marker, is not seen as a checkout; and a
+     rename into a claimed path in the instant between the last check and the removal.
+     Under press, devdisk runs only the `pressroom` beside it.
 
 **The rule a harness writes.**
 

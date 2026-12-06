@@ -67,6 +67,12 @@ public enum Cleaner {
         return select(findings, request).map { finding in
             var result = CleanResult(path: finding.path, bytes: finding.bytes, tier: finding.tier,
                                      outcome: "would-remove", detail: finding.reason)
+            // devdisk deletes nothing git can see; a linked worktree leaves through git instead.
+            if finding.action == .delete, let why = Rules.gitSees(finding.path) {
+                result.outcome = "skipped"
+                result.detail = "kept: " + why
+                return result
+            }
             guard request.apply else { return result }
             // A job may have started since the scan, so pressroom's leases are read again for every path.
             let leases = options.pressroom ?? PressroomLeases.load(from: pressroomFolder)

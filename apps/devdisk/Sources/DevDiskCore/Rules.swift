@@ -36,7 +36,6 @@ enum Rules {
                     if (age ?? 0) >= o.tmpDays, !inUse {
                         let state = worktreeState(worktree: path, repo: repo)
                         if case .unsaved(let why) = state { unsaved = why }
-                        if case .pushed = state, let pushed = state.note { finding.reason += "; " + pushed }
                     }
                 }
                 if let unsaved {
@@ -55,10 +54,7 @@ enum Rules {
         return findings
     }
 
-    /// What removing a linked worktree would lose, or nil when it would lose nothing. Its branch
-    /// and the repository's stashes outlive it; what can be lost is uncommitted or untracked files
-    /// and commits that neither a remote nor the main checkout's HEAD reaches. A check that fails
-    /// or times out counts as something to lose.
+    /// What removing a linked worktree would lose, or nil when it would lose nothing.
     static func unsavedWork(worktree path: String, repo: String) -> String? {
         if case .unsaved(let why) = worktreeState(worktree: path, repo: repo) { return why }
         return nil
@@ -66,38 +62,104 @@ enum Rules {
 
     /// Whether a linked worktree can go, and why.
     public enum WorktreeState: Equatable, Sendable {
-        /// Nothing uncommitted, and its commits are merged or pushed.
+        /// Nothing uncommitted, hidden or ignored-and-repository, and every commit it has
+        /// pointed at is merged or pushed.
         case clean
-        /// Its uncommitted and untracked files are all, as they stand, in this pushed commit.
-        case pushed(String)
         case unsaved(String)
 
         /// How a finding says so, for a worktree that can go.
         var note: String? {
             switch self {
             case .clean: return "clean, and its commits are merged or pushed"
-            case .pushed(let sha): return "changes already pushed in \(sha)"
             case .unsaved: return nil
             }
         }
     }
 
-    /// Why a build or scratch folder must be kept because it holds a git repository, or nil.
-    /// Any repository at any depth (a `.git` folder or file, a bare repository) keeps it:
+    // MARK: What git can see
+
+    /// Why devdisk must not delete `path` itself, because git can see something there, or nil.
+    /// devdisk deletes nothing git can see except a clean linked worktree, through
+    /// `git worktree remove` without `--force`. Git can see a path when it is, or is inside,
+    /// a repository's store (`.git`, a bare repository, an object directory, which alternates
+    /// can put anywhere); when it is inside a checkout and that checkout neither ignores it nor
+    /// tracks nothing in it; or when it holds a repository at any depth.
+    static func gitSees(_ path: String) -> String? {
+        insideRepositoryStore(path) ?? insideCheckout(path) ?? holdsRepository(path)
+    }
+
+    /// The path as given (made absolute, `..` folded) and with links resolved; a link in either
+    /// can hide a `.git` or a store.
+    private static func spellings(_ path: String) -> [String] {
+        let given = URL(fileURLWithPath: path).standardizedFileURL.path
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        return given == resolved ? [given] : [given, resolved]
+    }
+
+    private static func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
+
+    /// Why `path` is, or is inside, a repository's own store, or nil.
+    static func insideRepositoryStore(_ path: String) -> String? {
+        for spelled in spellings(path) {
+            if spelled.split(separator: "/").contains(".git") {
+                return "\(spelled) is inside a git repository's .git folder"
+            }
+            var dir = spelled
+            while dir != "/" && !dir.isEmpty {
+                if exists(dir + "/pack") && exists(dir + "/info") {
+                    return "\(spelled) is inside a git object store at \(dir)"
+                }
+                if dir != spelled, ["HEAD", "objects", "refs"].allSatisfy({ exists(dir + "/" + $0) }) {
+                    return "\(spelled) is inside the bare git repository \(dir)"
+                }
+                dir = (dir as NSString).deletingLastPathComponent
+            }
+        }
+        return nil
+    }
+
+    /// Why `path`, inside a checkout, must be kept, or nil: the checkout must ignore it and
+    /// track nothing in it. Untracked, unignored files are the only copy of new work.
+    static func insideCheckout(_ path: String) -> String? {
+        for spelled in spellings(path) {
+            var dir = (spelled as NSString).deletingLastPathComponent
+            while dir != "/" && !dir.isEmpty {
+                if exists(dir + "/.git") {
+                    // Relative to the checkout, so git need not match /var with /private/var.
+                    let relative = String(spelled.dropFirst(dir.count + 1))
+                    let ignored = Shell.run("git", ["-C", dir, "check-ignore", "-q", "--", relative], timeout: 20)
+                    if ignored.status != 0 { return "\(spelled) is in the checkout \(dir), which does not ignore it" }
+                    let tracked = Shell.run("git", ["-C", dir, "ls-files", "-z", "--", relative], timeout: 20)
+                    if tracked.status != 0 || !tracked.output.isEmpty {
+                        return "\(spelled) holds files the checkout \(dir) tracks"
+                    }
+                    break
+                }
+                dir = (dir as NSString).deletingLastPathComponent
+            }
+        }
+        return nil
+    }
+
+    /// Why a folder must be kept because it holds a git repository, or nil. Any repository
+    /// at any depth (a `.git` folder or file, a bare repository, an object store) keeps it:
     /// history, submodules, alternates and index flags give a repository too many places to
-    /// hold the only copy of work, so finish never removes one as build or scratch. Walks at
-    /// most `limit` folders, not following links; past that the folder is kept too.
+    /// hold the only copy of work. Walks at most `limit` folders, not following links; past
+    /// that the folder is kept too.
     static func holdsRepository(_ root: String, limit: Int = 100_000) -> String? {
         var stack = [root]
         var walked = 0
         while let dir = stack.popLast() {
             walked += 1
             if walked > limit { return "more than \(limit) folders inside, too many to check for git repositories" }
-            if FileManager.default.fileExists(atPath: dir + "/.git") {
-                return "holds a git repository at \(dir); claim a checkout with --kind worktree"
+            if exists(dir + "/.git") {
+                return "holds a git repository at \(dir)"
             }
-            if ["HEAD", "objects", "refs"].allSatisfy({ FileManager.default.fileExists(atPath: dir + "/" + $0) }) {
+            if ["HEAD", "objects", "refs"].allSatisfy({ exists(dir + "/" + $0) }) {
                 return "holds a bare git repository at \(dir)"
+            }
+            if exists(dir + "/pack") && exists(dir + "/info") {
+                return "holds a git object store at \(dir)"
             }
             for child in Files.children(dir)
             where (try? FileManager.default.attributesOfItem(atPath: child))?[.type] as? FileAttributeType == .typeDirectory {
@@ -107,25 +169,7 @@ enum Rules {
         return nil
     }
 
-    /// Why a build or scratch claim on this path must be refused because the path is inside a
-    /// repository's own store, or nil: a folder named `.git` above it, or above it a bare
-    /// repository (HEAD, objects and refs). A fresh folder such as `.git/objects/ab` is the only
-    /// copy of objects, so it is never build or scratch. Links are resolved first.
-    static func insideRepositoryStore(_ path: String) -> String? {
-        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
-        let parts = resolved.split(separator: "/").map(String.init)
-        if parts.dropLast().contains(".git") || parts.last == ".git" {
-            return "\(resolved) is inside a git repository's .git folder"
-        }
-        var dir = (resolved as NSString).deletingLastPathComponent
-        while dir != "/" && !dir.isEmpty {
-            if ["HEAD", "objects", "refs"].allSatisfy({ FileManager.default.fileExists(atPath: dir + "/" + $0) }) {
-                return "\(resolved) is inside the bare git repository \(dir)"
-            }
-            dir = (dir as NSString).deletingLastPathComponent
-        }
-        return nil
-    }
+    // MARK: Linked worktrees
 
     /// Files git has been told not to look at (assume-unchanged or skip-worktree): their edits
     /// never show in `git status`, so a worktree with any is never taken as clean.
@@ -139,42 +183,51 @@ enum Rules {
         return hidden ? "files marked assume-unchanged or skip-worktree" : nil
     }
 
+    /// A repository inside the worktree that git ignores, which `git worktree remove` would
+    /// delete without asking.
+    static func ignoredRepository(_ path: String, timeout: TimeInterval) -> String? {
+        let listed = Shell.run("git", ["-C", path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+                                       "--directory"], timeout: timeout)
+        guard listed.status == 0 else { return "an ignored-file list that failed or timed out" }
+        for entry in listed.output.split(separator: "\0") where entry.hasSuffix("/") {
+            if let why = holdsRepository(path + "/" + String(entry.dropLast())) { return "an ignored folder that " + why }
+        }
+        return nil
+    }
+
+    /// What removing a linked worktree would lose, or `.clean`. Its branch and the repository's
+    /// stashes outlive it; what can be lost is uncommitted, untracked or hidden files, an ignored
+    /// repository inside it, and commits that neither a remote nor the main checkout's HEAD
+    /// reaches, including any its HEAD pointed at before (its reflog goes with it). A check that
+    /// fails or times out counts as something to lose.
     static func worktreeState(worktree path: String, repo: String, budget: TimeInterval = 30) -> WorktreeState {
         let deadline = Date().addingTimeInterval(budget)
         let left = { max(0.1, deadline.timeIntervalSinceNow) }
         let mainHead = Shell.run("git", ["-C", repo, "rev-parse", "HEAD"], timeout: 20)
-        let merged = mainHead.status == 0 && Shell.run("git", ["-C", path, "merge-base", "--is-ancestor", "HEAD",
-            mainHead.output.trimmingCharacters(in: .whitespacesAndNewlines)], timeout: 20).status == 0
-        let pushedRefs = pushedRefs(repo)
-        if !merged {
-            let unpushed = Shell.run("git", ["-C", path, "rev-list", "--count", "HEAD", "--not"] + pushedRefs, timeout: 20)
-            if unpushed.status != 0 || unpushed.output.trimmingCharacters(in: .whitespacesAndNewlines) != "0" {
-                return .unsaved("commits that are neither merged nor pushed")
-            }
+        guard mainHead.status == 0 else { return .unsaved("a main checkout whose HEAD cannot be read") }
+        let main = mainHead.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Every commit this worktree's HEAD has pointed at, newest first; the current one leads.
+        let reflog = Shell.run("git", ["-C", path, "log", "-g", "--format=%H", "-n", "1000", "HEAD"], timeout: 20)
+        guard reflog.status == 0 else { return .unsaved("a reflog check that failed or timed out") }
+        let current = Shell.run("git", ["-C", path, "rev-parse", "HEAD"], timeout: 20)
+        guard current.status == 0 else { return .unsaved("a HEAD that cannot be read") }
+        let seen = Set(reflog.output.split(separator: "\n").map(String.init) + [current.output.trimmingCharacters(in: .whitespacesAndNewlines)])
+        let input = seen.sorted().joined(separator: "\n") + "\n--not\n" + main + "\n"
+        let unpushed = Shell.run("git", ["-C", path, "rev-list", "--count", "--stdin"] + ["--not"] + pushedRefs(repo),
+                                 timeout: left(), input: Data(input.utf8))
+        if unpushed.status != 0 || unpushed.output.trimmingCharacters(in: .whitespacesAndNewlines) != "0" {
+            return .unsaved("commits that are neither merged nor pushed")
         }
-        // `git status` reads the whole tree and is by far the slowest check, so it runs last.
-        // Untracked files are asked for explicitly, whatever status.showUntrackedFiles says.
-        let status = Shell.run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain", "-z",
-                                       "--untracked-files=all"], timeout: 20)
-        if status.status != 0 { return .unsaved("a status check that failed or timed out") }
         if let hidden = hiddenFromStatus(path, timeout: left()) { return .unsaved(hidden) }
-        if status.output.isEmpty { return .clean }
-        let changes = "uncommitted changes or untracked files"
-        guard deadline.timeIntervalSinceNow > 0 else { return .unsaved(changes + " (no time left to compare them with pushed commits)") }
-        // Changes may be what someone already committed and pushed from elsewhere. Kept anyway
-        // while a stash names this worktree's branch.
-        let branch = Shell.run("git", ["-C", path, "symbolic-ref", "--quiet", "--short", "HEAD"], timeout: 10)
-            .output.trimmingCharacters(in: .whitespacesAndNewlines)
-        let stashes = Shell.run("git", ["-C", repo, "stash", "list", "--format=%gs"], timeout: 10)
-        guard stashes.status == 0 else { return .unsaved(changes) }
-        let named = branch.isEmpty ? "(no branch)" : branch
-        if stashes.output.split(separator: "\n").contains(where: { $0.hasPrefix("WIP on \(named):") || $0.hasPrefix("On \(named):") }) {
-            return .unsaved(changes + ", and a stash on its branch")
-        }
-        if let sha = changesPushed(worktree: path, status: status.output, refs: pushedRefs, deadline: deadline, left: left) {
-            return .pushed(sha)
-        }
-        return .unsaved(changes)
+        // `git status` reads the whole tree and is the slowest check. Untracked files are asked
+        // for explicitly, whatever status.showUntrackedFiles says; submodules are never ignored.
+        let status = Shell.run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain", "-z",
+                                       "--untracked-files=all", "--ignore-submodules=none"], timeout: left())
+        if status.status != 0 { return .unsaved("a status check that failed or timed out") }
+        if !status.output.isEmpty { return .unsaved("uncommitted changes or untracked files") }
+        guard deadline.timeIntervalSinceNow > 0 else { return .unsaved("checks that ran out of time") }
+        if let nested = ignoredRepository(path, timeout: left()) { return .unsaved(nested) }
+        return .clean
     }
 
     /// Refs whose commits are on a remote. A bare repository (a CI mirror) holds the remote's
@@ -185,77 +238,16 @@ enum Rules {
         return bare ? ["--remotes", "--branches", "--tags"] : ["--remotes"]
     }
 
-    /// The newest of the last 200 pushed commits in which every changed file is as it stands in
-    /// the worktree: each modified, added or untracked file has the same blob at the same path,
-    /// and each deleted file is absent. Nil when none is, when a change cannot be compared
-    /// (a conflict, a submodule, an odd name), or when time runs out.
-    static func changesPushed(worktree path: String, status: String, refs: [String], deadline: Date,
-                              left: () -> TimeInterval) -> String? {
-        var present: [String] = []
-        var absent: [String] = []
-        let fields = status.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
-        var i = 0
-        while i < fields.count {
-            let entry = fields[i]
-            i += 1
-            guard entry.count > 3 else { return nil }
-            let x = entry[entry.startIndex], y = entry[entry.index(after: entry.startIndex)]
-            let file = String(entry.dropFirst(3))
-            if x == "U" || y == "U" || (x == "A" && y == "A") || (x == "D" && y == "D") { return nil }
-            // Staged and then changed again: the index holds a third version that no
-            // comparison of working files sees, so it cannot count as pushed.
-            if x != " " && x != "?" && y != " " && y != "?" { return nil }
-            if x == "R" || x == "C" {
-                guard i < fields.count else { return nil }
-                if x == "R" { absent.append(fields[i]) }
-                i += 1
-            }
-            if y == "D" || (x == "D" && y == " ") { absent.append(file) } else { present.append(file) }
-        }
-        let all = present + absent
-        guard !all.isEmpty, all.count <= 2000, !all.contains(where: { $0.contains("\n") }) else { return nil }
-
-        var blobs: [String] = []
-        if !present.isEmpty {
-            let hashed = Shell.run("git", ["-C", path, "hash-object", "--stdin-paths"], timeout: left(),
-                                   input: Data((present.joined(separator: "\n") + "\n").utf8))
-            blobs = hashed.output.split(separator: "\n").map(String.init)
-            guard hashed.status == 0, blobs.count == present.count else { return nil }
-        }
-        guard deadline.timeIntervalSinceNow > 0 else { return nil }
-        let listed = Shell.run("git", ["-C", path, "rev-list", "--max-count=200", "--date-order"] + refs, timeout: left())
-        let commits = listed.output.split(separator: "\n").map(String.init)
-        guard listed.status == 0, !commits.isEmpty, deadline.timeIntervalSinceNow > 0 else { return nil }
-        let query = commits.flatMap { commit in all.map { "\(commit):\($0)" } }.joined(separator: "\n") + "\n"
-        let looked = Shell.run("git", ["-C", path, "cat-file", "--batch-check=%(objectname) %(objecttype)"],
-                               timeout: left(), input: Data(query.utf8))
-        let answers = looked.output.split(separator: "\n").map(String.init)
-        guard looked.status == 0, answers.count == commits.count * all.count else { return nil }
-        for (c, commit) in commits.enumerated() {
-            let row = answers[(c * all.count)..<((c + 1) * all.count)]
-            let matches = row.enumerated().allSatisfy { k, answer in
-                k < present.count ? answer == blobs[k] + " blob" : answer.hasSuffix(" missing")
-            }
-            if matches { return String(commit.prefix(10)) }
-        }
-        return nil
-    }
-
     /// Remove a linked worktree, asking again first whether that would lose anything: files
-    /// may have changed since the scan. One whose changes are already pushed goes with
-    /// `--force`, which git needs to drop changed files; that state already excludes hidden
-    /// (assume-unchanged, skip-worktree) files and staged versions that differ from the files.
+    /// may have changed since the scan. Never `--force`: git itself then refuses a worktree
+    /// with changes, untracked files or submodules.
     static func removeWorktree(_ path: String, repo: String) -> (ok: Bool, detail: String) {
         let state = worktreeState(worktree: path, repo: repo)
-        var argv = ["-C", repo, "worktree", "remove"]
-        switch state {
-        case .unsaved(let why): return (false, "kept: worktree now has " + why)
-        case .pushed: argv.append("--force")
-        case .clean: break
-        }
-        let run = Shell.run("git", argv + [path], timeout: 120)
+        if case .unsaved(let why) = state { return (false, "kept: worktree now has " + why) }
+        let argv = ["-C", repo, "worktree", "remove", path]
+        let run = Shell.run("git", argv, timeout: 120)
         return run.status == 0 ? (true, state.note ?? "removed")
-                               : (false, "`git \((argv + [path]).joined(separator: " "))` exited \(run.status)")
+                               : (false, "kept: `git \(argv.joined(separator: " "))` exited \(run.status)")
     }
 
     /// For a linked worktree, the repository it belongs to: the main checkout, or a bare repository.
@@ -443,12 +435,11 @@ enum Rules {
         guard isDirectory(path) else { return nil }
         let age = Files.ageDays(path, now: o.now)
         var problems: [String] = []
-        var note = "clean worktree whose commits are merged or pushed"
+        let note = "clean worktree whose commits are merged or pushed"
         if (age ?? 0) < o.artifactDays { problems.append("activity within \(o.artifactDays) days") }
         else {
             let state = worktreeState(worktree: path, repo: repo)
             if case .unsaved(let why) = state { problems.append(why) }
-            if case .pushed = state, let pushed = state.note { note = "worktree with " + pushed }
         }
         return Finding(
             category: .worktrees, path: path, ageDays: age, tier: problems.isEmpty ? .safe : .review,

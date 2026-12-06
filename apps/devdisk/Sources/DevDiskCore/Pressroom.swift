@@ -232,6 +232,18 @@ final class PressroomFinder: @unchecked Sendable {
     let problem: String?
 
     private init() {
+        // Shipped inside the Pressroom release, devdisk runs only the pressroom beside it:
+        // a search through PATH could run a substitute that someone else put there.
+        if let own = Bundle.main.executableURL?.resolvingSymlinksInPath() {
+            let sibling = own.deletingLastPathComponent().appendingPathComponent("pressroom").path
+            if FileManager.default.isExecutableFile(atPath: sibling) {
+                let run = Shell.run(sibling, ["version"], timeout: 10)
+                let version = run.status == 0 ? Rules.pressroomVersion(run.output) : nil
+                tool = Rules.isUsable(version) ? sibling : nil
+                problem = tool == nil ? "the pressroom beside devdisk (\(sibling)) is too old or does not run; reinstall the Pressroom release" : nil
+                return
+            }
+        }
         let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
         let folders = path.split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
         var seen: Set<String> = []

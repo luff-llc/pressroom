@@ -549,10 +549,9 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(tier((keys as NSString).deletingLastPathComponent), .review, "a target folder with program keypairs is not regenerable")
     }
 
-    func testDirtyWorktreeGoesOnlyWhenEveryChangeIsAlreadyPushed() throws {
+    func testAWorktreeGoesOnlyWhenNothingGitHoldsWouldBeLost() throws {
         let repo = base.appendingPathComponent("home/projects/pushed").path
         let remote = base.appendingPathComponent("pushed.git").path
-        let other = base.appendingPathComponent("elsewhere").path
         try fm.createDirectory(atPath: repo, withIntermediateDirectories: true)
         try fm.createDirectory(atPath: remote, withIntermediateDirectories: true)
         git("init", "-q", "--bare", in: remote)
@@ -561,86 +560,138 @@ final class DevDiskTests: XCTestCase {
         let write = { (dir: String, name: String, text: String) in
             try? text.write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
         }
-        let commit = { (dir: String) in
+        let commit = { (dir: String, message: String) in
             self.git("add", "-A", in: dir)
-            self.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "c", in: dir)
+            self.git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", message, in: dir)
         }
         write(repo, "a.txt", "one\n")
-        write(repo, "gone.txt", "old\n")
-        commit(repo)
+        write(repo, ".gitignore", "ignored/\n")
+        commit(repo, "c")
         git("push", "-q", "origin", "main", in: repo)
         git("fetch", "-q", "origin", in: repo)
-        let wt = base.appendingPathComponent("tmp/r5-codex").path
+        let wt = base.appendingPathComponent("tmp/r9-codex").path
         git("worktree", "add", "-q", "--detach", wt, in: repo)
-        // The worktree's changes: one edit, one new file, one deletion, and an ignored file.
-        write(wt, "a.txt", "two\n")
-        write(wt, "new.txt", "fresh\n")
-        try fm.removeItem(atPath: wt + "/gone.txt")
-        try "build.log\n".write(toFile: base.appendingPathComponent("excludes").path, atomically: true, encoding: .utf8)
-        git("config", "core.excludesFile", base.appendingPathComponent("excludes").path, in: repo)
-        write(wt, "build.log", "noise\n")
-        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("uncommitted changes or untracked files"),
-                       "nothing pushed yet")
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .clean)
 
-        // Someone commits the same changes elsewhere, but only part of them, and pushes.
+        // Any change is kept, even one already pushed elsewhere: no comparison, no --force.
+        write(wt, "a.txt", "two\n")
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("uncommitted changes or untracked files"))
+        let other = base.appendingPathComponent("elsewhere").path
         git("clone", "-q", remote, other, in: base.path)
         write(other, "a.txt", "two\n")
-        commit(other)
-        git("push", "-q", "origin", "HEAD:refs/heads/partial", in: other)
-        git("fetch", "-q", "origin", in: repo)
-        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("uncommitted changes or untracked files"),
-                       "a partial match keeps it")
-
-        // Then all of it: the edit, the new file and the deletion.
-        write(other, "new.txt", "fresh\n")
-        try fm.removeItem(atPath: other + "/gone.txt")
-        commit(other)
+        commit(other, "same")
         git("push", "-q", "origin", "HEAD:refs/heads/feature", in: other)
         git("fetch", "-q", "origin", in: repo)
-        guard case .pushed(let sha) = Rules.worktreeState(worktree: wt, repo: repo) else {
-            return XCTFail("every change is in a pushed commit")
-        }
-        XCTAssertEqual(sha.count, 10)
-        XCTAssertEqual(Rules.WorktreeState.pushed(sha).note, "changes already pushed in \(sha)")
-
-        // Out of time: kept.
-        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo, budget: 0),
-                       .unsaved("uncommitted changes or untracked files (no time left to compare them with pushed commits)"))
-
-        // An untracked file found in no pushed commit: kept.
-        write(wt, "notes.txt", "mine\n")
         XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("uncommitted changes or untracked files"))
-        try fm.removeItem(atPath: wt + "/notes.txt")
+        XCTAssertFalse(Rules.removeWorktree(wt, repo: repo).ok)
+        XCTAssertTrue(fm.fileExists(atPath: wt + "/a.txt"))
+        git("checkout", "-q", "--", "a.txt", in: wt)
 
-        // A staged version that differs from the file (staged, then changed back): kept.
-        write(wt, "a.txt", "three\n")
-        git("add", "a.txt", in: wt)
-        write(wt, "a.txt", "two\n")
-        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("uncommitted changes or untracked files"))
-        git("reset", "-q", "--", "a.txt", in: wt)
-
-        // Files git was told not to look at: kept, whatever the rest shows.
+        // Files git was told not to look at: kept.
         for flag in ["--assume-unchanged", "--skip-worktree"] {
             git("update-index", flag, "a.txt", in: wt)
+            write(wt, "a.txt", "hidden\n")
             XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo),
                            .unsaved("files marked assume-unchanged or skip-worktree"), flag)
             git("update-index", flag.replacingOccurrences(of: "--", with: "--no-"), "a.txt", in: wt)
+            git("checkout", "-q", "--", "a.txt", in: wt)
         }
-        guard case .pushed = Rules.worktreeState(worktree: wt, repo: repo) else { return XCTFail("pushed again") }
 
-        // A stash on its branch: kept.
-        git("checkout", "-q", "-b", "r5", in: wt)
-        write(wt, "stashed.txt", "later\n")
-        git("stash", "push", "-q", "-u", "-m", "x", "--", "stashed.txt", in: wt)
-        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo),
-                       .unsaved("uncommitted changes or untracked files, and a stash on its branch"))
-        git("stash", "drop", "-q", in: wt)
+        // An ignored folder holding a repository: kept, since git worktree remove would take it.
+        try fm.createDirectory(atPath: wt + "/ignored/clone", withIntermediateDirectories: true)
+        git("init", "-q", in: wt + "/ignored/clone")
+        guard case .unsaved(let nested) = Rules.worktreeState(worktree: wt, repo: repo) else { return XCTFail("ignored clone") }
+        XCTAssertTrue(nested.contains("holds a git repository"), nested)
+        try fm.removeItem(atPath: wt + "/ignored")
 
-        // Removal asks again, and forces only what is pushed.
+        // A commit HEAD pointed at before, now only in the worktree's reflog: kept.
+        write(wt, "b.txt", "lost?\n")
+        commit(wt, "detached work")
+        git("checkout", "-q", "--detach", "main", in: wt)
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("commits that are neither merged nor pushed"))
+        git("push", "-q", "origin", "HEAD@{1}:refs/heads/saved", in: wt)
+        git("fetch", "-q", "origin", in: repo)
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .clean, "once pushed, nothing is lost")
+
+        // Out of time: kept.
+        XCTAssertNotEqual(Rules.worktreeState(worktree: wt, repo: repo, budget: 0), .clean)
+
+        // Removal asks again, never forces.
         let removed = Rules.removeWorktree(wt, repo: repo)
         XCTAssertTrue(removed.ok, removed.detail)
-        XCTAssertTrue(removed.detail.hasPrefix("changes already pushed in "), removed.detail)
         XCTAssertFalse(fm.fileExists(atPath: wt))
+    }
+
+    func testReleaseDropsTheClaimAndNeverRemovesFiles() throws {
+        let o = try options([.tmp])
+        let store = try claimStore(o)
+        let folder = try make("tmp/ablation", file: "transcript.jsonl")
+        _ = try Claims.claim([folder], kind: .scratch, holder: "devdisk:eval", ttl: 3600, store: store)
+        XCTAssertNotEqual(ClaimCommand.run("release", [folder, "--owner", "eval", "--apply"], store: store), 0,
+                          "release refuses --apply: removing is finish's")
+        XCTAssertEqual(Claims.live(store).count, 1)
+        XCTAssertEqual(ClaimCommand.run("release", [folder, "--owner", "eval"], store: store), 0)
+        XCTAssertTrue(fm.fileExists(atPath: folder + "/transcript.jsonl"), "the files stay")
+        XCTAssertTrue(Claims.live(store).isEmpty, "the claim is gone")
+    }
+
+    func testFinishRemovesOnlyTheFolderThatWasClaimed() throws {
+        var o = try options([.tmp])
+        o.activity = Activity()
+        let store = try claimStore(o)
+        let claimed = try make("tmp/claimed-build")
+        _ = try Claims.claim([claimed], kind: .build, holder: "devdisk:id", ttl: 3600, store: store)
+        // The claimed folder moves away and another takes its place.
+        try fm.moveItem(atPath: claimed, toPath: claimed + "-moved")
+        try make("tmp/claimed-build", file: "someone-elses.txt")
+        let results = try Claims.finish(owner: "id", apply: true, options: o, store: store, selection: .all)
+        XCTAssertEqual(results.map(\.outcome), ["kept"], results.map(\.detail).joined(separator: "; "))
+        XCTAssertTrue(fm.fileExists(atPath: claimed + "/someone-elses.txt"))
+
+        // A symbolic link is never claimed as build or scratch.
+        let link = base.appendingPathComponent("tmp/fresh-link").path
+        try fm.createSymbolicLink(atPath: link, withDestinationPath: claimed + "-moved")
+        XCTAssertThrowsError(try Claims.claim([link], kind: .scratch, holder: "devdisk:id", ttl: 3600, store: store))
+    }
+
+    func testNothingGitCanSeeIsBuildOrScratchOrCleaned() throws {
+        var o = try options([.tmp])
+        o.activity = Activity()
+        let store = try claimStore(o)
+        let repo = try make("tmp/checkout", file: "a.txt")
+        git("init", "-q", "-b", "main", in: repo)
+        try "out/\n".write(toFile: repo + "/.gitignore", atomically: true, encoding: .utf8)
+        // New, unignored source in a checkout is the only copy of that work.
+        let source = try make("tmp/checkout/src-new", file: "edit.swift")
+        XCTAssertNotNil(Rules.gitSees(source))
+        XCTAssertThrowsError(try Claims.claim([source], kind: .scratch, holder: "devdisk:g", ttl: 3600, store: store))
+        let out = try make("tmp/checkout/out", file: "a.o")
+        XCTAssertNil(Rules.gitSees(out), "ignored build output is not git's")
+        // An object directory outside any repository (an alternate) is a store too.
+        let objects = try make("tmp/alt-objects")
+        try fm.createDirectory(atPath: objects + "/pack", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: objects + "/info", withIntermediateDirectories: true)
+        let fan = try make("tmp/alt-objects/ab")
+        XCTAssertNotNil(Rules.gitSees(fan))
+        XCTAssertNotNil(Rules.gitSees(objects))
+        // Reached through a link into .git/objects.
+        let link = base.appendingPathComponent("tmp/objects-link").path
+        try fm.createSymbolicLink(atPath: link, withDestinationPath: repo + "/.git/objects")
+        try fm.createDirectory(atPath: repo + "/.git/objects/cd", withIntermediateDirectories: true)
+        XCTAssertNotNil(Rules.gitSees(link + "/cd"))
+
+        // clean keeps an old scratch clone in a temp folder.
+        let clone = try make("tmp/old-clone", daysOld: 30)
+        git("init", "-q", in: clone)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-30 * 86400)], ofItemAtPath: clone)
+        var request = CleanRequest()
+        request.categories = [.tmp]
+        request.paths = [clone]
+        request.allowReview = true
+        request.apply = true
+        let results = Cleaner.clean(Scanner.scan(o).findings, request, options: o)
+        XCTAssertFalse(results.contains { $0.path == clone && $0.outcome == "removed" })
+        XCTAssertTrue(fm.fileExists(atPath: clone + "/.git"))
     }
 
     // MARK: Split folders, pressroom, volume
@@ -1168,10 +1219,11 @@ final class DevDiskTests: XCTestCase {
         var o = try options([.tmp])
         let store = try claimStore(o)
         let clone = try make("tmp/scratch-clone")
-        XCTAssertEqual(Shell.run("git", ["-C", clone, "init", "-q"]).status, 0)
         let named = try make("tmp/served-folder")
         o.activity = Activity(commands: ["node \(named)/server.js"])
         _ = try Claims.claim([clone, named], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store)
+        // A repository made after the claim.
+        XCTAssertEqual(Shell.run("git", ["-C", clone, "init", "-q"]).status, 0)
         let results = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .scope(nil))
         XCTAssertEqual(results.map(\.outcome), ["kept", "kept"], results.map(\.detail).joined(separator: "; "))
         XCTAssertTrue(fm.fileExists(atPath: clone), "an untracked file is unsaved work")
@@ -1183,14 +1235,14 @@ final class DevDiskTests: XCTestCase {
         o.activity = Activity()
         let store = try claimStore(o)
         let outer = try make("tmp/scratch-outer")
+        let committed = try make("tmp/scratch-committed", file: "a.txt")
+        _ = try Claims.claim([outer, committed], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store)
         let nested = try make("tmp/scratch-outer/deep/clone")
         XCTAssertEqual(Shell.run("git", ["-C", nested, "init", "-q"]).status, 0)
-        let committed = try make("tmp/scratch-committed", file: "a.txt")
         for args in [["init", "-q"], ["add", "a.txt"],
                      ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "one"]] {
             XCTAssertEqual(Shell.run("git", ["-C", committed] + args).status, 0, args.joined(separator: " "))
         }
-        _ = try Claims.claim([outer, committed], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store)
         let results = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .scope(nil))
         XCTAssertEqual(results.map(\.outcome), ["kept", "kept"], results.map(\.detail).joined(separator: "; "))
         XCTAssertTrue(fm.fileExists(atPath: nested), "a nested checkout with an untracked file is unsaved work")
@@ -1211,24 +1263,24 @@ final class DevDiskTests: XCTestCase {
 
         // A clone whose only commit sits on a detached HEAD, inside a scratch folder.
         let outer = try make("tmp/scratch-detached")
+        _ = try Claims.claim([outer], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store)
         let clone = outer + "/clone"
         git("clone", "-q", repo, clone, in: outer)
         git("checkout", "-q", "--detach", in: clone)
         try "b".write(toFile: clone + "/b.txt", atomically: true, encoding: .utf8)
         git("add", "b.txt", in: clone)
         git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "detached", in: clone)
-        _ = try Claims.claim([outer], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store)
         let results = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .scope(nil))
         XCTAssertEqual(results.map(\.outcome), ["kept"], results.map(\.detail).joined(separator: "; "))
         XCTAssertTrue(fm.fileExists(atPath: clone + "/b.txt"))
 
         // A fresh checkout whose history a linked worktree elsewhere shares, and a bare repository.
         let shared = try make("tmp/scratch-shared")
+        let bare = try make("tmp/scratch-bare")
+        _ = try Claims.claim([shared, bare], kind: .scratch, holder: "devdisk:b", ttl: 3600, store: store)
         git("clone", "-q", repo, shared + "/main", in: shared)
         git("worktree", "add", "-q", "--detach", base.appendingPathComponent("tmp/elsewhere-wt").path, in: shared + "/main")
-        let bare = try make("tmp/scratch-bare")
         git("clone", "-q", "--bare", repo, bare + "/mirror.git", in: bare)
-        _ = try Claims.claim([shared, bare], kind: .scratch, holder: "devdisk:b", ttl: 3600, store: store)
         let more = try Claims.finish(owner: "b", apply: true, options: o, store: store, selection: .scope(nil))
         XCTAssertEqual(more.map(\.outcome), ["kept", "kept"], more.map(\.detail).joined(separator: "; "))
     }
@@ -1242,9 +1294,11 @@ final class DevDiskTests: XCTestCase {
         git("add", "a.txt", in: repo)
         git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init", in: repo)
         let outer = try make("tmp/scratch-clean-clone")
-        git("clone", "-q", repo, outer + "/deep/node_modules/clone", in: outer)
         let plain = try make("tmp/scratch-plain")
         _ = try Claims.claim([outer, plain], kind: .scratch, holder: "devdisk:c", ttl: 3600, store: store)
+        git("clone", "-q", repo, outer + "/deep/node_modules/clone", in: outer)
+        XCTAssertThrowsError(try Claims.claim([outer], kind: .scratch, holder: "devdisk:z", ttl: 3600, store: store),
+                             "a folder holding a repository is refused as a claim")
         let results = try Claims.finish(owner: "c", apply: true, options: o, store: store, selection: .scope(nil))
         let by = Dictionary(uniqueKeysWithValues: results.map { ($0.path, $0.outcome) })
         XCTAssertEqual(by[outer], "kept", "even a clean, pushed clone, at any depth")

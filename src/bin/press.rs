@@ -65,8 +65,8 @@ const TABLE: &[Entry] = &[
     e("disk clean", D, "clean", "remove safe findings (dry run unless --apply)"),
     e("disk claim", D, "claim", "mark what this session made in the last day"),
     e("disk claims", D, "claims", "what is claimed"),
-    e("disk release", D, "release", "remove claimed paths of yours now"),
-    e("disk finish", D, "finish", "remove what this session claimed (dry run unless --apply)"),
+    e("disk release", D, "release", "drop claims of yours; removes nothing"),
+    e("disk finish", D, "finish", "remove what you claimed, or the named paths (dry run unless --apply)"),
     e("disk version", D, "version", "devdisk's version"),
     e("sim help", D, "sim help", "the simulator pool's own help"),
     e("sim status", D, "sim status", "the shared simulator pool"),
@@ -423,6 +423,15 @@ fn main() {
         }
         Decision::Run(program, argv) => {
             let file = dir.join(program.file());
+            // devdisk then runs only the pressroom beside it, so both must be there (A17).
+            let partner = dir.join("pressroom");
+            if !partner.is_file() {
+                eprintln!(
+                    "press: no pressroom beside press (looked for {}); install the Pressroom release, which carries both",
+                    partner.display()
+                );
+                exit(UNAVAILABLE);
+            }
             if !file.is_file() {
                 eprintln!(
                     "press: no {} beside press (looked for {}); install the Pressroom release, which carries both",
