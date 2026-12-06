@@ -1,6 +1,6 @@
 //! The commands people, agents and cleanup tools run. Each talks to the daemon on this
-//! machine, except `leases` and `may-delete`, which only read the lease files and so
-//! work whether or not the daemon is up.
+//! machine. Lease listing and `may-delete` read lease files, and manual leases fall
+//! back to the same files when the daemon is away.
 
 use crate::admit::GB;
 use crate::cap::{self, Means, Notice, Watch};
@@ -56,7 +56,10 @@ fn join(layout: &Layout, line: &str) -> Result<(UnixStream, BufReader<UnixStream
 }
 
 pub fn ask(layout: &Layout, request: &Value) -> Result<Value, String> {
-    let mut stream = connect(layout)?;
+    ask_connected(connect(layout)?, request)
+}
+
+fn ask_connected(mut stream: UnixStream, request: &Value) -> Result<Value, String> {
     let mut line = json::write(request);
     line.push('\n');
     stream
@@ -95,6 +98,7 @@ fn absolute(path: &str) -> String {
 pub struct RunArgs {
     pub threads: u32,
     pub memory_gb: f64,
+    pub disk_gb: f64,
     pub class: String,
     pub lane: Option<String>,
     /// As given; None to tell it from where the work runs (rule 29).
@@ -134,6 +138,7 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
         ("class", s(&args.class)),
         ("threads", n(args.threads)),
         ("memoryGb", n(args.memory_gb)),
+        ("diskGb", n(args.disk_gb)),
         ("pid", n(std::process::id())),
         ("leases", strs(&leases)),
         ("leaseKind", s(&args.lease_kind)),
@@ -958,6 +963,13 @@ pub fn status(layout: &Layout, as_json: bool) -> i32 {
         num("diskFreeGb"),
         num("diskFloorGb")
     );
+    if let Some(cleaner) = reply.get("cleaner").filter(|v| **v != Value::Null) {
+        println!(
+            "           freeing {} with devdisk, for {} s",
+            crate::admit::bytes(cleaner.u64("needBytes").unwrap_or(0)),
+            cleaner.u64("forSecs").unwrap_or(0)
+        );
+    }
     for tool in reply.arr("toolchains") {
         println!(
             "  has      {}: {}",
@@ -1106,6 +1118,43 @@ pub fn leases(layout: &Layout, as_json: bool) -> i32 {
     0
 }
 
+/// Fall back only when there is no listener. An error from a running daemon stands.
+fn with_lease_store(
+    layout: &Layout,
+    request: &Value,
+    offline: impl FnOnce(&Store) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let startup = layout
+        .lock_startup()
+        .map_err(|e| format!("cannot lock daemon home: {e}"))?;
+    match UnixStream::connect(layout.socket()) {
+        Ok(stream) => {
+            drop(startup);
+            ask_connected(stream, request)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            // A busy daemon can briefly turn a connection away. If its process is
+            // still alive, retry the socket and never write around it.
+            let daemon_alive = std::fs::read_to_string(layout.home.join("daemon.pid"))
+                .ok()
+                .and_then(|pid| pid.trim().parse().ok())
+                .is_some_and(lease::pid_alive);
+            if daemon_alive {
+                drop(startup);
+                ask(layout, request)
+            } else {
+                offline(&Store::new(layout.leases()))
+            }
+        }
+        Err(e) => Err(format!("cannot reach the pressroom daemon: {e}")),
+    }
+}
+
 pub fn lease_add(
     layout: &Layout,
     holder: &str,
@@ -1114,6 +1163,7 @@ pub fn lease_add(
     ttl_hours: f64,
     pid: Option<u32>,
     paths: &[String],
+    as_json: bool,
 ) -> i32 {
     let paths: Vec<String> = paths.iter().map(|p| absolute(p)).collect();
     let mut request = vec![
@@ -1127,8 +1177,20 @@ pub fn lease_add(
     if let Some(pid) = pid {
         request.push(("pid", n(pid)));
     }
-    finish(ask(layout, &obj(request)), |reply| {
-        println!("{}", reply.str("id").unwrap_or(""))
+    let request = obj(request);
+    let reply = with_lease_store(layout, &request, |store| {
+        crate::daemon::add_lease(store, &request)
+    });
+    finish(reply, |reply| {
+        let id = reply.str("id").unwrap_or("");
+        if as_json {
+            println!("{}", json::write(&obj(vec![
+                ("id", s(id)),
+                ("expires", n64(reply.u64("expires").unwrap_or(0))),
+            ])));
+        } else {
+            println!("{id}");
+        }
     })
 }
 
@@ -1152,10 +1214,13 @@ pub fn person_says(layout: &Layout, holder: &str, mode: &str, minutes: f64) -> i
 }
 
 pub fn release(layout: &Layout, op: &str, id: &str) -> i32 {
-    finish(
-        ask(layout, &obj(vec![("op", s(op)), ("id", s(id))])),
-        |_| {},
-    )
+    let request = obj(vec![("op", s(op)), ("id", s(id))]);
+    let reply = if op == "release" {
+        with_lease_store(layout, &request, |store| store.release(id).map(Value::Bool))
+    } else {
+        ask(layout, &request)
+    };
+    finish(reply, |_| {})
 }
 
 /// Take a delete lease on one path. Prints its id; end it with `delete-end`.

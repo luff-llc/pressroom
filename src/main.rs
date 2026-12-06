@@ -2,6 +2,7 @@
 
 mod admit;
 mod cap;
+mod cleaner;
 mod client;
 mod daemon;
 mod job;
@@ -27,6 +28,7 @@ pressroom: the gatekeeper for work on this machine
       Wait to be admitted, then run COMMAND within what was granted.
         --threads N        threads the work will use (default 2)
         --memory-gb N      memory it will use (default 2)
+        --disk-gb N        disk it will write above the floor (default 0)
         --class CLASS      waiting (someone is waiting on it), gate, or batch (default)
         --lane REPO        give it a cache lane of its own for REPO; sets CARGO_TARGET_DIR.
                            Inside a git repository the lane is that repository's, whatever
@@ -35,7 +37,7 @@ pressroom: the gatekeeper for work on this machine
                            1.99.1-aarch64-apple-darwin are one lane, rust-1.99.1. Default:
                            RUSTUP_TOOLCHAIN, else rust-toolchain(.toml), else rustup's
         --lease PATH       something it depends on that must not be removed; repeatable
-        --lease-kind KIND  cache (default), registry, toolchain, worktree, result, scratch
+        --lease-kind KIND  cache (default), registry, toolchain, worktree, result, scratch, build
         --holder WHO       who is asking (default $PRESSROOM_HOLDER, else user:$USER)
         --label TEXT       what to call it in `status` (default: the command)
         --no-nice          do not lower the priority of batch work
@@ -54,8 +56,8 @@ pressroom: the gatekeeper for work on this machine
       each held while it is pruned. A dry run, reading only, unless --apply.
 
   pressroom lease add [--kind K] [--mode in-use|warm] [--ttl-hours N] [--pid P]
-                      [--holder WHO] PATH...
-      Declare something you depend on. Prints the lease id.
+                      [--holder WHO] [--json] PATH...
+      Declare something you depend on. Prints the lease id (and expiry with --json).
   pressroom lease release ID
   pressroom leases [--json]       live leases, read from the files (no daemon needed)
 
@@ -163,6 +165,7 @@ fn main() {
             let valued = [
                 "--threads",
                 "--memory-gb",
+                "--disk-gb",
                 "--class",
                 "--lane",
                 "--toolchain",
@@ -178,6 +181,7 @@ fn main() {
             let mut a = client::RunArgs {
                 threads: 2,
                 memory_gb: 2.0,
+                disk_gb: 0.0,
                 class: "batch".into(),
                 lane: None,
                 toolchain: None,
@@ -193,6 +197,7 @@ fn main() {
                 match name.as_str() {
                     "--threads" => a.threads = (number(&name, &value) as u32).max(1),
                     "--memory-gb" => a.memory_gb = number(&name, &value),
+                    "--disk-gb" => a.disk_gb = number(&name, &value),
                     "--class" => a.class = value,
                     "--lane" => a.lane = Some(value),
                     "--toolchain" => a.toolchain = Some(value),
@@ -214,10 +219,11 @@ fn main() {
                 "worktree",
                 "result",
                 "scratch",
+                "build",
             ]
             .contains(&a.lease_kind.as_str())
             {
-                usage("--lease-kind is cache, registry, toolchain, worktree, result or scratch");
+                usage("--lease-kind is cache, registry, toolchain, worktree, result, scratch or build");
             }
             client::run(&layout, a)
         }
@@ -237,7 +243,7 @@ fn main() {
         "lease" => match rest.first().map(String::as_str) {
             Some("add") => {
                 let valued = ["--kind", "--mode", "--ttl-hours", "--pid", "--holder"];
-                let (options, paths) = split(&rest[1..], &[], &valued);
+                let (options, paths) = split(&rest[1..], &["--json"], &valued);
                 if paths.is_empty() {
                     usage("lease add needs at least one path");
                 }
@@ -248,8 +254,10 @@ fn main() {
                     None,
                     client::default_holder(),
                 );
+                let mut as_json = false;
                 for (name, value) in options {
                     match name.as_str() {
+                        "--json" => as_json = true,
                         "--kind" => kind = value,
                         "--mode" => mode = value,
                         "--ttl-hours" => ttl = number(&name, &value),
@@ -257,7 +265,7 @@ fn main() {
                         _ => holder = value,
                     }
                 }
-                client::lease_add(&layout, &holder, &kind, &mode, ttl, pid, &paths)
+                client::lease_add(&layout, &holder, &kind, &mode, ttl, pid, &paths, as_json)
             }
             Some("release") => match rest.get(1) {
                 Some(id) => client::release(&layout, "release", id),
