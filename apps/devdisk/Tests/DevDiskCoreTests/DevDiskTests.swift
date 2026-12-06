@@ -245,6 +245,62 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(junk.maxBooted, 2)
     }
 
+    /// A boot counts only once SpringBoard runs inside that device; a device that crash-loops is
+    /// reset and tried once more, fresh, and is never left booted half-way.
+    func testBootNeedsSpringBoardAndRetriesOnceFresh() {
+        let up = "093C6346-A281-4C2E-8D6F-A6E10BDEB4CE", stuck = "0D25B934-5894-4F31-8D92-AA8AB62E7BB0"
+        let ps = """
+          200     1  2048    01:00:00 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(up)/data/var/run/launchd_bootstrap.plist
+          201   200  1024    01:00:00 /Library/Developer/CoreSimulator/Volumes/iOS/RuntimeRoot/System/Library/CoreServices/SpringBoard.app/SpringBoard
+          300     1  2048       11:00 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(stuck)/data/var/run/launchd_bootstrap.plist
+          301   300  1024       00:05 /Library/Developer/CoreSimulator/Volumes/iOS/RuntimeRoot/usr/libexec/intelligencetasksd
+        """
+        XCTAssertTrue(SimPlanner.springBoardRunning(udid: up, psOutput: ps))
+        XCTAssertFalse(SimPlanner.springBoardRunning(udid: stuck, psOutput: ps), "another device's SpringBoard does not count")
+
+        var boots = 0, resets = 0
+        XCTAssertTrue(SimPlanner.bootWithRetry(boot: { boots += 1; return boots == 2 }, reset: { resets += 1 }))
+        XCTAssertEqual([boots, resets], [2, 1], "one fresh retry after a reset")
+        boots = 0; resets = 0
+        XCTAssertFalse(SimPlanner.bootWithRetry(boot: { boots += 1; return false }, reset: { resets += 1 }))
+        XCTAssertEqual([boots, resets], [2, 2], "two tries at most, and reset after the last, so nothing stays booted")
+    }
+
+    /// The empty skeleton a deleted simulator leaves is safe after a day; anything else in the
+    /// device set is not this rule's.
+    func testOrphanDeviceFolderOnlyWhenEmptyUnknownAndOld() throws {
+        let devices = base.appendingPathComponent("Devices").path
+        let old = Date().addingTimeInterval(-3 * 86400)
+        func skeleton(_ udid: String, days: Bool = true) throws -> String {
+            let path = devices + "/" + udid
+            for sub in ["data/Containers/Data/Application", "data/Containers/Shared/AppGroup"] {
+                try fm.createDirectory(atPath: path + "/" + sub, withIntermediateDirectories: true)
+            }
+            if days {
+                for item in [path] + (fm.subpaths(atPath: path) ?? []).map({ path + "/" + $0 }) {
+                    try fm.setAttributes([.modificationDate: old], ofItemAtPath: item)
+                }
+            }
+            return path
+        }
+        let orphan = try skeleton("5A5C74D5-248B-48EC-BA62-B33C71179750")
+        let known = try skeleton("173264FC-8ECA-4915-8D11-E97ACE9B0361")
+        let fresh = try skeleton("3D4A3F07-4D63-46D5-AED0-D9C34FE28B9F", days: false)
+        let withPlist = try skeleton("55CD005E-EE77-4DE4-A02C-8D2FDC0DFFAC")
+        fm.createFile(atPath: withPlist + "/device.plist", contents: Data())
+        let withFile = try skeleton("B17399FE-1733-4748-B798-361370840239")
+        fm.createFile(atPath: withFile + "/data/Containers/Data/Application/note", contents: Data("x".utf8))
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: withFile + "/data/Containers/Data/Application/note")
+        let set: Set<String> = ["173264FC-8ECA-4915-8D11-E97ACE9B0361"]
+        let now = Date()
+        let found = Rules.orphanDeviceFolder(orphan, known: set, now: now)
+        XCTAssertEqual(found?.tier, .safe)
+        XCTAssertEqual(found?.action, .delete)
+        for path in [known, fresh, withPlist, withFile, devices + "/device_set.plist"] {
+            XCTAssertNil(Rules.orphanDeviceFolder(path, known: set, now: now), path)
+        }
+    }
+
     func testActivitySeesTestsAppsAndToolsButNotTheRuntime() {
         let busy = "093C6346-A281-4C2E-8D6F-A6E10BDEB4CE", runner = "11111111-2222-3333-4444-555555555555"
         let named = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", quiet = "99999999-8888-7777-6666-555555555555"

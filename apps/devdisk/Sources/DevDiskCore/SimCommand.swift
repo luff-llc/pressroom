@@ -259,9 +259,18 @@ enum SimCommand {
                             unownedBooted: booted.filter { d in !live.contains { $0.id == d.udid } }.map(\.name)))
                     }
                     if !device.isBooted {
-                        SimHost.simctl("boot", device.udid)
-                        guard SimHost.simctl("bootstatus", device.udid, "-b").status == 0 else {
-                            return .failure(Refusal(error: "boot-failed", message: "\(device.name) did not finish booting", holders: [], unownedBooted: []))
+                        // Not leased yet: a device that will not boot is reset and never handed out.
+                        let booting = device
+                        let booted = SimPlanner.bootWithRetry(
+                            boot: { SimHost.bootAndWait(booting, timeout: limits.bootTimeout) },
+                            reset: { SimHost.simctl("shutdown", booting.udid); SimHost.simctl("erase", booting.udid) })
+                        guard booted else {
+                            let runtime = device.runtime.split(separator: ".").last.map(String.init) ?? device.runtime
+                            let type = device.deviceType.split(separator: ".").last.map(String.init) ?? device.deviceType
+                            return .failure(Refusal(
+                                error: "boot-failed",
+                                message: "device crash-looped at boot (runtime \(runtime), device type \(type)): \(device.name) did not bring up SpringBoard within \(formatDuration(limits.bootTimeout)), twice, the second time freshly erased; it is shut down and erased",
+                                holders: [], unownedBooted: []))
                         }
                         device.state = "Booted"
                     }
