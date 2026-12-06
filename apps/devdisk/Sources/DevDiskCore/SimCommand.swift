@@ -11,6 +11,8 @@ enum SimCommand {
       devdisk sim renew   (--lease <id> | --owner <id>) [--ttl 1h]
       devdisk sim release (--lease <id> | --udid <udid> | --owner <id> [--all]) [--erase] [--keep-booted]
       devdisk sim reap    [--apply] [--idle 2h] [--temp-age 1d] [--json]
+      devdisk sim run     [--device-type <name>] [--runtime <name>] [--owner <id>] [--ttl 1h]
+                          [--timeout 30] -- <command> [args…]
 
     acquire  hands out a pooled simulator (named devdisk-*), creating one only while the pool is
              below its cap. Prints the UDID; the lease id goes to standard error and --json.
@@ -27,6 +29,17 @@ enum SimCommand {
              --lease and --udid end exactly one lease. --owner ends the owner's only lease; when
              the owner holds several it refuses unless --all is given, because another run of the
              same owner may still be using one.
+    run      acquires a simulator (--boot --wait), runs the command with SIMULATOR_UDID,
+             DESTINATION ("platform=iOS Simulator,id=<udid>", for xcodebuild -destination) and
+             DEVDISK_SIM_LEASE set (an argument holding a single-quoted '$DESTINATION' or
+             '$SIMULATOR_UDID' gets the value too), renewing the lease while it runs, and gives the simulator back
+             however the command ends: passed, failed, or devdisk sent INT, TERM or HUP (passed on
+             to the command first). Giving it back terminates the apps that started in it during
+             the run and releases the lease. A SIGKILL cannot be caught: the lease then lapses at
+             --ttl and reap frees it. Exits with the command's status, or 128 + the signal.
+             The device type defaults to the newest iPhone N Pro the newest iOS runtime supports;
+             the owner to $DEVDISK_OWNER, $CLAUDE_CODE_SESSION_ID or $CODEX_THREAD_ID.
+             Agents run it as `devdisk sim run`; press refuses it because it runs any command.
     reap     releases leases whose simulator has been idle (see below), shuts down unleased
              simulators booted longer than --idle, and deletes temporary (name contains temp/tmp)
              or unbootable ones. A dry run unless --apply is given.
@@ -92,6 +105,15 @@ enum SimCommand {
             return 0
         }
         var args = Array(arguments.dropFirst())
+        var command: [String] = []
+        if verb == "run" {
+            guard let dash = args.firstIndex(of: "--"), dash + 1 < args.count else {
+                FileHandle.standardError.write(Data("devdisk: sim run needs -- <command>\n".utf8))
+                return 2
+            }
+            command = Array(args[(dash + 1)...])
+            args = Array(args[..<dash])
+        }
         var limits = SimLimits()
         var owner: String?, deviceType: String?, runtime: String?, udid: String?, leaseID: String?
         var json = false, boot = false, apply = false, erase = false, keepBooted = false, all = false
@@ -139,6 +161,18 @@ enum SimCommand {
             }
         }
         let now = Date()
+        if verb == "run" {
+            boot = true
+            wait = wait ?? 30 * 60
+            json = false
+            let env = ProcessInfo.processInfo.environment
+            owner = owner ?? ["DEVDISK_OWNER", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"].lazy.compactMap { env[$0] }.first { !$0.isEmpty }
+                ?? "sim-run-\(env["USER"] ?? "user")-\(getpid())"
+            guard let type = deviceType ?? SimHost.defaultDeviceType() else {
+                return fail("sim run found no iPhone Pro device type; pass --device-type")
+            }
+            deviceType = type
+        }
 
         switch verb {
         case "status":
@@ -163,7 +197,7 @@ enum SimCommand {
             if json { emit(status) } else { printStatus(status, now: now) }
             return 0
 
-        case "acquire":
+        case "acquire", "run":
             guard let owner, !owner.isEmpty else { return fail("acquire needs --owner") }
             guard let deviceType else { return fail("acquire needs --device-type, for example \"iPhone 18 Pro\"") }
             guard let resolved = SimHost.resolve(deviceType: deviceType, runtime: runtime) else {
@@ -318,6 +352,16 @@ enum SimCommand {
             }
             switch outcome {
             case .success(let acquired):
+                if verb == "run" {
+                    FileHandle.standardError.write(Data("devdisk: running on \(acquired.name) (\(acquired.udid)), lease \(acquired.lease)\n".utf8))
+                    var runner = SimRun(
+                        udid: acquired.udid, lease: acquired.lease,
+                        runningApps: { SimHost.runningApps(acquired.udid) },
+                        terminate: { SimHost.simctl("terminate", acquired.udid, $0) },
+                        release: { quietly { _ = run(["release", "--lease", acquired.lease], store: store) } })
+                    runner.renew = { quietly { _ = run(["renew", "--lease", acquired.lease, "--ttl", "\(Int(limits.leaseTTL))s"], store: store) } }
+                    return runner.run(command)
+                }
                 if json { emit(acquired) } else {
                     print(acquired.udid)
                     var note = "devdisk: lease \(acquired.lease) on \(acquired.name) for \(formatDuration(limits.leaseTTL)); "
@@ -468,6 +512,18 @@ enum SimCommand {
         default:
             return fail("unknown sim command \(verb); run `press sim help`")
         }
+    }
+
+    /// Runs `body` with its standard output sent to standard error, so `sim run` leaves the
+    /// command's output alone.
+    private static func quietly(_ body: () -> Void) {
+        fflush(stdout)
+        let saved = dup(STDOUT_FILENO)
+        dup2(STDERR_FILENO, STDOUT_FILENO)
+        body()
+        fflush(stdout)
+        dup2(saved, STDOUT_FILENO)
+        close(saved)
     }
 
     private static func emit<T: Encodable>(_ value: T) {

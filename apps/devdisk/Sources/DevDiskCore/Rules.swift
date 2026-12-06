@@ -279,7 +279,10 @@ enum Rules {
         let status = Shell.run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain", "-z",
                                        "--untracked-files=all"], timeout: left())
         if status.status != 0 { return .unsaved("a status check that failed or timed out") }
-        if !status.output.isEmpty { return .unsaved("uncommitted changes or untracked files") }
+        // devdisk's own use stamp (`.devdisk-used`, touched by whoever reuses a cache entry) is
+        // not work; it is removed just before `git worktree remove`.
+        let changes = status.output.split(separator: "\0").filter { $0 != "?? " + usedStamp }
+        if !changes.isEmpty { return .unsaved("uncommitted changes or untracked files") }
         guard deadline.timeIntervalSinceNow > 0 else { return .unsaved("checks that ran out of time") }
         if let nested = ignoredRepository(path, timeout: left()) { return .unsaved(nested) }
         return .clean
@@ -300,6 +303,11 @@ enum Rules {
         let state = worktreeState(worktree: path, repo: repo)
         if case .unsaved(let why) = state { return (false, "kept: worktree now has " + why) }
         let argv = ["-C", repo, "worktree", "remove", path]
+        // The stamp is the only untracked file a clean worktree may hold; git would refuse it.
+        let stamp = path + "/" + usedStamp
+        if !Files.isSymlink(stamp), (try? FileManager.default.attributesOfItem(atPath: stamp))?[.type] as? FileAttributeType == .typeRegular {
+            try? FileManager.default.removeItem(atPath: stamp)
+        }
         let run = Shell.run("git", argv, timeout: 120)
         return run.status == 0 ? (true, state.note ?? "removed")
                                : (false, "kept: `git \(argv.joined(separator: " "))` exited \(run.status)")
