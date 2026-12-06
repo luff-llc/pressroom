@@ -52,7 +52,8 @@ pressroom: the gatekeeper for work on this machine
       Restart the daemon through the system's service manager (launchd label
       works.luff.pressroom, or the systemd user unit pressroom), once nothing runs or waits.
       Refuses while work runs or waits, unless it becomes idle within N minutes.
-  pressroom lanes [--json]        every lane folder, its size, and which look like duplicates
+  pressroom lanes [--json] [--no-size]   every lane folder, its size and budget, and which look like
+      duplicates (pruned whole on need); --no-size skips measuring
   pressroom measure               this machine, measured now, as JSON
   pressroom prune [--lane REPO[/TOOLCHAIN]] [--origin PATH]... [--budget-gb N] [--apply] [--json]
       Remove builds a lane no longer needs (rules 32 to 35): those of work trees that are
@@ -237,8 +238,9 @@ fn main() {
             client::status(&layout, !options.is_empty())
         }
         "lanes" => {
-            let (options, _) = split(rest, &["--json"], &[]);
-            client::lanes(&layout, !options.is_empty())
+            let (options, _) = split(rest, &["--json", "--no-size"], &[]);
+            let has = |flag: &str| options.iter().any(|(name, _)| name == flag);
+            client::lanes(&layout, has("--json"), !has("--no-size"))
         }
         "measure" => client::measure(&layout),
         "leases" => {

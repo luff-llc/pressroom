@@ -37,7 +37,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `grace_hours` | `24` | A path changed more recently than this is not removable |
 | `managed` | | A further folder a cleanup tool may touch. Repeatable. |
 | `cap` | `hold` | `hold`: a running job is held to its grant by the best means here (rule 23). `stop`: held by stopping, even where a scope would work. `measure`: its use is measured and charged (rule 24), not held. |
-| `lane_budget_gb` | | The most one lane's slots may hold together. Over it, older builds and those of the least recently used work trees are pruned (rules 32 to 35). Above 0. |
+| `lane_budget_gb` | 15 a slot, at most a tenth of the disk | The most one lane's slots may hold together. Over it, older builds and those of the least recently used work trees are pruned (rules 32 to 35). Above 0. Unset, each lane's budget is 15 GB for each of its slots, and never more than a tenth of the disk the home is on. |
 | `cap_memory` | `offer` | The memory a job may not pass where memory can be held (rule 23): `offer`, all the memory offered, so the reserve is never taken; or `grant`, what the job asked for. |
 | `device_slots` | `1` | How many jobs that run an emulator or simulator (`--device`, rule 27) may run at once. `0` refuses them. |
 | `galley`, `galley_credential`, `galley_sender` | | Where and how to send the report to Galley. All three or none (`report-v1.md`). |
@@ -221,7 +221,9 @@ spelled the same lane three ways.
     work runs: `RUSTUP_TOOLCHAIN`; else the nearest `rust-toolchain` or
     `rust-toolchain.toml` in the folder or above it (the first where a folder has both);
     else, where there is a `Cargo.toml` in the folder or above it, rustup's active
-    toolchain for the folder, asked without letting it install one. Else it is `default`.
+    toolchain for the folder, asked without letting it install one. Else, when the
+    repository already has exactly one lane named for a Rust toolchain, that one, so a
+    job started from outside the work tree keeps its repository's lane. Else `default`.
 30. **The lane follows the repository, not the task.** Inside a git repository, `run`
     uses the repository's name for the lane, whatever `--lane` says: the last part of the
     `origin` remote's address, without `.git`; with no `origin`, the name of the folder
@@ -242,8 +244,12 @@ spelled the same lane three ways.
     `pressroom lanes` lists every lane folder with its size on disk and the same notes,
     reading the folders and needing no daemon; with `--json`,
     `[{"repo","toolchain","path","sizeGb","duplicateOf","why"}]`, the last two null for
-    a folder that looks like no other. Removing one is the person's call, through
-    `delete-begin` like any other path.
+    a folder that looks like no other, and `budgetGb` and `pruneOnNeedGb` (rule 33);
+    `--no-size` skips measuring, leaving `sizeGb` and `pruneOnNeedGb` null. Pruning
+    gives a lane of the same repository under another toolchain spelling no budget
+    (rule 33);
+    removing the folder itself is the person's call, through `delete-begin` like any
+    other path.
 
 **Keeping lanes in bounds.** Added 2026-11-24, after one repository's lane held 65 GB in
 four slots and grew back within hours of being cleaned. Cargo keeps every build of a
@@ -271,8 +277,11 @@ each, and for each version of it, long after the worktree is gone.
       same crate and origin); then all the sets of one origin at a time, the least
       recently used first (its latest use recorded in any slot, else its newest file),
       never the origin of the job that asks. It stops once the lane is within budget.
-    Without `lane_budget_gb` only gone origins are pruned. The slot itself, and sets with
-    no origin, stay.
+    Every lane has a budget: `lane_budget_gb`, else the default (15 GB a slot, at most a
+    tenth of the disk). A lane that is the same repository's under another spelling of
+    its toolchain, or `default` beside a named Rust toolchain (rule 31), has a budget of
+    zero, so everything in it with an origin goes; a lane named for a task keeps its own. The slot itself, and sets with no
+    origin, stay.
 34. **A slot is pruned only while held**: by the job it was given, before its command
     starts (rule 35), or by `pressroom prune --apply`, which asks the daemon for a `prune`
     lease on one free slot at a time (`prune-begin`, under the lock admission gives slots
@@ -280,7 +289,7 @@ each, and for each version of it, long after the worktree is gone.
     given out (rule 8); the next is. Before removing each path the tool checks its lease
     still stands, and stops if not. The grace time (rule 16) does not apply inside a
     lane: only build output goes, which the next build makes again.
-35. **The budget at admission.** With `lane_budget_gb` set, the daemon says so when it
+35. **The budget at admission.** The daemon says what the lane's budget is when it
     admits a job with a lane (`laneBudgetGb`). If the lane's slots together are over
     it, the job prunes its own slot by rule 33 before its command starts and says so in
     one line: `pressroom: lane colophon/rust-1.99.1/0: pruned 6.2 GB of older builds and
@@ -317,7 +326,7 @@ it reads only, and needs no daemon, unless `--apply`. `--budget-gb` stands in fo
 40. Before the cleaner, the daemon prunes its own lanes, as `prune --apply` does (rules 33
     and 34): one free slot at a time, each under a `prune` lease (holder `pressroom:disk`),
     skipping a slot a job or lease holds. Disk being short, older builds go whatever the
-    budget; whole worktrees' builds go only over `lane_budget_gb`. It records
+    budget; whole worktrees' builds go only over the lane's budget (rule 33). It records
     `lanes_pruned` with `needBytes`, `freedBytes` and `secs`, then runs the cleaner for
     what is still short, if anything. This happens with no cleaner configured too.
 

@@ -2224,3 +2224,22 @@ printf '{"freedBytes":0,"results":[]}\n'
     assert!(text(&m.cmd(&["leases", "--json"]).stdout) == "[]", "the prune lease ended");
     drop(job);
 }
+
+#[test]
+fn a_default_lane_beside_a_named_one_is_pruned_with_no_budget_set() {
+    let m = Machine::start("default-lane", WORKER);
+    let named = m.home.join("lanes/forme/rust-1.99.1/0");
+    let copy = m.home.join("lanes/forme/default/0");
+    fs::create_dir_all(&named).unwrap();
+    let here = m.home.join("wt/here");
+    fs::create_dir_all(&here).unwrap();
+    cargo_unit(&copy, &here, "00000000000000e1");
+    cargo_unit(&named, &here, "00000000000000f1");
+    let out = text(&m.cmd(&["lanes", "--json"]).stdout);
+    assert!(out.contains(r#""duplicateOf":"forme/rust-1.99.1""#) && out.contains(r#""budgetGb":0"#), "{out}");
+    let pruned = m.cmd(&["prune", "--apply"]);
+    assert!(pruned.status.success(), "{}", text(&pruned.stderr));
+    assert!(!copy.join("target/debug/deps/libforme-00000000000000e1.rlib").exists(), "{}", text(&pruned.stdout));
+    assert!(named.join("target/debug/deps/libforme-00000000000000f1.rlib").exists(), "the named lane is within its default budget");
+}
+

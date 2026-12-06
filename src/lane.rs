@@ -222,6 +222,49 @@ pub struct Ask<'a> {
     pub rustup_env: Option<String>,
     /// `CARGO_TARGET_DIR` is already set: the caller chose where cargo builds.
     pub target_set: bool,
+    /// The lanes folder, to find a repository's one named toolchain when none can be told.
+    pub lanes: Option<&'a Path>,
+}
+
+/// With no `lane_budget_gb`, a lane may hold 15 GB for each of its slots, and never more than
+/// a tenth of the disk (rule 33).
+pub const SLOT_BUDGET: u64 = 15 * crate::admit::GB;
+
+/// A lane's budget: `lane_budget_gb` when set, else the default above. A lane that copies
+/// another (rule 31) has none: everything in it that can be pruned is.
+pub fn budget(explicit: Option<u64>, lane: &Path, disk_total: u64, duplicate: bool) -> u64 {
+    if duplicate {
+        return 0;
+    }
+    explicit.unwrap_or_else(|| {
+        let slots = crate::prune::slots(lane).len().max(1) as u64;
+        let share = if disk_total > 0 { disk_total / 10 } else { u64::MAX };
+        (SLOT_BUDGET * slots).min(share)
+    })
+}
+
+/// Whether a lane is the same repository's lane under another toolchain spelling, or
+/// `default` beside a named Rust toolchain (rule 31): its builds belong in the other.
+/// A lane named for a task may be a repository of its own, so it keeps its budget.
+pub fn is_copy(copies: &[(Folder, Folder, &'static str)], lane: &Path) -> bool {
+    copies
+        .iter()
+        .any(|(copy, other, _)| copy.path == lane && copy.repo == other.repo)
+}
+
+/// The one named Rust toolchain a repository already has a lane for, if exactly one.
+pub fn only_toolchain(lanes: &Path, repo: &str) -> Option<String> {
+    let named: Vec<String> = folders(lanes)
+        .into_iter()
+        .filter(|f| f.repo == repo && f.toolchain.starts_with("rust-"))
+        .filter(|f| canonical_toolchain(&f.toolchain) == f.toolchain)
+        .filter(|f| !crate::prune::slots(&f.path).is_empty())
+        .map(|f| f.toolchain)
+        .collect();
+    match named.as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
 }
 
 /// Rule 29 to 30: the lane follows the repository. A `--lane` that is not the repository
@@ -259,12 +302,17 @@ pub fn choose(ask: Ask) -> Option<Choice> {
         }
         None => {
             let (toolchain, source) = resolve_toolchain(ask.cwd, ask.rustup_env);
-            why.push(if toolchain == NO_TOOLCHAIN {
-                "no --toolchain, and none could be told here".to_string()
+            if toolchain != NO_TOOLCHAIN {
+                why.push(format!("toolchain from {source}"));
+                toolchain
+            } else if let Some(only) = ask.lanes.and_then(|l| only_toolchain(l, &repo)) {
+                // Nothing here says, but the repository builds with one toolchain: keep its lane.
+                why.push(format!("no --toolchain, and {repo}'s only lane is {only}"));
+                only
             } else {
-                format!("toolchain from {source}")
-            });
-            toolchain
+                why.push("no --toolchain, and none could be told here".to_string());
+                toolchain
+            }
         }
     };
     let note =
@@ -390,6 +438,45 @@ pub fn size_on_disk(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_from_outside_its_work_tree_keeps_the_repository_s_only_lane() {
+        let root = std::env::temp_dir().join(format!("pressroom-only-lane-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let lanes = root.join("lanes");
+        fs::create_dir_all(lanes.join("colophon/rust-1.99.1/0")).unwrap();
+        fs::create_dir_all(lanes.join("colophon/1.99.1")).unwrap();
+        let away = root.join("notes");
+        fs::create_dir_all(&away).unwrap();
+        let command = vec!["cargo".to_string(), "build".to_string()];
+        fn ask<'a>(lanes: Option<&'a Path>, command: &'a [String], cwd: &'a Path) -> Ask<'a> {
+            Ask {
+                lane: Some("colophon"),
+                toolchain: None,
+                command,
+                cwd,
+                rustup_env: None,
+                target_set: false,
+                lanes,
+            }
+        }
+        let chosen = choose(ask(Some(&lanes), &command, &away)).unwrap();
+        assert_eq!(chosen.toolchain, "rust-1.99.1", "{:?}", chosen.note);
+        assert_eq!(choose(ask(None, &command, &away)).unwrap().toolchain, NO_TOOLCHAIN);
+        // Two named toolchains: nothing says which, so it stays `default`.
+        fs::create_dir_all(lanes.join("colophon/rust-1.100.0/0")).unwrap();
+        assert_eq!(choose(ask(Some(&lanes), &command, &away)).unwrap().toolchain, NO_TOOLCHAIN);
+
+        // Budgets: the setting, else 15 GB a slot up to a tenth of the disk; a copy has none.
+        let lane = lanes.join("colophon/rust-1.99.1");
+        fs::create_dir_all(lane.join("1")).unwrap();
+        let gb = crate::admit::GB;
+        assert_eq!(budget(Some(40 * gb), &lane, 1000 * gb, false), 40 * gb);
+        assert_eq!(budget(None, &lane, 1000 * gb, false), 30 * gb);
+        assert_eq!(budget(None, &lane, 200 * gb, false), 20 * gb);
+        assert_eq!(budget(Some(40 * gb), &lane, 1000 * gb, true), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn rustup_names_and_pressroom_labels_are_one_toolchain() {

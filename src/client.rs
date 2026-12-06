@@ -153,6 +153,7 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
         cwd: &cwd,
         rustup_env: std::env::var("RUSTUP_TOOLCHAIN").ok(),
         target_set: std::env::var_os("CARGO_TARGET_DIR").is_some_and(|v| !v.is_empty()),
+        lanes: Some(&layout.lanes()),
     });
     if let Some(choice) = &choice {
         if let Some(note) = &choice.note {
@@ -543,6 +544,9 @@ pub fn prune_with(
     let live = store.live(now());
     let mut rows = Vec::new();
     let mut freed_all = 0;
+    let total_disk = machine::disk_total(&layout.home);
+    let all_folders = lane::folders(&layout.lanes());
+    let copies = lane::duplicates(&all_folders);
     // A slot's size once what was planned in it has gone, for the slots planned after it.
     let mut after: std::collections::HashMap<PathBuf, u64> = std::collections::HashMap::new();
     for folder in lane::folders(&layout.lanes()) {
@@ -551,6 +555,8 @@ pub fn prune_with(
             continue;
         }
         let paths = prune::slots(&folder.path);
+        let duplicate = lane::is_copy(&copies, &folder.path);
+        let lane_budget = lane::budget(budget, &folder.path, total_disk, duplicate);
         for (k, path) in paths.iter().enumerate() {
             let normal = lease::normalise(path, Path::new("/"));
             let held_by = live
@@ -592,7 +598,7 @@ pub fn prune_with(
             let mut prunable = vec![false; all.len()];
             prunable[0] = true;
             let ask_plan = prune::Ask {
-                budget,
+                budget: Some(lane_budget),
                 protect: None,
                 given_up,
                 gone: &prune::is_gone,
@@ -728,9 +734,10 @@ pub fn prune_with(
     } else if as_json {
         println!("{}", json::write(&Value::Arr(rows)));
     } else {
-        let budget = budget.map_or("no budget".to_string(), |b| {
-            format!("budget {} GB a lane", gb(b))
-        });
+        let budget = budget.map_or(
+            "default budgets: 15 GB a slot, at most a tenth of the disk; lanes that copy another, none".to_string(),
+            |b| format!("budget {} GB a lane", gb(b)),
+        );
         println!(
             "{} {} GB in all ({budget})",
             if apply { "freed" } else { "would free" },
@@ -1058,22 +1065,32 @@ pub fn status(layout: &Layout, as_json: bool) -> i32 {
     0
 }
 
-/// Every lane folder with its size on disk, and which look like duplicates of another
-/// (rule 31). Reads the folders; needs no daemon. Removes nothing.
-pub fn lanes(layout: &Layout, as_json: bool) -> i32 {
+/// Every lane folder with its size on disk, its budget, and which look like duplicates of
+/// another (rule 31). Reads the folders; needs no daemon. Removes nothing. `sized` false
+/// skips measuring, which walks every file.
+pub fn lanes(layout: &Layout, as_json: bool, sized: bool) -> i32 {
+    let config = machine::load_config(layout, 0).ok();
+    let explicit = config.and_then(|c| c.lane_budget);
+    let total_disk = machine::disk_total(&layout.home);
     let folders = lane::folders(&layout.lanes());
     let doubles = lane::duplicates(&folders);
     let gb = |bytes: u64| (bytes as f64 / GB as f64 * 10.0).round() / 10.0;
     let mut rows = Vec::new();
     for f in &folders {
-        let size = lane::size_on_disk(&f.path);
+        let size = if sized { lane::size_on_disk(&f.path) } else { 0 };
         let double = doubles.iter().find(|(copy, _, _)| copy == f);
+        let budget = lane::budget(explicit, &f.path, total_disk, lane::is_copy(&doubles, &f.path));
         if as_json {
             rows.push(obj(vec![
                 ("repo", s(&f.repo)),
                 ("toolchain", s(&f.toolchain)),
                 ("path", s(f.path.to_string_lossy())),
-                ("sizeGb", n(gb(size))),
+                ("sizeGb", if sized { n(gb(size)) } else { Value::Null }),
+                ("budgetGb", n(gb(budget))),
+                (
+                    "pruneOnNeedGb",
+                    if sized { n(gb(size.saturating_sub(budget))) } else { Value::Null },
+                ),
                 (
                     "duplicateOf",
                     match double {
@@ -1094,7 +1111,14 @@ pub fn lanes(layout: &Layout, as_json: bool) -> i32 {
                 Some((_, of, why)) => format!("  looks like {}/{}: {why}", of.repo, of.toolchain),
                 None => String::new(),
             };
-            println!("{:>7.1} GB  {}/{}{note}", gb(size), f.repo, f.toolchain);
+            let over = size.saturating_sub(budget);
+            let prune = if sized && over > 0 {
+                format!("  (budget {} GB: {} GB pruned on need)", gb(budget), gb(over))
+            } else {
+                format!("  (budget {} GB)", gb(budget))
+            };
+            let prune = if lane::is_copy(&doubles, &f.path) { "; pruned whole on need".to_string() } else { prune };
+            println!("{:>7.1} GB  {}/{}{note}{prune}", gb(size), f.repo, f.toolchain);
         }
     }
     if as_json {
