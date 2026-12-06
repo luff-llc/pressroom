@@ -2241,5 +2241,102 @@ fn a_default_lane_beside_a_named_one_is_pruned_with_no_budget_set() {
     assert!(pruned.status.success(), "{}", text(&pruned.stderr));
     assert!(!copy.join("target/debug/deps/libforme-00000000000000e1.rlib").exists(), "{}", text(&pruned.stdout));
     assert!(named.join("target/debug/deps/libforme-00000000000000f1.rlib").exists(), "the named lane is within its default budget");
+    // A copy goes whole, records and folder too.
+    assert!(!copy.exists() && !m.home.join("lanes/forme/default").exists(), "{}", text(&pruned.stdout));
+}
+
+fn events(m: &Machine) -> String {
+    fs::read_to_string(m.home.join("events.log")).unwrap_or_default()
+}
+
+fn wait_event(m: &Machine, event: &str) -> String {
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        let log = events(m);
+        if log.contains(&format!("\"event\":\"{event}\"")) {
+            return log;
+        }
+        assert!(Instant::now() < until, "never saw {event}:\n{log}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A build of `origin` waiting in `dir`, its files dated 2020, for a job to copy in.
+fn old_unit(dir: &Path, origin: &Path, hash: &str) {
+    cargo_unit(dir, origin, hash);
+    let touched = Command::new("sh")
+        .args(["-c", "find \"$0\" -exec touch -t 202001010000 {} +"])
+        .arg(dir)
+        .status()
+        .unwrap();
+    assert!(touched.success());
+}
+
+#[test]
+fn a_slot_that_comes_free_over_its_budget_is_trimmed_before_it_is_given_out() {
+    let m = Machine::start("trim", &format!("{WORKER}lane_budget_gb = 0.00001\n"));
+    let (other, mine) = (m.home.join("wt/other"), m.home.join("wt/mine"));
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&mine).unwrap();
+    let fixture = m.home.join("fixture");
+    cargo_unit(&fixture, &other, "00000000000000e2");
+    // The job itself leaves another work tree's build in its slot.
+    let out = m
+        .command(&["run", "--lane", "forme", "--toolchain", "rust-1.99.1", "--",
+            "sh", "-c", "cp -R \"$FIXTURE/target/.\" \"$CARGO_TARGET_DIR/\""])
+        .env("FIXTURE", &fixture)
+        .current_dir(&mine)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let slot = m.home.join("lanes/forme/rust-1.99.1/0");
+    assert!(slot.join("pressroom-size").exists());
+    let log = wait_event(&m, "lane_trimmed");
+    assert!(log.contains("\"lane\":\"forme/rust-1.99.1\""), "{log}");
+    assert!(!slot.join("target/debug/deps/libforme-00000000000000e2.rlib").exists(), "{log}");
+    // The trim lease is gone, and the next job is given the same slot, not a new one.
+    m.wait_for("the trim lease released", |s| !s.contains("pressroom:trim"));
+    let next = m.cmd(&["run", "--lane", "forme", "--toolchain", "rust-1.99.1", "--", "sh", "-c", "echo $CARGO_TARGET_DIR"]);
+    assert!(text(&next.stdout).contains("forme/rust-1.99.1/0/target"), "{}", text(&next.stdout));
+    assert!(!m.home.join("lanes/forme/rust-1.99.1/1").exists());
+}
+
+#[test]
+fn a_held_slot_is_trimmed_around_the_work_tree_of_the_job_holding_it() {
+    let m = Machine::start("inside", &format!("{WORKER}lane_budget_gb = 0.00001\n"));
+    let (other, mine) = (m.home.join("wt/other"), m.home.join("wt/mine"));
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&mine).unwrap();
+    let fixture = m.home.join("fixture");
+    old_unit(&fixture, &other, "00000000000000e3");
+    old_unit(&fixture, &mine, "00000000000000f3");
+    let ready = m.home.join("ready");
+    // A long job from `mine` holds slot 0; once it starts its slot holds both trees' builds.
+    let mut long = m
+        .command(&["run", "--lane", "forme", "--toolchain", "rust-1.99.1", "--",
+            "sh", "-c", "cp -Rp \"$FIXTURE/target/.\" \"$CARGO_TARGET_DIR/\" && touch \"$READY\" && sleep 30"])
+        .env("FIXTURE", &fixture)
+        .env("READY", &ready)
+        .current_dir(&mine)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    while !ready.exists() {
+        assert!(Instant::now() < until, "the long job never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A command-line prune never touches a held slot.
+    let prune = text(&m.cmd(&["prune", "--apply"]).stdout);
+    assert!(prune.contains("skipped: in use"), "{prune}");
+    // Another job in the lane ends; its release trims the lane, slot 0 included.
+    let other_job = m.cmd(&["run", "--lane", "forme", "--toolchain", "rust-1.99.1", "--", "true"]);
+    assert!(other_job.status.success(), "{}", text(&other_job.stderr));
+    let log = wait_event(&m, "lane_trimmed");
+    let slot = m.home.join("lanes/forme/rust-1.99.1/0");
+    assert!(!slot.join("target/debug/deps/libforme-00000000000000e3.rlib").exists(), "{log}");
+    assert!(slot.join("target/debug/deps/libforme-00000000000000f3.rlib").exists(), "the holder's own build stays");
+    let _ = long.kill();
+    let _ = long.wait();
 }
 
