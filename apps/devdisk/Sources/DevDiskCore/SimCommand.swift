@@ -384,22 +384,29 @@ enum SimCommand {
                 }
                 return 2
             case .success(let released):
-                // A simulator another lease still holds is left running and untouched.
-                let held = Set(SimPlanner.active(store.read(), now: now).map(\.id))
-                let inUse = SimHost.activity()
-                for lease in released {
-                    if held.contains(lease.id) {
-                        print("released \(lease.leaseID) (\(lease.owner)); \(lease.id) is still leased, so it was left running")
-                        continue
+                // Shut down and erase under the lease lock, so no acquire can take a simulator
+                // between the check that nothing holds it and the erase.
+                let lines: [String] = store.mutate { leases in
+                    // A simulator another lease still holds is left running and untouched.
+                    let held = Set(SimPlanner.active(leases, now: now).map(\.id))
+                    let inUse = SimHost.activity()
+                    var lines: [String] = []
+                    for lease in released {
+                        if held.contains(lease.id) {
+                            lines.append("released \(lease.leaseID) (\(lease.owner)); \(lease.id) is still leased, so it was left running")
+                            continue
+                        }
+                        if inUse.contains(lease.id) {
+                            lines.append("released \(lease.leaseID) (\(lease.owner)); another process is still using \(lease.id), so it was left running and is not handed out until that ends")
+                            continue
+                        }
+                        if !keepBooted || erase { SimHost.simctl("shutdown", lease.id) }
+                        if erase { SimHost.simctl("erase", lease.id) }
+                        lines.append("released \(lease.leaseID) (\(lease.owner)) on \(lease.id)\(keepBooted && !erase ? "" : ", shut down")\(erase ? ", erased" : "")")
                     }
-                    if inUse.contains(lease.id) {
-                        print("released \(lease.leaseID) (\(lease.owner)); another process is still using \(lease.id), so it was left running and is not handed out until that ends")
-                        continue
-                    }
-                    if !keepBooted || erase { SimHost.simctl("shutdown", lease.id) }
-                    if erase { SimHost.simctl("erase", lease.id) }
-                    print("released \(lease.leaseID) (\(lease.owner)) on \(lease.id)\(keepBooted && !erase ? "" : ", shut down")\(erase ? ", erased" : "")")
+                    return lines
                 }
+                lines.forEach { print($0) }
                 if released.isEmpty { print("no matching lease") }
                 return 0
             }

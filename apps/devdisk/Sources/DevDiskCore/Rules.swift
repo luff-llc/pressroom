@@ -82,6 +82,20 @@ enum Rules {
         }
     }
 
+    /// Why a plain checkout (a clone, not a linked worktree) holds something unsaved, or nil
+    /// when its tree is clean and every commit is on a remote branch.
+    static func unsavedCheckout(_ path: String) -> String? {
+        let status = Shell.run("git", ["-C", path, "status", "--porcelain"], timeout: 30)
+        guard status.status == 0 else { return "a git checkout whose state cannot be read" }
+        if !status.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "a git checkout with uncommitted changes"
+        }
+        let ahead = Shell.run("git", ["-C", path, "rev-list", "--count", "HEAD", "--not", "--remotes"], timeout: 30)
+        guard ahead.status == 0 else { return "a git checkout whose commits cannot be checked" }
+        return ahead.output.trimmingCharacters(in: .whitespacesAndNewlines) == "0" ? nil
+            : "a git checkout with commits that are on no remote"
+    }
+
     static func worktreeState(worktree path: String, repo: String, budget: TimeInterval = 30) -> WorktreeState {
         let deadline = Date().addingTimeInterval(budget)
         let left = { max(0.1, deadline.timeIntervalSinceNow) }

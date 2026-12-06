@@ -1148,6 +1148,20 @@ final class DevDiskTests: XCTestCase {
         XCTAssertFalse(Activity.carriesInvocation("/bin/sh -c press disk clean --path /tmp/a > /tmp/a/log"))
     }
 
+    func testFinishKeepsAClaimedCloneWithUnsavedWorkOrThatAProcessNames() throws {
+        var o = try options([.tmp])
+        let store = try claimStore(o)
+        let clone = try make("tmp/scratch-clone")
+        XCTAssertEqual(Shell.run("git", ["-C", clone, "init", "-q"]).status, 0)
+        let named = try make("tmp/served-folder")
+        o.activity = Activity(commands: ["node \(named)/server.js"])
+        _ = try Claims.claim([clone, named], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store)
+        let results = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .scope(nil))
+        XCTAssertEqual(results.map(\.outcome), ["kept", "kept"], results.map(\.detail).joined(separator: "; "))
+        XCTAssertTrue(fm.fileExists(atPath: clone), "an untracked file is unsaved work")
+        XCTAssertTrue(fm.fileExists(atPath: named), "a running process names it")
+    }
+
     func testAnOldWorktreeClaimCannotBeRenewedAsScratch() throws {
         let o = try options([.tmp])
         let store = try claimStore(o)

@@ -13,7 +13,8 @@ Galley, and the first slice of placing work on other machines.
 `press` is the one command an agent may run on a machine without asking anyone. It offers
 Pressroom's commands that only read (status, leases, lanes), and devdisk's disk and
 simulator commands as `press disk …` and `press sim …`. Never `run` (it runs any command),
-`person` (the person's own say over their machine), `service`, `lease`, `prune`, `place` or
+`person` (the person's own say over their machine), `service`, `lease`, `prune`, `measure`,
+`place` or
 recipes (they run code from the agent's tree outside its harness), or cleaning review findings. A harness
 allows `press` whole; `press allowlist` prints the rule for each harness (Claude Code, Codex,
 and those that allow a program by its path). Contract: `contracts/agent-v1.md`.

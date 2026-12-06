@@ -51,12 +51,13 @@ enum Guide {
     - Add `--erase` on release if you installed test data the next owner should not see.
 
     When the task is done:
-    - Give up each worktree as soon as it is merged: `press disk release <path>`. Mid-session is fine.
+    - Give up each worktree as soon as it is merged: `press disk release <path> --apply`. Mid-session is fine.
     - At the end of the session itself, run `press disk finish --all --apply` (a subagent: `--scope`).
       It removes what you claimed: build and scratch folders, and worktrees that are clean and
       merged or pushed (others are kept and listed). You know they are finished; no later tool can
-      know that as cheaply. A SessionEnd hook may also run it for you. Whatever it removes, its
-      builds are then pruned from pressroom's lanes.
+      know that as cheaply. A SessionEnd hook may also run it for you. A checkout claimed as
+      build or scratch is kept while it holds uncommitted or unpushed work. Its builds leave
+      pressroom's lanes when the daemon next needs the room.
     - Release what you hold: `press sim release --owner <id> --all`, `pressroom lease release <id>` (ask first; it is not in press).
     - Keep evidence small: keep logs, screenshots and reports, not the build tree that produced them.
 

@@ -21,7 +21,7 @@ public enum DevDiskCommandLine {
       devdisk hidden [--json]                 space no scan can see: in use on the volume minus everything
                                               readable, the root-only folders behind the gap, Spotlight's state
       devdisk claim <path>... [--kind build|scratch|worktree]   mark what this session created
-      devdisk release <path>...               give up claimed paths now (a finished worktree)
+      devdisk release <path>... [--apply]     remove claimed paths now (a finished worktree)
       devdisk finish [--scope NAME | --all] [--apply]   remove what this session claimed; see `devdisk claim help`
       devdisk guide                           conventions for coding agents (paste into AGENTS.md)
 

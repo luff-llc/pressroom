@@ -177,6 +177,13 @@ public enum Claims {
                     return result("kept", "the claim ended")
                 }
                 if index.working.contains(path) { return result("kept", "a running process is working inside it") }
+                if index.named.contains(path) { return result("kept", "a running process refers to it on its command line") }
+                if index.scheduled.contains(path) { return result("kept", "a LaunchAgent runs something inside it") }
+                // A checkout claimed as build or scratch goes only when nothing in it is unsaved.
+                if kind != .worktree, FileManager.default.fileExists(atPath: path + "/.git"),
+                   let why = Rules.unsavedCheckout(path) {
+                    return result("kept", why)
+                }
 
                 let repo: String?
                 var pushedNote: String?
@@ -277,23 +284,6 @@ public enum Claims {
         return recent(path) || Files.children(path).prefix(500).contains(where: recent)
     }
 
-    /// Hands removed folders to `pressroom prune --origin`, so their builds leave the lanes.
-    /// Started and not waited for: pruning a big lane can outlast a session-end hook.
-    public static func pruneLanes(for removed: [String]) {
-        guard let tool = Rules.pressroomTool() else { return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tool)
-        process.arguments = ["prune", "--apply", "--holder", "devdisk"] + removed.flatMap { ["--origin", $0] }
-        let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/devdisk.log")
-        if !FileManager.default.fileExists(atPath: log.path) { FileManager.default.createFile(atPath: log.path, contents: nil) }
-        if let handle = try? FileHandle(forWritingTo: log) {
-            handle.seekToEndOfFile()
-            process.standardOutput = handle
-            process.standardError = handle
-        }
-        process.standardInput = FileHandle.nullDevice
-        try? process.run()
-    }
 
 }
 
@@ -366,14 +356,17 @@ enum ClaimCommand {
         finishes only that scope.
     devdisk claims [--owner ID] [--json]       list live claims
     devdisk unclaim [<path>...] [--owner ID]   drop claims, removing nothing
-    devdisk release <path>... [--owner ID] [--json]
-        Give up claimed paths now, mid-session: remove them as finish would, and drop their claims.
+    devdisk release <path>... [--owner ID] [--apply] [--json]
+        Give up claimed paths now, mid-session: remove them as finish would (a dry run unless
+        --apply), and drop their claims.
     devdisk finish [--owner ID | --hook] [--scope NAME | --all] [--apply] [--json]
         Remove what the owner claimed: build and scratch folders, and worktrees that are clean and
         merged or pushed. A dry run unless --apply. With no scope, finishes the owner's
         unscoped claims. --all includes every scope. --hook reads the owner from a Claude Code
         SessionEnd hook on standard input and includes every scope.
-        Builds made from what it removes are pruned from pressroom's lanes afterwards.
+        A checkout claimed as build or scratch is kept while it has uncommitted changes or
+        commits on no remote. The daemon prunes builds made from what it removes when it
+        needs room.
         Another owner's claim around a path never stops its owner finishing it. Another owner's
         claim inside it holds it only while in use (a process in it, or a change within the
         hour); otherwise the whole tree goes.
@@ -476,14 +469,13 @@ enum ClaimCommand {
                 if command == "release" {
                     guard !paths.isEmpty else { return fail("release needs the claimed paths to give up") }
                     selection = .paths(paths)
-                    apply = true
                 } else {
                     selection = hook || all ? .all : .scope(scope)
                 }
                 var options = Options()
                 options.excludes = Protection.loadExcludes(home: options.home)
                 let results = try Claims.finish(owner: owner, apply: apply, options: options, store: store,
-                                                selection: selection, afterRemoval: Claims.pruneLanes)
+                                                selection: selection)
                 if json { print(String(decoding: try encoder.encode(results), as: UTF8.self)) }
                 else if results.isEmpty {
                     if !hook { print(command == "release" ? "none of those is claimed by \(owner)" : "nothing claimed by \(owner)") }

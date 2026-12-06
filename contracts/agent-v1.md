@@ -3,7 +3,8 @@
 What an agent may do on a machine without asking anyone, and the one command that holds
 it: `press`. Tested by `tests/press.rs`, the unit tests in `src/bin/press.rs`, and devdisk's
 tests in `apps/devdisk/Tests`. Checked by Codex on 2026-12-06
-(`luff-project-handoff/reviews/2026-12-06-press-codex.md`, and `-2.md` for the fix round);
+(`luff-project-handoff/reviews/2026-12-06-press-codex.md`, then `-2.md` and `-3.md` for the
+fix rounds);
 rules A6, A8, A10 to A14, A16 and A17 are what those checks changed.
 
 Mike, 6 December 2026: "for pressroom & devdisk, combine them together so that we can grant
@@ -42,14 +43,14 @@ A5. Anything not in the table is refused with exit 64, naming the verb and what 
 
 **What is in the table.**
 
-A6. From `pressroom`: `status`, `version`, `lanes`, `measure`, `leases`, `may-delete`,
-    `job probe`, `job show`, `job fetch`, `job recipes` and `daemon`, each passed on
-    unchanged. They read, or start the gatekeeper; none of them runs a command or removes
-    anything.
+A6. From `pressroom`: `status`, `version`, `lanes`, `leases`, `may-delete`, `job show`,
+    `job fetch` and `job recipes`, each passed on unchanged. They only read; none of them
+    runs a program or removes anything.
 A7. From `devdisk`, as `press disk VERB` (`help`, `status`, `scan`, `where`, `hidden`,
     `guide`, `clean`, `claim`, `claims`, `release`, `finish`, `version`) and `press sim VERB`
     (`help`, `status`, `acquire`, `renew`, `release`, `reap`). devdisk removes only what its
-    own scan found, keeps what any lease covers, and is a dry run without `--apply`.
+    own scan found, keeps what any lease covers, and is a dry run without `--apply`,
+    `release` included.
 A8. Some options are the owner's and refused (exit 64): under `disk clean`, `--allow-review`
     (review findings need a person's decision), `--root`, `--exclude` (an exclusion can
     un-protect a path), `--older-than` and `--tmp-older-than`; under `disk claim`,
@@ -64,7 +65,9 @@ A10. `pressroom run` (it runs any command), `pressroom person` (the person's own
      their machine, local rules 19 to 21), `pressroom service` (a restart drops the
      person's hold), `lease`, `delete-begin`, `delete-end` (a lease with a devdisk holder is
      a claim, which would skip A17; agents claim through `press disk claim`), `prune` (its
-     bookkeeping follows links; the daemon prunes when work needs room), `pressroom job run`, `job exec` and `job ssh` (the machine-to-machine
+     bookkeeping follows links; the daemon prunes when work needs room), `measure`, `daemon`
+     and `job probe` (they find toolchains in folders an agent can write, and run them to ask
+     their version), `pressroom job run`, `job exec` and `job ssh` (the machine-to-machine
      half of placed work), and anything that pushes, merges, closes, publishes or deploys.
 A11. `pressroom place`, and recipes run through it. A recipe's command is the owner's, but
      what it runs comes from the agent's tree (a test script, a build file, git's own
@@ -83,7 +86,9 @@ A13. The program gets an environment of press's making, not the caller's: `PATH`
      `PRESSROOM_HOLDER`, `PRESSROOM_JOB`, `DEVDISK_OWNER`, `DEVDISK_SCOPE`, the agent
      session ids devdisk reads, and `*_CHECKOUT` (which only add devdisk protections) pass.
      `PRESSROOM_HOME`, `DEVDISK_ROOTS`, `DEVDISK_STATE_DIR`, the simulator limits and
-     `TMPDIR` (devdisk treats what is in it as temporary) never pass; a debug build passes `PRESSROOM_HOME`, for tests.
+     `TMPDIR` (devdisk treats what is in it as temporary) never pass, so an owner who sets
+     custom devdisk roots or a state folder in their shell sets them for themselves, not for
+     press; a debug build passes `PRESSROOM_HOME`, for tests.
 
 **What it cannot yet tell.**
 
@@ -108,7 +113,11 @@ A16. With no `cleaner` in `machine.conf`, or no `machine.conf` at all, the daemo
 A17. A claim of kind `build` or `scratch`, which `finish` removes whatever it holds, is
      taken only for a path made within the last day, or as a renewal by the owner that
      already holds as build or scratch. An existing checkout can be claimed only as
-     `worktree` (removed only when clean and merged or pushed). A shell that ran
+     `worktree` (removed only when clean and merged or pushed). `finish` and `release` keep
+     a claimed path that a running process names or a LaunchAgent uses, as `clean` does, and
+     a checkout claimed as build or scratch while it has uncommitted changes or commits on no
+     remote. Neither prunes pressroom's lanes; the daemon does when it needs room.
+     `sim release` shuts down and erases under the pool's lock. A shell that ran
      `press disk …` counts as carrying devdisk's own invocation only when its command is
      that and nothing else. devdisk runs git with `core.fsmonitor` off and no hooks, so a
      repository's config names no program devdisk runs; a clean or smudge filter a
