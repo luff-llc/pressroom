@@ -477,24 +477,43 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// Search files, smallest first, for a source path with the workspace written before it.
+/// Search files for a source path with the workspace written before it: the crate's
+/// metadata first (`.rmeta`, then `.rlib`), which names its sources in full, then the
+/// rest smallest first. Object files keep the workspace apart from the relative name, so
+/// a unit's hundreds of them would spend the budget finding nothing.
 fn search(files: &[PathBuf], sources: &[String]) -> Option<PathBuf> {
-    let mut files: Vec<(u64, &PathBuf)> = files
+    let rank = |f: &Path| match f.extension().and_then(|e| e.to_str()) {
+        Some("rmeta") => 0,
+        Some("rlib") => 1,
+        Some("o") => 3,
+        _ => 2,
+    };
+    let mut files: Vec<(u8, u64, &PathBuf)> = files
         .iter()
         .filter_map(|f| {
             let m = fs::symlink_metadata(f).ok()?;
             (m.is_file() && m.len() > 0 && !f.to_string_lossy().ends_with(".d"))
-                .then_some((m.len(), f))
+                .then_some((rank(f), m.len(), f))
         })
         .collect();
     files.sort();
-    let needles: Vec<Vec<u8>> = sources
+    // Each source in full, then its package's folder (`crates/x` for `crates/x/src/lib.rs`):
+    // an incremental folder's query cache names the package, not the file.
+    let mut needles: Vec<Vec<u8>> = sources
         .iter()
         .take(32)
         .map(|s| format!("/{s}").into_bytes())
         .collect();
+    for source in sources.iter().take(32) {
+        if let Some((package, _)) = source.split_once("/src/") {
+            let needle = format!("/{package}").into_bytes();
+            if package.contains('/') && !needles.contains(&needle) {
+                needles.push(needle);
+            }
+        }
+    }
     let mut budget = SEARCH_BYTES;
-    for (_, file) in files {
+    for (_, _, file) in files {
         if let Some(root) = root_before(file, &needles, &mut budget) {
             return Some(root);
         }
@@ -674,9 +693,11 @@ pub fn scan(slot: &Path, known: &Known) -> Slot {
                     }
                 }
             }
+            // An origin read before is kept; one not found is looked for again, so a
+            // better search finds what an older one missed.
             let origin = match known.get(&name) {
-                Some((origin, at)) if *at == newest => {
-                    (!origin.is_empty()).then(|| PathBuf::from(origin))
+                Some((origin, at)) if *at == newest && !origin.is_empty() => {
+                    Some(PathBuf::from(origin))
                 }
                 // Only a workspace's own crates name their sources relatively; a registry
                 // or git dependency names them in full and belongs to no one worktree.
@@ -709,8 +730,8 @@ pub fn scan(slot: &Path, known: &Known) -> Slot {
             let (bytes, newest) = measure(&dir);
             let set_name = format!("{}/incremental/{name}", rel(&profile));
             let origin = match known.get(&set_name) {
-                Some((origin, at)) if *at == newest => {
-                    (!origin.is_empty()).then(|| PathBuf::from(origin))
+                Some((origin, at)) if *at == newest && !origin.is_empty() => {
+                    Some(PathBuf::from(origin))
                 }
                 _ => crate_sources.get(&krate).and_then(|sources| {
                     let mut sources = sources.clone();
@@ -1068,6 +1089,37 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn origins_are_read_as_rustc_writes_them_and_a_miss_is_looked_for_again() {
+        let slot = temp("origins");
+        build(&slot, "/work/colophon-wt/c", "00000000000000c1", "0cccccccccccc", "");
+        let d = slot.join("target/debug");
+        // A query cache names the package folder, not the file.
+        put(
+            &d.join("incremental/colophon_ffi-0cccccccccccc/s-abc-def/query-cache.bin"),
+            b"\x01/work/colophon-wt/c/crates/colophon-ffi\x00",
+        );
+        // An object file names the source relative to a folder written elsewhere.
+        put(
+            &d.join("deps/colophon_ffi-00000000000000c1.0aaa.rcgu.o"),
+            b"crates/colophon-ffi/src/lib.rs\x00/elsewhere/entirely\x00",
+        );
+        let first = scan(&slot, &Known::new());
+        // An earlier search that found nothing is not taken as the answer.
+        let missed: Known = first
+            .sets
+            .iter()
+            .map(|set| (set.name.clone(), (String::new(), set.newest)))
+            .collect();
+        for scanned in [first, scan(&slot, &missed)] {
+            for name in ["debug/colophon-ffi-00000000000000c1", "debug/incremental/colophon_ffi-0cccccccccccc"] {
+                let set = scanned.sets.iter().find(|s| s.name == name).unwrap();
+                assert_eq!(set.origin.as_deref(), Some(Path::new("/work/colophon-wt/c")), "{name}");
+            }
+        }
+        let _ = fs::remove_dir_all(&slot);
     }
 
     #[test]
