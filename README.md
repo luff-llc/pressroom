@@ -39,7 +39,7 @@ release: `pressroom`, `press` and `devdisk` sit side by side in the app.
 On a Mac with Apple silicon, the menu bar app with the daemon inside it:
 
 ```sh
-brew install --cask luff-llc/tap/pressroom
+brew install luff-llc/tap/pressroom
 ```
 
 Open Pressroom once. It starts the daemon at login unless one is already running, and links
