@@ -14,6 +14,10 @@ enum Shell {
                     input: Data? = nil) -> ShellResult {
         let started = Date()
         let process = Process()
+        // A repository's own config can name programs git runs on status (core.fsmonitor) or
+        // on a commit (hooks); devdisk only reads, so neither is ever run for it.
+        let arguments = (executable as NSString).lastPathComponent == "git"
+            ? ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"] + arguments : arguments
         if executable.hasPrefix("/") {
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments

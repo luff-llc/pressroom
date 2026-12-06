@@ -48,10 +48,16 @@ public struct Activity: Sendable {
     /// disk or sim command on, perhaps inside `sh -c`. A shell running anything else as well
     /// (`;`, `&&`, `|`, a new line) is a real use of what it names.
     static func carriesInvocation(_ command: String) -> Bool {
-        guard command.contains("devdisk") || command.contains("press disk ") || command.contains("press sim ") else {
-            return false
+        guard !command.contains(where: { ";&|\n`$(<>".contains($0) }) else { return false }
+        var words = command.split(separator: " ").map(String.init)
+        // `sh -c "…"`, `zsh -c …`: what the shell was given.
+        if let shell = words.first.map({ ($0 as NSString).lastPathComponent }),
+           ["sh", "bash", "zsh", "dash"].contains(shell), words.count > 2, words[1] == "-c" {
+            words = Array(words.dropFirst(2)).map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'\"")) }
         }
-        return !command.contains(where: { ";&|\n`$(".contains($0) })
+        guard let tool = words.first.map({ ($0 as NSString).lastPathComponent }) else { return false }
+        if tool == "devdisk" { return true }
+        return tool == "press" && words.count > 1 && ["disk", "sim"].contains(words[1])
     }
 
     /// Every absolute path that appears in a LaunchAgent's program, arguments or working directory.

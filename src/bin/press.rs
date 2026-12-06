@@ -53,12 +53,7 @@ const TABLE: &[Entry] = &[
     e("lanes", P, "lanes", "build lanes, their sizes and budgets"),
     e("measure", P, "measure", "this machine, measured now"),
     e("leases", P, "leases", "live leases"),
-    e("lease add", P, "lease add", "declare something you depend on"),
-    e("lease release", P, "lease release", "give a lease of yours up"),
     e("may-delete", P, "may-delete", "may a cleanup tool remove this path?"),
-    e("delete-begin", P, "delete-begin", "take a delete lease before removing a path"),
-    e("delete-end", P, "delete-end", "end a delete lease"),
-    e("prune", P, "prune", "remove builds a lane no longer needs (dry run unless --apply)"),
     e("job probe", P, "job probe", "what this machine offers placed work"),
     e("job show", P, "job show", "a placed job's state"),
     e("job fetch", P, "job fetch", "a placed job's results, as a tar stream"),
@@ -92,20 +87,30 @@ const KEPT: &[(&str, &str)] = &[
     ("place", "placed work runs code from your tree outside your harness; ask for it"),
     ("do", "recipes run code from your tree outside your harness; ask for `pressroom place`"),
     ("service", "restarting the daemon drops the person's hold; ask for it"),
+    ("lease", "a lease with a devdisk holder is a claim; claim what you make with `press disk claim`"),
+    ("delete-begin", "removal goes through `press disk clean` and `press disk finish`"),
+    ("delete-end", "removal goes through `press disk clean` and `press disk finish`"),
+    ("prune", "the daemon prunes lanes itself when work needs room"),
     ("job run", "the machine-to-machine half of placed work is not for agents"),
     ("job exec", "the machine-to-machine half of placed work is not for agents"),
     ("job ssh", "the machine-to-machine half of placed work is not for agents"),
 ];
 
-/// Options refused under `press disk clean` (rule A8): review findings need a person, and
-/// roots and exclusions are the owner's, not the caller's.
-const CLEAN_REFUSED: &[(&str, &str)] = &[
-    (
-        "--allow-review",
-        "review findings need a decision: claim what you make and `press disk finish`, or ask",
-    ),
-    ("--root", "project roots are the owner's setting"),
-    ("--exclude", "the exclusion list is the owner's setting"),
+/// Options refused under a verb (rule A8): review findings need a person, and roots,
+/// exclusions, ages, pool limits and cache claims are the owner's settings, not the caller's.
+#[rustfmt::skip]
+const OPTIONS_REFUSED: &[(&str, &str, &str)] = &[
+    ("disk clean", "--allow-review", "review findings need a decision: claim what you make and `press disk finish`, or ask"),
+    ("disk clean", "--root", "project roots are the owner's setting"),
+    ("disk clean", "--exclude", "the exclusion list is the owner's setting"),
+    ("disk clean", "--older-than", "how long things must lie idle is the owner's setting"),
+    ("disk clean", "--tmp-older-than", "how long things must lie idle is the owner's setting"),
+    ("disk claim", "--kind cache", "a cache claim keeps a folder of reusable entries; the owner makes those"),
+    ("disk claim", "--keep-days", "a cache claim keeps a folder of reusable entries; the owner makes those"),
+    ("sim", "--idle", "how long a simulator must lie idle is the owner's setting"),
+    ("sim", "--temp-age", "how long a simulator must lie idle is the owner's setting"),
+    ("sim", "--max-booted", "the pool's limits are the owner's setting"),
+    ("sim", "--pool-max", "the pool's limits are the owner's setting"),
 ];
 
 /// What reaches the program from the caller's environment (rule A13). Everything else is
@@ -116,7 +121,6 @@ const PASSED: &[&str] = &[
     "LANG",
     "TERM",
     "NO_COLOR",
-    "TMPDIR",
     "PRESSROOM_HOLDER",
     "PRESSROOM_JOB",
     "DEVDISK_OWNER",
@@ -198,19 +202,38 @@ fn decide(args: &[String]) -> Decision {
             });
         }
     };
-    if entry.words == "disk clean" {
-        for (option, why) in CLEAN_REFUSED {
-            if rest
-                .iter()
-                .any(|a| a == option || a.starts_with(&format!("{option}=")))
-            {
-                return Decision::Refuse(format!("`press disk clean {option}` is refused: {why}."));
-            }
-        }
+    if let Some((option, why)) = refused_option(entry.words, rest) {
+        return Decision::Refuse(format!(
+            "`press {} {option}` is refused: {why}.",
+            entry.words
+        ));
     }
     let mut out: Vec<String> = entry.to.split(' ').map(String::from).collect();
     out.extend(rest.iter().cloned());
     Decision::Run(entry.program, out)
+}
+
+/// The first option the verb refuses, given as `--opt`, `--opt=value` or, for an option
+/// with its value in the table (`--kind cache`), as those two words or `--kind=cache`.
+fn refused_option(words: &str, rest: &[String]) -> Option<(&'static str, &'static str)> {
+    for (verb, option, why) in OPTIONS_REFUSED {
+        if !(words == *verb || words.starts_with(&format!("{verb} "))) {
+            continue;
+        }
+        let hit = match option.split_once(' ') {
+            Some((name, value)) => {
+                rest.windows(2).any(|w| w[0] == name && w[1] == value)
+                    || rest.iter().any(|a| *a == format!("{name}={value}"))
+            }
+            None => rest
+                .iter()
+                .any(|a| a == option || a.starts_with(&format!("{option}="))),
+        };
+        if hit {
+            return Some((option, why));
+        }
+    }
+    None
 }
 
 fn help() -> String {
@@ -442,11 +465,6 @@ mod tests {
     #[test]
     fn passes_allowed_verbs_on_unchanged() {
         assert_eq!(runs("status --json"), (P, "status --json".into()));
-        assert_eq!(
-            runs("lease add --kind build /x"),
-            (P, "lease add --kind build /x".into())
-        );
-        assert_eq!(runs("prune --apply"), (P, "prune --apply".into()));
         assert_eq!(runs("job recipes"), (P, "job recipes".into()));
     }
 
@@ -489,6 +507,16 @@ mod tests {
             "lease",
             "push",
             "devdisk clean",
+            "lease add --kind build --holder devdisk:x /etc",
+            "lease release abc",
+            "prune --apply",
+            "delete-begin /x",
+            "disk claim /x --kind cache --keep-days 0",
+            "disk claim /x --kind=cache",
+            "disk clean --all-safe --older-than 0 --apply",
+            "disk clean --all-safe --tmp-older-than=0 --apply",
+            "sim reap --idle 0 --apply",
+            "sim acquire --pool-max 50",
         ] {
             assert!(refused(line), "{line} should be refused");
         }
@@ -560,6 +588,7 @@ mod tests {
             ("PATH", "/tmp/planted:/usr/bin"),
             ("COLOPHON_CHECKOUT", "/x/colophon"),
             ("LC_ALL", "C"),
+            ("TMPDIR", "/Users/someone/projects"),
             ("AWS_SECRET", "s"),
         ]
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
@@ -578,7 +607,7 @@ mod tests {
         assert_eq!(get("LC_ALL").as_deref(), Some("C"));
         assert_eq!(get("HOME").as_deref(), Some("/real/home"));
         assert_eq!(get("PATH"), Some(format!("/kit:{SYSTEM_PATH}")));
-        for gone in ["DEVDISK_ROOTS", "DEVDISK_STATE_DIR", "AWS_SECRET"] {
+        for gone in ["DEVDISK_ROOTS", "DEVDISK_STATE_DIR", "AWS_SECRET", "TMPDIR"] {
             assert_eq!(get(gone), None, "{gone}");
         }
         assert_eq!(env.iter().filter(|(n, _)| n == "HOME").count(), 1);

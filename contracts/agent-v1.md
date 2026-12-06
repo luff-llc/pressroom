@@ -3,8 +3,8 @@
 What an agent may do on a machine without asking anyone, and the one command that holds
 it: `press`. Tested by `tests/press.rs`, the unit tests in `src/bin/press.rs`, and devdisk's
 tests in `apps/devdisk/Tests`. Checked by Codex on 2026-12-06
-(`luff-project-handoff/reviews/2026-12-06-press-codex.md`); rules A8, A10 to A14, A16 and A17
-are what that check changed.
+(`luff-project-handoff/reviews/2026-12-06-press-codex.md`, and `-2.md` for the fix round);
+rules A6, A8, A10 to A14, A16 and A17 are what those checks changed.
 
 Mike, 6 December 2026: "for pressroom & devdisk, combine them together so that we can grant
 all the agents the access to the tools it need without us approving it. that's our
@@ -42,25 +42,29 @@ A5. Anything not in the table is refused with exit 64, naming the verb and what 
 
 **What is in the table.**
 
-A6. From `pressroom`: `status`, `version`, `lanes`, `measure`, `leases`, `lease add`,
-    `lease release`, `may-delete`, `delete-begin`, `delete-end`, `prune`, `job probe`,
-    `job show`, `job fetch`, `job recipes` and `daemon`, each passed on unchanged. None of
-    them runs a command, and what they remove is only what leases allow (local rules 32 to
-    35).
+A6. From `pressroom`: `status`, `version`, `lanes`, `measure`, `leases`, `may-delete`,
+    `job probe`, `job show`, `job fetch`, `job recipes` and `daemon`, each passed on
+    unchanged. They read, or start the gatekeeper; none of them runs a command or removes
+    anything.
 A7. From `devdisk`, as `press disk VERB` (`help`, `status`, `scan`, `where`, `hidden`,
     `guide`, `clean`, `claim`, `claims`, `release`, `finish`, `version`) and `press sim VERB`
     (`help`, `status`, `acquire`, `renew`, `release`, `reap`). devdisk removes only what its
     own scan found, keeps what any lease covers, and is a dry run without `--apply`.
-A8. `press disk clean` refuses `--allow-review` (review findings need a person's decision),
-    `--root` and `--exclude` (roots and exclusions are the owner's settings, and an
-    exclusion can un-protect a path). Safe findings only.
+A8. Some options are the owner's and refused (exit 64): under `disk clean`, `--allow-review`
+    (review findings need a person's decision), `--root`, `--exclude` (an exclusion can
+    un-protect a path), `--older-than` and `--tmp-older-than`; under `disk claim`,
+    `--kind cache` and `--keep-days`; under every `sim` verb, `--idle`, `--temp-age`,
+    `--max-booted` and `--pool-max`. An option is refused as `--opt`, `--opt=value` and,
+    for `--kind cache`, `--kind=cache`.
 A9. `press allowlist [--json]` and `press help` read nothing and change nothing.
 
 **What is never in the table.**
 
 A10. `pressroom run` (it runs any command), `pressroom person` (the person's own say over
      their machine, local rules 19 to 21), `pressroom service` (a restart drops the
-     person's hold), `pressroom job run`, `job exec` and `job ssh` (the machine-to-machine
+     person's hold), `lease`, `delete-begin`, `delete-end` (a lease with a devdisk holder is
+     a claim, which would skip A17; agents claim through `press disk claim`), `prune` (its
+     bookkeeping follows links; the daemon prunes when work needs room), `pressroom job run`, `job exec` and `job ssh` (the machine-to-machine
      half of placed work), and anything that pushes, merges, closes, publishes or deploys.
 A11. `pressroom place`, and recipes run through it. A recipe's command is the owner's, but
      what it runs comes from the agent's tree (a test script, a build file, git's own
@@ -75,11 +79,11 @@ A12. `press` replaces itself with the program it runs (exec), so exit codes, sig
 A13. The program gets an environment of press's making, not the caller's: `PATH` is
      press's own folder, then `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
      `HOME` comes from the user database, never `$HOME`; and of the caller's variables
-     only `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`, `NO_COLOR`, `TMPDIR`,
+     only `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`, `NO_COLOR`,
      `PRESSROOM_HOLDER`, `PRESSROOM_JOB`, `DEVDISK_OWNER`, `DEVDISK_SCOPE`, the agent
      session ids devdisk reads, and `*_CHECKOUT` (which only add devdisk protections) pass.
-     `PRESSROOM_HOME`, `DEVDISK_ROOTS`, `DEVDISK_STATE_DIR` and the simulator limits are
-     the owner's and never pass; a debug build passes `PRESSROOM_HOME`, for tests.
+     `PRESSROOM_HOME`, `DEVDISK_ROOTS`, `DEVDISK_STATE_DIR`, the simulator limits and
+     `TMPDIR` (devdisk treats what is in it as temporary) never pass; a debug build passes `PRESSROOM_HOME`, for tests.
 
 **What it cannot yet tell.**
 
@@ -103,6 +107,15 @@ A16. With no `cleaner` in `machine.conf`, or no `machine.conf` at all, the daemo
 
 A17. A claim of kind `build` or `scratch`, which `finish` removes whatever it holds, is
      taken only for a path made within the last day, or as a renewal by the owner that
-     already holds it. An existing checkout can be claimed only as `worktree` (removed only
-     when clean and merged or pushed) or `cache`. A shell that ran `press disk …` counts as
-     carrying devdisk's own invocation only when it runs nothing else.
+     already holds as build or scratch. An existing checkout can be claimed only as
+     `worktree` (removed only when clean and merged or pushed). A shell that ran
+     `press disk …` counts as carrying devdisk's own invocation only when its command is
+     that and nothing else. devdisk runs git with `core.fsmonitor` off and no hooks, so a
+     repository's config names no program devdisk runs; a clean or smudge filter a
+     repository names can still run on `git status`, as it does for anyone who runs it there.
+
+**The rule a harness writes.**
+
+A18. `press allowlist` names press's absolute path first, then the bare name. The bare name
+     is resolved through the caller's `PATH`, so a harness that allows it trusts that no
+     agent has put another `press` earlier on that `PATH`; the absolute path does not.

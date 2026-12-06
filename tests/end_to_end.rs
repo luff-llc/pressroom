@@ -1597,6 +1597,7 @@ fn git_repo(dir: &Path, origin: Option<&str>) {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .env("GIT_AUTHOR_NAME", "test")
             .env("GIT_AUTHOR_EMAIL", "test@example.invalid")

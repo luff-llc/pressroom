@@ -834,7 +834,8 @@ final class DevDiskTests: XCTestCase {
     func testClaimRenewsAPathAndProtectsFindingsInEveryCategory() throws {
         let o = try options([.tmp])
         let store = try claimStore(o)
-        let scratch = try make("tmp/session-a-clone", daysOld: 10)
+        // Made now: build and scratch claims are only for what was made in the last day.
+        let scratch = try make("tmp/session-a-clone")
         let holder = Claims.holder("a", scope: "work")
         let old = try Claims.claim([scratch, scratch], kind: .scratch, holder: holder, ttl: 3600, store: store)
         let renewed = try Claims.claim([scratch], kind: .build, holder: holder, ttl: 7200, store: store)
@@ -1137,6 +1138,22 @@ final class DevDiskTests: XCTestCase {
         """
         let commands = Activity.othersCommands(psOutput: ps, pid: 300)
         XCTAssertEqual(commands.count, 1, "a shell that also runs the site is a use of it")
+    }
+
+    func testOnlyACommandOfItsOwnCarriesThisInvocation() {
+        XCTAssertTrue(Activity.carriesInvocation("/bin/zsh -c press disk clean --path /tmp/a --apply"))
+        XCTAssertTrue(Activity.carriesInvocation("/opt/homebrew/bin/devdisk sim release --udid X"))
+        XCTAssertFalse(Activity.carriesInvocation("vim /tmp/a/press disk notes"))
+        XCTAssertFalse(Activity.carriesInvocation("node server.js --name devdisk-demo /tmp/a"))
+        XCTAssertFalse(Activity.carriesInvocation("/bin/sh -c press disk clean --path /tmp/a > /tmp/a/log"))
+    }
+
+    func testAnOldWorktreeClaimCannotBeRenewedAsScratch() throws {
+        let o = try options([.tmp])
+        let store = try claimStore(o)
+        let old = try make("tmp/old-checkout", daysOld: 5)
+        _ = try Claims.claim([old], kind: .worktree, holder: "devdisk:a", ttl: 3600, store: store)
+        XCTAssertThrowsError(try Claims.claim([old], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store))
     }
 
     func testOnlyWhatWasMadeInTheLastDayCanBeClaimedAsBuildOrScratch() throws {

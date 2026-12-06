@@ -91,14 +91,17 @@ public enum Claims {
             if kind == .build || kind == .scratch {
                 for path in paths {
                     let key = PressroomLeases.pathKey(path)
-                    let renewing = current.leases.contains {
-                        claimKind(of: $0) != nil && baseHolder($0.holder) == baseHolder(holder)
-                            && PressroomLeases.pathKey($0.paths[0]) == key
+                    // A renewal of a build or scratch claim the same owner holds; an old
+                    // worktree or cache claim cannot be turned into one.
+                    let renewing = current.leases.contains { lease in
+                        let held = claimKind(of: lease)
+                        return (held == .build || held == .scratch) && baseHolder(lease.holder) == baseHolder(holder)
+                            && PressroomLeases.pathKey(lease.paths[0]) == key
                     }
                     if !renewing, let why = notFresh(path) {
                         throw ClaimError("\(why). Only what this session made in the last day can be claimed as \(kind.rawValue), "
                             + "because finish removes it whatever it holds. Claim a git worktree with --kind worktree "
-                            + "(removed only when clean and merged or pushed), or a folder of reusable entries with --kind cache.")
+                            + "(removed only when clean and merged or pushed).")
                     }
                 }
             }

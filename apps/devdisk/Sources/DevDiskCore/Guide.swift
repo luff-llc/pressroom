@@ -3,7 +3,7 @@ enum Guide {
     ## Disk hygiene (press disk, press sim)
 
     Run these through `press`, the one command agents may run without asking: `press disk …`
-    and `press sim …` are devdisk, `press lease …` and `press status` are pressroom. `press help`
+    and `press sim …` are devdisk, `press status` and `press leases` are pressroom. `press help`
     lists everything it offers.
 
     This machine runs many agent sessions in parallel. Each one that leaves a clone, a build
@@ -29,7 +29,7 @@ enum Guide {
       --holder claude:$CLAUDE_CODE_SESSION_ID`, so output lands in pressroom's shared lane and the
       job is attributed to you. Leaving out `--toolchain` creates a second full lane.
     - Claim every scratch clone, build folder and worktree right after creating it (build and
-      scratch only within a day of making it; older folders can only be claimed as worktree or cache):
+      scratch only within a day of making it; an older checkout only as worktree):
       `press disk claim <path> --kind scratch|build|worktree`. Your session id is the owner. Each
       path gets its own Pressroom lease, which lasts 7 days and is renewed by claiming again
       with the same owner and scope.
@@ -57,7 +57,7 @@ enum Guide {
       merged or pushed (others are kept and listed). You know they are finished; no later tool can
       know that as cheaply. A SessionEnd hook may also run it for you. Whatever it removes, its
       builds are then pruned from pressroom's lanes.
-    - Release what you hold: `press sim release --owner <id> --all`, `press lease release <id>`.
+    - Release what you hold: `press sim release --owner <id> --all`, `pressroom lease release <id>` (ask first; it is not in press).
     - Keep evidence small: keep logs, screenshots and reports, not the build tree that produced them.
 
     Builds that stay small:
