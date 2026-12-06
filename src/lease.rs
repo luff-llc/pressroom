@@ -9,13 +9,14 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 pub const VERSION: &str = "pressroom.lease/1";
-pub const KINDS: [&str; 8] = [
+pub const KINDS: [&str; 9] = [
     "cache",
     "worktree",
     "toolchain",
     "registry",
     "result",
     "scratch",
+    "build",
     "delete",
     // Taken only from the daemon, on one lane slot (rule 34).
     "prune",
@@ -223,8 +224,25 @@ impl Store {
     }
 
     pub fn remove(&self, id: &str) {
-        if valid_id(id) {
-            let _ = fs::remove_file(self.file(id));
+        let _ = self.remove_file(id);
+    }
+
+    /// Job lease IDs keep their protection even if the daemon has lost its job table.
+    pub fn release(&self, id: &str) -> Result<bool, String> {
+        if id.starts_with("j-") {
+            return Err("that lease belongs to a job".into());
+        }
+        self.remove_file(id)
+    }
+
+    fn remove_file(&self, id: &str) -> Result<bool, String> {
+        if !valid_id(id) {
+            return Err("bad lease id".into());
+        }
+        match fs::remove_file(self.file(id)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("cannot release lease {id}: {e}")),
         }
     }
 
@@ -241,10 +259,16 @@ impl Store {
     pub fn all(&self) -> (Vec<Lease>, Vec<String>) {
         let mut leases = Vec::new();
         let mut unreadable = Vec::new();
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return (leases, unreadable);
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (leases, unreadable),
+            Err(_) => return (leases, vec![self.dir.display().to_string()]),
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                unreadable.push(self.dir.display().to_string());
+                continue;
+            };
             let name = entry.file_name().to_string_lossy().to_string();
             if !name.ends_with(".json") || name.starts_with('.') {
                 continue;

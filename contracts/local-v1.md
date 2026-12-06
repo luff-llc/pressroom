@@ -20,7 +20,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `leases/<id>.json` | One file per live lease |
 | `lanes/<repo>/<toolchain>/<n>/` | Cache lanes. `<repo>` and `<toolchain>` are canonical (rules 29 to 31). Beside `target/`: `pressroom-uses.json`, `pressroom-origins.json`, `pressroom-size` (rules 32 to 35). |
 | `checkouts/`, `scratch/`, `results/` | Other managed folders |
-| `events.log` | One JSON line per job start, end, refusal and leased path found missing |
+| `events.log` | One JSON line per job start, end, refusal, leased path found missing and cleaner run |
 
 `machine.conf` settings, all optional:
 
@@ -32,7 +32,8 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `share_away` | `0.75` | Share while they are away; the only share on a worker |
 | `away_after_minutes` | `5` | Minutes without input before the person counts as away |
 | `memory_reserve_gb` | a quarter of memory | Memory never offered |
-| `disk_floor_gb` | `20` | Nothing new starts below this much free disk |
+| `disk_floor_gb` | `20` | Free disk kept below what work may write (rule 37) |
+| `cleaner` | | Absolute path to the disk cleanup program, normally devdisk (rules 38 and 39) |
 | `grace_hours` | `24` | A path changed more recently than this is not removable |
 | `managed` | | A further folder a cleanup tool may touch. Repeatable. |
 | `cap` | `hold` | `hold`: a running job is held to its grant by the best means here (rule 23). `stop`: held by stopping, even where a scope would work. `measure`: its use is measured and charged (rule 24), not held. |
@@ -89,6 +90,13 @@ workstation counts its person as present.
     `run` process, which must exist when the job is admitted, so they also end if it dies. They cannot be released from outside the job.
 13. A path being removed (rule 17) cannot be leased. A job that depends on it, or whose
     lanes are inside it, waits.
+
+36. `lease add` may omit a process. Such a lease stands until its end or `lease release ID`.
+    With a daemon both commands use the socket, so rules 12 and 13 apply. Without a daemon
+    they work on the lease files directly, using the same atomic writes. The daemon honors
+    every live lease file it reads, including those written while it was away. A job's lease
+    remains protected from external release even after a daemon restart. `lease add --json`
+    prints `{"id","expires"}`. `leases --json` lists live leases in their file format.
 
 **Cleanup.** A tool may remove a path only if all of these hold:
 
@@ -284,6 +292,25 @@ it reads only, and needs no daemon, unless `--apply`. `--budget-gb` stands in fo
 "heldBy","noOriginGb","wouldFreeGb" or "freedGb","error","picks":[{"why","origin","gb",
 "sets"}]}]`, `why` being `gone`, `older` or `unused`.
 
+**Disk admission and cleanup.**
+
+37. Work is admitted only when free disk less `disk_floor_gb` covers `--disk-gb`, the
+    amount the work will write. It defaults to zero. Work inside an admitted job counts
+    as part of that job (rule 26). A disk wait reports the free space,
+    floor and amount the work needs.
+38. When configured, the daemon runs `CLEANER clean --need BYTES --apply --json` directly,
+    with `PRESSROOM_HOME` pointing to this daemon's home. It runs one cleaner at a time,
+    in the background outside the admission lock, and kills it after 15 minutes. `BYTES`
+    is the shortfall. The daemon reads `freedBytes` from the cleaner's JSON output and
+    measures free disk again. Each run records `cleaner_ran` with `needBytes`, `freedBytes`,
+    `exit` and `secs`. An unset cleaner leaves work waiting for room.
+39. The first in line can trigger the cleaner once when disk is the only thing holding it
+    back. A measurement below the floor can also trigger one run, re-armed when a measurement
+    reaches the floor again. A run triggered by a job below the floor also counts for that
+    time below the floor.
+    A disk wait shows how much is being freed and for how long, then what was freed and how
+    much is still needed if the job still waits on disk.
+
 ## Lease file
 
 ```json
@@ -296,7 +323,7 @@ it reads only, and needs no daemon, unless `--apply`. `--budget-gb` stands in fo
 |---|---|
 | `id` | Letters, digits, `-`, `_`. The file is `<id>.json`. |
 | `holder` | Who holds it. A label in this version, not a verified identity. |
-| `kind` | `cache`, `worktree`, `toolchain`, `registry`, `result`, `scratch`, `delete`, or `prune` (rule 34) |
+| `kind` | `cache`, `worktree`, `toolchain`, `registry`, `result`, `scratch`, `build`, `delete`, or `prune` (rule 34) |
 | `mode` | `in-use` or `warm` |
 | `paths` | Absolute, no `.` or `..`, symbolic links resolved |
 | `created`, `expires` | Unix seconds |
@@ -312,7 +339,7 @@ One JSON object per line. The first line from the client names an `op`.
 
 | `op` | Client sends | Daemon answers |
 |---|---|---|
-| `run` | `holder`, `label`, `class`, `threads`, `memoryGb`, `pid`, optional `lane` (`repo`, `toolchain`; the daemon makes `toolchain` canonical, rule 29, and takes `repo` as sent), `leases` (paths), `leaseKind`, `device` (true for rule 27), `within` (the outer job, rule 26) | Zero or more `{"state":"waiting","reason","ahead"}`, then `{"state":"admitted","job","threads","lanePath","leases","cap","capMemoryGb","within"}`, or `{"state":"refused","reason"}`. `cap` is `hold` or `measure`; `within` is the outer job or null. The job lasts while the connection is open. While it runs the client sends `{"op":"use","means","pgid","groups","pids"}` when the command starts and before a stop (rule 28), the same with `"threads","memoryGb","held","heldSecs"` every two seconds (rule 24), and `{"op":"event","event","text"}` for rule 25. It ends the job with `{"op":"done","exit","missing","heldSecs","means"}`. |
+| `run` | `holder`, `label`, `class`, `threads`, `memoryGb`, `pid`, optional `diskGb` (number, defaults to zero), `lane` (`repo`, `toolchain`; the daemon makes `toolchain` canonical, rule 29, and takes `repo` as sent), `leases` (paths), `leaseKind`, `device` (true for rule 27), `within` (the outer job, rule 26) | Zero or more `{"state":"waiting","reason","ahead"}`, then `{"state":"admitted","job","threads","lanePath","leases","cap","capMemoryGb","within"}`, or `{"state":"refused","reason"}`. `cap` is `hold` or `measure`; `within` is the outer job or null. The job lasts while the connection is open. While it runs the client sends `{"op":"use","means","pgid","groups","pids"}` when the command starts and before a stop (rule 28), the same with `"threads","memoryGb","held","heldSecs"` every two seconds (rule 24), and `{"op":"event","event","text"}` for rule 25. It ends the job with `{"op":"done","exit","missing","heldSecs","means"}`. |
 | `status` | | The machine, what is running, what waits and why, live leases |
 | `lease` | `holder`, `kind`, `mode`, `paths`, `ttlSecs`, optional `pid` | `{"ok":true,"id","expires"}` |
 | `release` | `id` | `{"ok":true,"existed"}` |
@@ -335,7 +362,8 @@ One object. Numbers in GB may have fractions; seconds are whole.
 | `usedThreads`, `usedMemoryGb` | What admitted work holds |
 | `busyThreads` | Threads' worth of processor in use over the last few seconds, by anything; null where it cannot be measured |
 | `load1`, `outsideLoad` | Load average, and the whole busy threads pressroom did not admit (rule 2) |
-| `diskFreeGb`, `diskFloorGb` | Free disk and the floor below which nothing new starts |
+| `diskFreeGb`, `diskFloorGb` | Free disk and the floor kept for admission (rule 37) |
+| `cleaner` | Null, or `{"needBytes","forSecs"}` while the cleaner runs (rules 38 and 39) |
 | `toolchains` | `[{"name","version"}]`, for `rustc`, `cargo`, `bun`, `node` and `xcode`: the first copy that answers, on the daemon's PATH, then in `/opt/homebrew/bin`, `/usr/local/bin`, and under the home folder `.local/bin`, `.cargo/bin`, `.local/share/mise/shims`, `.bun/bin`, and the newest `.rustup/toolchains/*/bin` and `.nvm/versions/node/*/bin` |
 | `managed` | The managed folders |
 | `running` | `[{"job","holder","label","class","threads","memoryGb","lane","pid","forSecs","useThreads","useMemoryGb","over","held","heldSecs","means","device","within"}]`; `lane`, `pid`, `useThreads`, `useMemoryGb`, `means` and `within` may be null. `useThreads` and `useMemoryGb` are what it was last measured to use (rule 24); `over` flags it; `held` is whether it was being held back at the last measure; `means` is how it is held: `scope`, `stop`, `measure` (measured only), or `within` (by its outer job) |
@@ -361,6 +389,9 @@ replaced by a default. A connection that sends nothing for ten seconds is closed
 | 127 | The command could not be started (126 or 127 for batch work, which starts through `nice`) |
 
 ## What version 1 does not do
+
+- **Disk declared by running jobs is not reserved.** Two jobs admitted together can each
+  count the same free space. The floor is the buffer.
 
 - **It cannot stop work started outside it.** It counts that load against the machine
   (rule 2) and shows it in `status`, with the programs using the most processor, so its

@@ -296,6 +296,7 @@ pub fn run(layout: &Layout) -> i32 {
         .arg("run")
         .args(["--threads", &recipe.threads.to_string()])
         .args(["--memory-gb", &recipe.memory_gb.to_string()])
+        .args(["--disk-gb", &recipe.disk_gb.to_string()])
         .args(["--class", &request.class])
         .args(["--lane", &request.repo])
         .args(["--toolchain", &recipe.toolchain])

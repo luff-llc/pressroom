@@ -101,7 +101,7 @@ A pattern is literal text in which `*` stands for one or more of `A-Z a-z 0-9 _ 
 **Admission.**
 
 6. Once its source is whole, a job is local work: a `pressroom run` with the recipe's
-   threads and memory, the request's class and holder, the lane for its repository and
+   threads, memory and disk, the request's class and holder, the lane for its repository and
    the recipe's toolchain, and a lease on the repository's objects. It waits, is refused
    or is held exactly as any local work is.
 7. **Tools.** A placer passes over a machine that does not report each tool the recipe
@@ -109,8 +109,7 @@ A pattern is literal text in which `*` stands for one or more of `A-Z a-z 0-9 _ 
    the machine refuses a job whose recipe needs one it does not report. `27.1` is met by
    `27.1` and `27.1.2`, not by `27.10` or `27.2`. Work is never run on the wrong one.
 8. **Disk.** A machine refuses a job when its free disk less the recipe's `disk_gb` is
-   below its floor (`disk_floor_gb`), and a placer passes over it. Local admission still
-   holds new work below the floor.
+   below its floor (`disk_floor_gb`), and a placer passes over it. Local admission checks the disk request again (local rule 37).
 
 **Choosing a machine.**
 

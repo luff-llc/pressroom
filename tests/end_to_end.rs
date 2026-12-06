@@ -29,8 +29,15 @@ impl Machine {
         machine
     }
     fn daemon(home: &Path) -> Child {
+        let path = std::env::join_paths(
+            std::iter::once(home.join("bin")).chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+            ),
+        ).unwrap();
         Command::new(BIN)
             .arg("daemon")
+            .env("PATH", path)
+            .env("PRESSROOM_TEST_CLEANER_SECS", "2")
             .env("PRESSROOM_HOME", home)
             .env("PRESSROOM_TEST_LOAD", "0")
             .env("PRESSROOM_TEST_REPORT_SECS", "1")
@@ -717,6 +724,7 @@ fn bad_requests_are_refused_in_words() {
         r#"{"op":"run","threads":1.5}"#,
         r#"{"op":"run","threads":0}"#,
         r#"{"op":"run","memoryGb":"lots"}"#,
+        r#"{"op":"run","diskGb":"lots"}"#,
         r#"{"op":"run","class":7}"#,
         r#"{"op":"run","lane":"colophon"}"#,
         r#"{"op":"run","leases":"/x"}"#,
@@ -1996,4 +2004,156 @@ fn a_job_in_a_lane_over_budget_prunes_its_slot_first() {
     let uses = fs::read_to_string(slot.join("pressroom-uses.json")).unwrap();
     assert!(uses.contains("wt/mine"), "{uses}");
     assert!(slot.join("pressroom-size").exists());
+}
+
+#[test]
+fn build_leases_are_shared_with_an_offline_client() {
+    let mut m = Machine::start("offline-lease", WORKER);
+    let path = m.home.join("scratch/folder");
+    fs::create_dir(&path).unwrap();
+    let path = path.to_str().unwrap();
+    let job = raw(&m, &format!(r#"{{"op":"run","leases":["{path}"],"pid":{}}}"#, std::process::id()));
+    let mut reader = std::io::BufReader::new(job);
+    let mut admitted = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut admitted).unwrap();
+    let job_lease = admitted.split("\"leases\":[\"").nth(1).unwrap().split('"').next().unwrap();
+
+    m.daemon.kill().unwrap();
+    m.daemon.wait().unwrap();
+    assert!(!m.cmd(&["lease", "release", job_lease]).status.success());
+
+    let add = || m.cmd(&["lease", "add", "--json", "--kind", "build", "--ttl-hours", "168", path]);
+    let first = add();
+    let second = add();
+    for reply in [&first, &second] {
+        assert!(reply.status.success(), "{}", text(&reply.stderr));
+        assert!(text(&reply.stdout).contains("\"expires\":"));
+    }
+    let id = |reply: &Output| text(&reply.stdout).split("\"id\":\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
+    let (keep, release) = (id(&first), id(&second));
+    assert_ne!(keep, release);
+    let file = text(&fs::read(m.home.join(format!("leases/{keep}.json"))).unwrap());
+    assert!(file.contains("\"kind\":\"build\"") && !file.contains("\"pid\""), "{file}");
+    assert!(text(&m.cmd(&["leases", "--json"]).stdout).contains(&file));
+    assert!(m.cmd(&["lease", "release", &release]).status.success());
+    assert!(!m.home.join(format!("leases/{release}.json")).exists());
+
+    m.daemon = Machine::daemon(&m.home);
+    m.wait_until_up();
+    assert!(!m.cmd(&["lease", "release", job_lease]).status.success());
+    assert!(m.status().contains(&file));
+    let begin = m.cmd(&["delete-begin", path]);
+    assert!(!begin.status.success());
+    assert!(text(&begin.stderr).contains(&keep) || text(&begin.stderr).contains("leased by"));
+    assert!(m.cmd(&["lease", "release", &keep]).status.success());
+}
+
+fn executable(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn disk_machine(name: &str, free_gb: u64, script: Option<&str>) -> Machine {
+    Machine::start_with(name, |home| {
+        fs::create_dir(home.join("bin")).unwrap();
+        executable(&home.join("bin/df"),
+            "#!/bin/sh\necho header\nprintf 'disk 0 0 %s 0 /\\n' \"$(cat \"$PRESSROOM_HOME/free-kb\")\"\n");
+        fs::write(home.join("free-kb"), (free_gb << 20).to_string()).unwrap();
+        let mut conf = format!("{WORKER}disk_floor_gb = 20\n");
+        if let Some(script) = script {
+            let cleaner = home.join("cleaner program");
+            executable(&cleaner, script);
+            conf.push_str(&format!("cleaner = {}\n", cleaner.display()));
+        }
+        conf
+    })
+}
+
+#[test]
+fn disk_admission_keeps_the_floor_without_reserving_running_jobs_space() {
+    let m = disk_machine("disk-admit", 25, None);
+    let free = m.cmd(&["run", "--disk-gb", "5", "--memory-gb", "0", "--", "true"]);
+    assert!(free.status.success(), "{}", text(&free.stderr));
+    let big = r#"{"op":"run","diskGb":6,"memoryGb":0}"#;
+    let mut first = std::io::BufReader::new(raw(&m, big));
+    let mut wait = String::new();
+    std::io::BufRead::read_line(&mut first, &mut wait).unwrap();
+    for part in ["waiting", "25.0 GB free", "floor is 20.0 GB", "needs 6.0 GB"] {
+        assert!(wait.contains(part), "{wait}");
+    }
+    assert!(m.status().contains("\"cleaner\":null"));
+    drop(first);
+    // Two running jobs may both count the same five GB.
+    let mut jobs = Vec::new();
+    for _ in 0..2 {
+        let job = raw(&m, r#"{"op":"run","class":"waiting","diskGb":5,"memoryGb":0}"#);
+        let mut reader = std::io::BufReader::new(job);
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        assert!(line.contains("\"state\":\"admitted\""), "{line}");
+        jobs.push(reader);
+    }
+}
+
+#[test]
+fn cleaner_can_use_the_socket_while_a_job_waits_and_is_killed_at_its_deadline() {
+    let m = disk_machine("cleaner-socket", 25, Some(&format!(r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$PRESSROOM_HOME/cleaner-args"
+mkdir "$PRESSROOM_HOME/scratch/test"
+id=$("{BIN}" delete-begin "$PRESSROOM_HOME/scratch/test")
+"{BIN}" delete-end "$id"
+touch "$PRESSROOM_HOME/socket-worked"
+sleep 30
+"#)));
+    let status = m.cmd(&["status", "--json"]);
+    assert!(status.status.success());
+    let mut job = std::io::BufReader::new(raw(&m, r#"{"op":"run","diskGb":6,"memoryGb":0}"#));
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut job, &mut line).unwrap();
+    assert!(line.contains("freeing 1.0 GB with devdisk"), "{line}");
+    m.wait_for("cleaner reached delete-begin and delete-end", |s| {
+        s.contains("\"cleaner\":{") && m.home.join("socket-worked").exists()
+    });
+    m.wait_for("cleaner timed out", |s| s.contains("\"cleaner\":null") && s.contains("devdisk freed 0 MB"));
+    let args = fs::read_to_string(m.home.join("cleaner-args")).unwrap();
+    assert_eq!(args, "clean\n--need\n1073741824\n--apply\n--json\n");
+    let events = fs::read_to_string(m.home.join("events.log")).unwrap();
+    assert!(events.contains("\"event\":\"cleaner_ran\",\"needBytes\":1073741824,\"freedBytes\":0,\"exit\":137"), "{events}");
+}
+
+#[test]
+fn disk_only_waits_and_crossing_the_floor_each_trigger_cleaning_once() {
+    let m = disk_machine("cleaner-need", 25, Some(r#"#!/bin/sh
+printf '{"freedBytes":1048576,"results":[]}\n'
+"#));
+    let count = || fs::read_to_string(m.home.join("events.log")).unwrap_or_default().matches("\"event\":\"cleaner_ran\"").count();
+    assert_eq!(count(), 0, "room is available");
+    assert!(m.cmd(&["person", "hold"]).status.success());
+    let job = raw(&m, r#"{"op":"run","label":"needs-room","diskGb":6,"memoryGb":0}"#);
+    m.wait_for("held by the person", |s| s.contains("asked for the whole machine"));
+    assert_eq!(count(), 0);
+    assert!(m.cmd(&["person", "auto"]).status.success());
+    m.wait_for("one cleanup still left a shortfall", |s| s.contains("devdisk freed 1 MB, 1.0 GB still needed"));
+    assert_eq!(count(), 1);
+
+    let set_free = |gb: u64| {
+        let next = m.home.join("next-free");
+        fs::write(&next, (gb << 20).to_string()).unwrap();
+        fs::rename(next, m.home.join("free-kb")).unwrap();
+    };
+    set_free(26);
+    m.wait_for("room became available", |s| {
+        s.contains(r#""label":"needs-room""#) && s.contains(r#""waiting":[]"#)
+    });
+    drop(job);
+    set_free(19);
+    m.wait_for("cleanup below the floor", |_| count() == 2);
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(count(), 2, "remaining below the floor must not repeat cleanup");
+    set_free(20);
+    m.wait_for("floor reached again", |s| s.contains("\"diskFreeGb\":20,"));
+    set_free(19);
+    m.wait_for("another cleanup after a new crossing", |_| count() == 3);
 }

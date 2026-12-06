@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const PROTOCOL: &str = "pressroom.local/1";
 /// The report to Galley (contracts/report-v1.md).
@@ -77,11 +77,20 @@ struct Waiter {
     label: String,
     since: u64,
     reason: String,
+    cleaned: Option<u64>,
+}
+
+struct Cleaning {
+    need: u64,
+    started: Instant,
 }
 
 struct State {
     config: Config,
     measured: Measured,
+    disk_sample: Instant,
+    cleaner: Option<Cleaning>,
+    cleaned_below_floor: bool,
     toolchains: Vec<(String, String)>,
     os: String,
     running: Vec<Job>,
@@ -112,6 +121,16 @@ impl State {
         }
     }
 
+    fn measure_disk(&mut self, free: u64, sample: Instant) {
+        if sample >= self.disk_sample {
+            self.disk_sample = sample;
+            self.measured.disk_free = free;
+            if free >= self.config.limits.disk_floor {
+                self.cleaned_below_floor = false;
+            }
+        }
+    }
+
     fn in_use(&self) -> InUse {
         InUse {
             threads: self.running.iter().map(|j| j.charge().0).sum(),
@@ -134,6 +153,94 @@ impl Shared {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn clean_below_floor(self: &Arc<Self>, state: &mut State) {
+        let need = state
+            .config
+            .limits
+            .disk_floor
+            .saturating_sub(state.measured.disk_free);
+        if need > 0 && !state.cleaned_below_floor {
+            self.start_cleaner(state, need, None);
+        }
+    }
+
+    fn start_cleaner(self: &Arc<Self>, state: &mut State, need: u64, waiter: Option<u64>) {
+        if state.cleaner.is_some() {
+            return;
+        }
+        let Some(program) = state.config.cleaner.clone() else {
+            return;
+        };
+        let started = Instant::now();
+        state.cleaner = Some(Cleaning { need, started });
+        if state.measured.disk_free < state.config.limits.disk_floor {
+            state.cleaned_below_floor = true;
+        }
+        let shared = self.clone();
+        std::thread::spawn(move || {
+            let (freed, exit) = crate::cleaner::run(&program, &shared.layout.home, need);
+            shared.event(vec![
+                ("event", s("cleaner_ran")),
+                ("needBytes", n64(need)),
+                ("freedBytes", n64(freed)),
+                ("exit", n(exit)),
+                ("secs", n64(started.elapsed().as_secs())),
+            ]);
+            let sample = Instant::now();
+            let free = machine::disk_free(&shared.layout.home);
+            {
+                let mut state = shared.lock();
+                state.measure_disk(free, sample);
+                state.cleaner = None;
+                if let Some(w) = state
+                    .waiting
+                    .iter_mut()
+                    .find(|w| Some(w.request.seq) == waiter)
+                {
+                    w.cleaned = Some(freed);
+                }
+            }
+            shared.changed.notify_all();
+        });
+    }
+
+    fn disk_wait(self: &Arc<Self>, state: &mut State, seq: u64, disk: u64) -> Option<String> {
+        let floor = state.config.limits.disk_floor;
+        let free = state.measured.disk_free;
+        let need = floor.saturating_add(disk).saturating_sub(free);
+        if need == 0 {
+            return None;
+        }
+        let cleaned = state
+            .waiting
+            .iter()
+            .find(|w| w.request.seq == seq)
+            .and_then(|w| w.cleaned);
+        if cleaned.is_none() {
+            self.start_cleaner(state, need, Some(seq));
+        }
+        let mut reason = format!(
+            "disk has {} free, the floor is {}, and this work needs {}",
+            admit::bytes(free),
+            admit::bytes(floor),
+            admit::bytes(disk)
+        );
+        if let Some(running) = &state.cleaner {
+            reason.push_str(&format!(
+                ", freeing {} with devdisk, for {} s",
+                admit::bytes(running.need),
+                running.started.elapsed().as_secs()
+            ));
+        } else if let Some(freed) = cleaned {
+            reason.push_str(&format!(
+                ", devdisk freed {}, {} still needed",
+                admit::bytes(freed),
+                admit::bytes(need)
+            ));
+        }
+        Some(reason)
     }
 
     fn event(&self, fields: Vec<(&str, Value)>) {
@@ -171,6 +278,9 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
     for dir in layout.built_in_managed() {
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {dir:?}: {e}"))?;
     }
+    let startup = layout
+        .lock_startup()
+        .map_err(|e| format!("cannot lock daemon home: {e}"))?;
     let socket = layout.socket();
     claim(&layout).map_err(ServeError::AlreadyRunning)?;
     let _ = fs::remove_file(&socket);
@@ -181,6 +291,7 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
 
     let store = Store::new(layout.leases());
     store.sweep(now());
+    drop(startup);
     let budget = admit::budget(&config.limits, &measured, Said::Nothing);
     eprintln!(
         "pressroom: {} offers {} of {} threads and {} of memory; listening on {}",
@@ -194,6 +305,9 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
         state: Mutex::new(State {
             config,
             measured,
+            disk_sample: Instant::now(),
+            cleaner: None,
+            cleaned_below_floor: false,
             toolchains: machine::toolchains(),
             os: machine::os(),
             running: Vec::new(),
@@ -206,17 +320,23 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
         store,
     });
 
+    shared.clean_below_floor(&mut shared.lock());
+
     let ticker = shared.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(TICK);
         // Measure outside the lock: it runs other programs.
         let mut fresh = ticker.lock().measured.clone();
+        let sample = Instant::now();
         machine::remeasure(&ticker.layout.home, &mut fresh);
         ticker.store.sweep(now());
         {
             // A job's leases last as long as the job, however long that is.
             let mut state = ticker.lock();
+            state.measure_disk(fresh.disk_free, sample);
+            fresh.disk_free = state.measured.disk_free;
             state.measured = fresh;
+            ticker.clean_below_floor(&mut state);
             let at = now();
             if state.person.is_some() && state.said(at) == Said::Nothing {
                 let ended = state.person.take();
@@ -353,7 +473,10 @@ fn handle(shared: &Arc<Shared>, stream: UnixStream) -> Result<(), String> {
             send(&mut stream, &status)
         }
         Some("lease") => {
-            let reply = add_lease(shared, &request);
+            let reply = {
+                let _state = shared.lock();
+                add_lease(&shared.store, &request)
+            };
             reply_to(&mut stream, reply)
         }
         Some("release") => {
@@ -479,6 +602,13 @@ fn run(
             Some(Value::Num(gb)) if *gb >= 0.0 => (gb.min(1.0e6) * GB as f64) as u64,
             _ => return Err("memoryGb must be a number, 0 or more".into()),
         };
+        let disk = match request.get("diskGb") {
+            None => 0,
+            Some(Value::Num(gb)) if gb.is_finite() && *gb >= 0.0 => {
+                (gb * GB as f64).ceil() as u64
+            }
+            _ => return Err("diskGb must be a number, 0 or more".into()),
+        };
         let lane = match request.get("lane") {
             None | Some(Value::Null) => None,
             Some(lane @ Value::Obj(_)) => {
@@ -515,7 +645,7 @@ fn run(
             _ => return Err("within must name a job".into()),
         };
         Ok((
-            holder, label, class, threads, memory, lane, leased, kind, device, within,
+            holder, label, class, threads, memory, disk, lane, leased, kind, device, within,
         ))
     })();
     let deny = |stream: &mut UnixStream, holder: &str, reason: String| {
@@ -526,7 +656,7 @@ fn run(
         ]);
         refuse(stream, reason)
     };
-    let (holder, label, class, threads, memory, lane, leased, lease_kind, device, within) =
+    let (holder, label, class, threads, memory, disk, lane, leased, lease_kind, device, within) =
         match parsed {
             Ok(parsed) => parsed,
             Err(reason) => return deny(stream, request.str("holder").unwrap_or("unknown"), reason),
@@ -556,6 +686,7 @@ fn run(
             label: label.clone(),
             since: now(),
             reason: String::new(),
+            cleaned: None,
         });
         seq
     };
@@ -651,6 +782,11 @@ fn run(
                         delete.holder
                     ),
                 };
+            }
+        }
+        if outer.is_none() && matches!(decision, Decision::Admit { .. }) {
+            if let Some(reason) = shared.disk_wait(&mut state, seq, disk) {
+                decision = Decision::Wait { reason };
             }
         }
         match decision {
@@ -1012,11 +1148,11 @@ fn start(
     Ok((job_id, threads, lane_path, lease_ids, within))
 }
 
-fn add_lease(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
+pub fn add_lease(store: &Store, request: &Value) -> Result<Value, String> {
     let holder = text(request, "holder", "unknown", 128)?;
     let kind = request.str("kind").unwrap_or("cache").to_string();
     if kind == "delete" || kind == "prune" || !lease::KINDS.contains(&kind.as_str()) {
-        return Err(format!("kind is one of: {}", lease::KINDS[..6].join(", ")));
+        return Err(format!("kind is one of: {}", lease::KINDS[..7].join(", ")));
     }
     let mode = match request.str("mode").unwrap_or("in-use") {
         m @ ("in-use" | "warm") => m.to_string(),
@@ -1030,12 +1166,18 @@ fn add_lease(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
         .u64("ttlSecs")
         .unwrap_or(24 * 3600)
         .clamp(1, lease::MAX_TTL_SECS);
-    // Under the lock, so a lease and a removal of the same path cannot both succeed.
-    let mut state = shared.lock();
+    let pid = match request.get("pid") {
+        None => None,
+        Some(Value::Num(_)) => Some(
+            pid_of(request)
+                .filter(|pid| *pid <= i32::MAX as u32)
+                .ok_or("pid must be a positive process ID")?,
+        ),
+        _ => return Err("pid must be a positive process ID".into()),
+    };
     let at = now();
     for path in &leased {
-        if let Some(delete) = shared
-            .store
+        if let Some(delete) = store
             .blockers(path, at, None)
             .into_iter()
             .find(|l| l.kind == "delete")
@@ -1047,9 +1189,10 @@ fn add_lease(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
             ));
         }
     }
-    state.seq += 1;
-    let id = format!("l-{at}-{}", state.seq);
-    shared.store.put(&Lease {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("l-{at}-{}-{seq}", std::process::id());
+    store.put(&Lease {
         id: id.clone(),
         holder,
         kind,
@@ -1060,7 +1203,7 @@ fn add_lease(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
             .collect(),
         created: at,
         expires: at + ttl,
-        pid: pid_of(request),
+        pid,
     })?;
     Ok(obj(vec![
         ("ok", Value::Bool(true)),
@@ -1072,21 +1215,11 @@ fn add_lease(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
 /// End a lease taken with `lease` or `delete-begin`. A running job's leases end with
 /// the job and cannot be released from outside it.
 fn release(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
-    let id = request
-        .str("id")
-        .filter(|id| lease::valid_id(id))
-        .ok_or("bad lease id")?;
-    let state = shared.lock();
-    if state
-        .running
-        .iter()
-        .any(|j| j.lease_ids.iter().any(|l| l == id))
-    {
-        return Err("that lease belongs to a running job".into());
-    }
-    let existed = shared.store.get(id).is_some();
-    shared.store.remove(id);
-    drop(state);
+    let id = request.str("id").ok_or("bad lease id")?;
+    let existed = {
+        let _state = shared.lock();
+        shared.store.release(id)?
+    };
     shared.changed.notify_all();
     Ok(obj(vec![
         ("ok", Value::Bool(true)),
@@ -1374,6 +1507,15 @@ fn status(shared: &Arc<Shared>) -> Value {
         (
             "diskFloorGb",
             n(state.config.limits.disk_floor as f64 / GB as f64),
+        ),
+        (
+            "cleaner",
+            state.cleaner.as_ref().map_or(Value::Null, |c| {
+                obj(vec![
+                    ("needBytes", n64(c.need)),
+                    ("forSecs", n64(c.started.elapsed().as_secs())),
+                ])
+            }),
         ),
         (
             "toolchains",

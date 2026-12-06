@@ -284,15 +284,6 @@ pub fn decide(
             reason: format!("{ahead} ahead in the queue"),
         };
     }
-    if m.disk_free < limits.disk_floor {
-        return Decision::Wait {
-            reason: format!(
-                "disk has {} free, below this machine's floor of {}",
-                bytes(m.disk_free),
-                bytes(limits.disk_floor)
-            ),
-        };
-    }
     // A request for more threads than the budget is given the budget, not refused. And a
     // request is given what is free when that is at least half of what it asked, so a
     // little load from elsewhere does not hold a large job back for ever. What is
@@ -646,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_and_disk() {
+    fn memory_limits() {
         let l = limits(Kind::Workstation);
         let m = macbook(Some(10), 0.0);
         assert!(matches!(
@@ -669,19 +660,6 @@ mod tests {
             decide(&l, &m, Said::Nothing, used, &req(1, Class::Batch, 2, 10), 0),
             Decision::Wait { .. }
         ));
-        let mut low = m.clone();
-        low.disk_free = 5 * GB;
-        match decide(
-            &l,
-            &low,
-            Said::Nothing,
-            InUse::default(),
-            &req(2, Class::Batch, 2, 1),
-            0,
-        ) {
-            Decision::Wait { reason } => assert!(reason.contains("floor")),
-            other => panic!("{other:?}"),
-        }
     }
 
     #[test]

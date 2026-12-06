@@ -27,6 +27,18 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Serialize offline lease changes with the daemon taking ownership of its socket.
+    pub fn lock_startup(&self) -> std::io::Result<fs::File> {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.home)?;
+        let home = fs::File::open(&self.home)?;
+        home.lock()?;
+        Ok(home)
+    }
+
     pub fn socket(&self) -> PathBuf {
         self.home.join("sock")
     }
@@ -58,6 +70,7 @@ pub struct Config {
     /// Folders a cleanup tool may touch, the built-in ones included.
     pub managed: Vec<PathBuf>,
     pub grace_secs: u64,
+    pub cleaner: Option<PathBuf>,
     /// Where to send the report (contracts/report-v1.md), if anywhere.
     pub galley: Option<Galley>,
     /// How a running job is held (rule 23).
@@ -141,6 +154,7 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
             .map(|dir| crate::lease::normalise(dir, Path::new("/")))
             .collect(),
         grace_secs: 24 * 3600,
+        cleaner: None,
         galley: None,
         cap: Cap::Hold,
         cap_memory_at_offer: true,
@@ -238,6 +252,13 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
                         .ok_or_else(|| bad("lane_budget_gb is a number of GB above 0"))?
                         * GB as f64) as u64,
                 )
+            }
+            "cleaner" => {
+                let program = Path::new(value);
+                if !program.is_absolute() || program.parent().is_none() {
+                    return Err(bad("cleaner must be an absolute path to a program"));
+                }
+                config.cleaner = Some(program.to_path_buf());
             }
             "managed" => {
                 let dir = Path::new(value);
@@ -453,7 +474,7 @@ pub fn parse_load(text: &str) -> Option<f64> {
         .find_map(|part| part.parse::<f64>().ok())
 }
 
-fn disk_free(dir: &Path) -> u64 {
+pub fn disk_free(dir: &Path) -> u64 {
     // -P: one line per filesystem; -k: kilobytes. The same on Linux and macOS.
     let mut probe = dir.to_path_buf();
     while !probe.exists() {

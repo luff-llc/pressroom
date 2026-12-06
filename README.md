@@ -24,7 +24,7 @@ the `pressroom` command. On Linux, build from source (below) and use `deploy/pre
 ```sh
 pressroom daemon                      # once per machine, as the user that runs the work
 
-pressroom run --threads 8 --memory-gb 8 --lane colophon --toolchain rust-1.99.1 \
+pressroom run --threads 8 --memory-gb 8 --disk-gb 4 --lane colophon --toolchain rust-1.99.1 \
     --lease ~/.cargo/registry --lease-kind registry \
     -- cargo test --workspace --offline
 
@@ -60,6 +60,25 @@ of its grant. `status` shows what each job really uses against what it was given
 `pressroom run` inside a job is part of that job, so `pressroom run -- codex exec ...` is
 one job however many builds the tool starts. A job that runs an emulator or simulator
 says `--device`; one runs at a time. Rules 23 to 28 of the contract.
+
+## Disk admission and leases
+
+`run --disk-gb` declares what a job will write above the free-space floor. Set
+`cleaner = /absolute/path/to/devdisk` in `~/.pressroom/machine.conf` to have Pressroom
+ask devdisk to free the shortfall when the head of the queue waits on disk or when
+measured free disk drops below the floor. `status` shows cleanup in progress and any
+remaining shortfall. The daemon measures actual free space before admitting work.
+Without a cleaner configured, work waits for room. Rules 37 to 39.
+
+```sh
+pressroom lease add --kind build --ttl-hours 168 --holder agent:builder --json /path/to/output
+pressroom leases --json
+pressroom lease release ID
+```
+
+Lease add and release work with or without the daemon. A lease with no process stands
+until it expires or is released. devdisk stores disk claims in these same lease files.
+Rules 10 to 13 and 36.
 
 For a cleanup tool:
 
