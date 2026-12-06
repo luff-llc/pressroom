@@ -138,7 +138,9 @@ A17. devdisk deletes nothing git can see, except a clean linked worktree through
      devdisk runs git with `core.fsmonitor` off, no hooks, no transport
      (`protocol.allow=never`), no lazy fetch and no signature programs. It never runs
      `git status` or `git worktree remove` in a checkout where a tracked file has a `filter`
-     attribute (read with `git check-attr`, which runs nothing): such a worktree is kept. It
+     attribute (read with `git check-attr`, which runs nothing), or whose config names a filter
+     driver `unset` or `unspecified` (which check-attr cannot tell from no filter): such a
+     worktree is kept. It
      never hashes working files, and finds tracked files a clean deleted with
      `git ls-files --deleted`, which compares by name alone. Under press, devdisk runs only the `pressroom` beside it,
      and fails rather than search when that one is missing its execute bit.

@@ -183,6 +183,18 @@ enum Rules {
     /// `filter` attribute, so status could start a program the repository chose. Reading the
     /// attributes runs nothing. Such a worktree is kept, never assessed or removed.
     static func usesFilters(_ path: String, timeout: TimeInterval) -> String? {
+        // check-attr prints "unset" and "unspecified" both for those states and for drivers so
+        // named, so a driver with either name keeps the worktree outright.
+        let drivers = Shell.run("git", ["-C", path, "config", "--name-only", "--get-regexp", "^filter\\."], timeout: timeout)
+        guard drivers.status == 0 || (drivers.status == 1 && drivers.output.isEmpty) else { return "a config that cannot be read" }
+        for line in drivers.output.split(separator: "\n") {
+            let key = line.dropFirst("filter.".count)
+            guard let dot = key.lastIndex(of: ".") else { continue }
+            let name = Array(key[..<dot].utf8)
+            if name == Array("unset".utf8) || name == Array("unspecified".utf8) {
+                return "a filter driver named \(String(decoding: name, as: UTF8.self)), which devdisk never runs"
+            }
+        }
         let files = Shell.run("git", ["-C", path, "ls-files", "-z"], timeout: timeout)
         guard files.status == 0 else { return "a file list that failed or timed out" }
         if files.output.isEmpty { return nil }

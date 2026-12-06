@@ -658,6 +658,17 @@ final class DevDiskTests: XCTestCase {
         git("config", "--unset", "filter.probe.clean", in: repo)
         git("config", "--unset", "filter.probe.process", in: repo)
 
+        // A driver named like an attribute state ("unset") is caught by its name.
+        try "*.txt filter=unset\n".write(toFile: repo + "/.git/info/attributes", atomically: true, encoding: .utf8)
+        git("config", "filter.unset.clean", "sh -c 'touch \(marker); cat'", in: repo)
+        write(wt, "a.txt", "one\n")
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(9)], ofItemAtPath: wt + "/a.txt")
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo),
+                       .unsaved("a filter driver named unset, which devdisk never runs"))
+        XCTAssertFalse(fm.fileExists(atPath: marker), "no filter program ran")
+        try fm.removeItem(atPath: repo + "/.git/info/attributes")
+        git("config", "--unset", "filter.unset.clean", in: repo)
+
         // Out of time: kept.
         XCTAssertNotEqual(Rules.worktreeState(worktree: wt, repo: repo, budget: 0), .clean)
 
