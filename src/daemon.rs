@@ -170,9 +170,8 @@ impl Shared {
         if state.cleaner.is_some() {
             return;
         }
-        let Some(program) = state.config.cleaner.clone() else {
-            return;
-        };
+        let program = state.config.cleaner.clone();
+        let budget = state.config.lane_budget;
         let started = Instant::now();
         state.cleaner = Some(Cleaning { need, started });
         if state.measured.disk_free < state.config.limits.disk_floor {
@@ -180,14 +179,41 @@ impl Shared {
         }
         let shared = self.clone();
         std::thread::spawn(move || {
-            let (freed, exit) = crate::cleaner::run(&program, &shared.layout.home, need);
+            // Rule 40: the lanes are pressroom's own, so free slots are pruned first.
+            let pruned = crate::client::prune_with(
+                &shared.layout,
+                None,
+                &[],
+                budget,
+                true,
+                false,
+                true,
+                true,
+                "pressroom:disk",
+                &|request| match request.str("op") {
+                    Some("prune-begin") => prune_begin(&shared, request),
+                    _ => release(&shared, request),
+                },
+            );
             shared.event(vec![
-                ("event", s("cleaner_ran")),
+                ("event", s("lanes_pruned")),
                 ("needBytes", n64(need)),
-                ("freedBytes", n64(freed)),
-                ("exit", n(exit)),
+                ("freedBytes", n64(pruned)),
                 ("secs", n64(started.elapsed().as_secs())),
             ]);
+            let still = need.saturating_sub(pruned);
+            let mut freed = pruned;
+            if let (Some(program), true) = (program, still > 0) {
+                let (cleaned, exit) = crate::cleaner::run(&program, &shared.layout.home, still);
+                freed += cleaned;
+                shared.event(vec![
+                    ("event", s("cleaner_ran")),
+                    ("needBytes", n64(still)),
+                    ("freedBytes", n64(cleaned)),
+                    ("exit", n(exit)),
+                    ("secs", n64(started.elapsed().as_secs())),
+                ]);
+            }
             let sample = Instant::now();
             let free = machine::disk_free(&shared.layout.home);
             {

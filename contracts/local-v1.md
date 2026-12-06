@@ -305,7 +305,7 @@ it reads only, and needs no daemon, unless `--apply`. `--budget-gb` stands in fo
 38. When configured, the daemon runs `CLEANER clean --need BYTES --apply --json` directly,
     with `PRESSROOM_HOME` pointing to this daemon's home. It runs one cleaner at a time,
     in the background outside the admission lock, and kills it after 15 minutes. `BYTES`
-    is the shortfall. The daemon reads `freedBytes` from the cleaner's JSON output and
+    is the shortfall left after the lane prune (rule 40). The daemon reads `freedBytes` from the cleaner's JSON output and
     measures free disk again. Each run records `cleaner_ran` with `needBytes`, `freedBytes`,
     `exit` and `secs`. An unset cleaner leaves work waiting for room.
 39. The first in line can trigger the cleaner once when disk is the only thing holding it
@@ -314,6 +314,12 @@ it reads only, and needs no daemon, unless `--apply`. `--budget-gb` stands in fo
     time below the floor.
     A disk wait shows how much is being freed and for how long, then what was freed and how
     much is still needed if the job still waits on disk.
+40. Before the cleaner, the daemon prunes its own lanes, as `prune --apply` does (rules 33
+    and 34): one free slot at a time, each under a `prune` lease (holder `pressroom:disk`),
+    skipping a slot a job or lease holds. Disk being short, older builds go whatever the
+    budget; whole worktrees' builds go only over `lane_budget_gb`. It records
+    `lanes_pruned` with `needBytes`, `freedBytes` and `secs`, then runs the cleaner for
+    what is still short, if anything. This happens with no cleaner configured too.
 
 ## Lease file
 
