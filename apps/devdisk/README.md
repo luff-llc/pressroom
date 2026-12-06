@@ -13,7 +13,7 @@ it through `press`, the command they may run without asking: `press disk status`
 ## Install
 
 ```sh
-brew install --cask luff-llc/tap/pressroom
+brew install luff-llc/tap/pressroom
 ```
 
 Or from source (this folder):
