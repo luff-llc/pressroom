@@ -1834,6 +1834,111 @@ final class DevDiskTests: XCTestCase {
         XCTAssertTrue(Claims.live(store).isEmpty)
     }
 
+    /// The mini's CI cache: `~/luff-ci/wt/<repo>-<sha>` are detached worktrees of bare mirrors in
+    /// `~/luff-ci/repos`, each holding ignored build output and the `.devdisk-used` stamp its reuser
+    /// touched. A clean one past the claim's keep days is safe and `clean --apply` removes it
+    /// through `git worktree remove` (no --force); one with a changed tracked file is kept.
+    func testCacheClaimedCIWorktreesWithTheStampStayRemovable() throws {
+        var o = try options([.caches])
+        let store = try claimStore(o)
+        let seed = base.appendingPathComponent("seed").path
+        try fm.createDirectory(atPath: seed, withIntermediateDirectories: true)
+        try "target/\n".write(toFile: seed + "/.gitignore", atomically: true, encoding: .utf8)
+        try "a\n".write(toFile: seed + "/a.txt", atomically: true, encoding: .utf8)
+        git("init", "-q", "-b", "main", in: seed)
+        git("add", ".", in: seed)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "c", in: seed)
+        let mirror = base.appendingPathComponent("home/luff-ci/repos/colophon.git").path
+        try fm.createDirectory(atPath: base.appendingPathComponent("home/luff-ci/repos").path, withIntermediateDirectories: true)
+        git("clone", "-q", "--mirror", seed, mirror, in: base.path)
+        let cache = base.appendingPathComponent("home/luff-ci/wt").path
+        try fm.createDirectory(atPath: cache, withIntermediateDirectories: true)
+        let clean = cache + "/colophon-aaaaaaaaaaaa", dirty = cache + "/colophon-bbbbbbbbbbbb"
+        let old = Date().addingTimeInterval(-5 * 86400)
+        for wt in [clean, dirty] {
+            git("worktree", "add", "-q", "--detach", wt, "main", in: mirror)
+            try fm.createDirectory(atPath: wt + "/target/debug", withIntermediateDirectories: true)
+            fm.createFile(atPath: wt + "/target/debug/app", contents: Data(count: 4096))
+            fm.createFile(atPath: wt + "/" + Rules.usedStamp, contents: nil)
+            try fm.setAttributes([.modificationDate: old], ofItemAtPath: wt + "/" + Rules.usedStamp)
+        }
+        try "changed\n".write(toFile: dirty + "/a.txt", atomically: true, encoding: .utf8)
+        for wt in [clean, dirty] { try fm.setAttributes([.modificationDate: old], ofItemAtPath: wt) }
+
+        _ = try Claims.claim([cache], kind: .cache, holder: Claims.holder("ci", scope: nil) + "#keep=3", ttl: 3600, store: store)
+        o.pressroom = store.live()
+        let findings = Scanner.scan(o).findings
+        let tier = { (path: String) in findings.first { $0.path == path }?.tier }
+        XCTAssertEqual(tier(clean), .safe, "clean, its commit on the mirror's branch, unused for 5 days")
+        XCTAssertEqual(tier(dirty), .review, "a changed tracked file is work")
+
+        var request = CleanRequest()
+        request.categories = [.caches]
+        request.apply = true
+        let results = Cleaner.clean(findings, request, options: o)
+        XCTAssertEqual(results.first { $0.path == clean }?.outcome, "removed")
+        XCTAssertFalse(fm.fileExists(atPath: clean))
+        XCTAssertNil(results.first { $0.path == dirty && $0.outcome == "removed" })
+        XCTAssertTrue(fm.fileExists(atPath: dirty + "/a.txt"))
+        let list = Shell.run("git", ["-C", mirror, "worktree", "list"]).output
+        XCTAssertFalse(list.contains(clean), "git forgot the removed worktree")
+        XCTAssertTrue(list.contains(dirty))
+    }
+
+    func testSimRunGivesTheSimulatorBackHoweverTheCommandEnds() throws {
+        let ps = """
+          200     1  2048    01:00:00 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/UDID-1/data/var/run/launchd_bootstrap.plist
+          210   200  9000       05:00 /Users/x/Library/Developer/CoreSimulator/Devices/UDID-1/data/Containers/Bundle/Application/AB/Fawn.app/Fawn --uitesting
+          211   200  1000       05:00 /Users/x/Library/Developer/CoreSimulator/Devices/UDID-1/data/Containers/Bundle/Application/AB/Fawn.app/PlugIns/W.appex/W
+          212   200  4000       05:00 /Users/x/Library/Developer/CoreSimulator/Devices/UDID-1/data/Containers/Bundle/Application/CD/FawnUITests-Runner.app/FawnUITests-Runner
+          310     1  9000       05:00 /Users/x/Library/Developer/CoreSimulator/Devices/UDID-2/data/Containers/Bundle/Application/EF/Other.app/Other
+        """
+        XCTAssertEqual(Set(SimPlanner.apps(in: "UDID-1", psOutput: ps).values), [
+            "/Users/x/Library/Developer/CoreSimulator/Devices/UDID-1/data/Containers/Bundle/Application/AB/Fawn.app",
+            "/Users/x/Library/Developer/CoreSimulator/Devices/UDID-1/data/Containers/Bundle/Application/CD/FawnUITests-Runner.app",
+        ], "apps of that device only, extensions left out")
+        XCTAssertEqual(SimPlanner.newestIPhonePro(["iPhone 16 Pro", "iPhone 17 Pro Max", "iPhone 17 Pro", "iPhone 17e", "iPad Pro 13"]),
+                       "iPhone 17 Pro")
+
+        let out = base.appendingPathComponent("env.txt").path
+        var running: Set<String> = ["already.there"]
+        var terminated: [String] = [], released = 0
+        func runner() -> SimRun {
+            SimRun(udid: "UDID-1", lease: "sim-abc",
+                   runningApps: { running },
+                   terminate: { terminated.append($0) },
+                   release: { released += 1 })
+        }
+        // Passes: the command sees the device; an app it started is terminated, one there before is not.
+        let pass = runner().run(["/bin/sh", "-c", "printf '%s|%s|%s' \"$SIMULATOR_UDID\" \"$DESTINATION\" \"$DEVDISK_SIM_LEASE\" > \(out)"])
+        XCTAssertEqual(pass, 0)
+        XCTAssertEqual(try String(contentsOfFile: out, encoding: .utf8), "UDID-1|platform=iOS Simulator,id=UDID-1|sim-abc")
+        XCTAssertEqual(released, 1)
+        XCTAssertEqual(runner().run(["/bin/sh", "-c", "printf %s \"$1\" > \(out)", "sh", "-destination=$DESTINATION/${SIMULATOR_UDID}"]), 0)
+        XCTAssertEqual(try String(contentsOfFile: out, encoding: .utf8), "-destination=platform=iOS Simulator,id=UDID-1/UDID-1",
+                       "single-quoted names in arguments get the values")
+
+        var r = runner()
+        var calls = 0
+        r.runningApps = { calls += 1; return calls == 1 ? [] : ["org.luff.fawn"] }
+        XCTAssertEqual(r.run(["/bin/sh", "-c", "exit 7"]), 7, "a failing command's status comes back")
+        XCTAssertEqual(terminated, ["org.luff.fawn"])
+        XCTAssertEqual(released, 3)
+
+        // devdisk is sent HUP (here by the command itself, as a closing terminal would): the
+        // command is passed it and ends, and the simulator still goes back.
+        for (signal, code) in [(SIGHUP, 129), (SIGTERM, 143), (SIGINT, 130)] {
+            let start = Date()
+            XCTAssertEqual(runner().run(["/bin/sh", "-c", "kill -\(signal) $PPID; exec sleep 30"]), Int32(code))
+            XCTAssertLessThan(Date().timeIntervalSince(start), 10, "the command was passed the signal, not waited out")
+        }
+        XCTAssertEqual(released, 6)
+        var action = sigaction()
+        sigaction(SIGTERM, nil, &action)
+        XCTAssertNil(action.__sigaction_u.__sa_handler.map { unsafeBitCast($0, to: Int.self) }.flatMap { $0 == 0 ? nil : $0 },
+                     "default handling is restored afterwards")
+    }
+
     func testBuildOutputInAnIdleRepositoryIsSafe() throws {
         let o = try options([.artifacts])
         let app = base.appendingPathComponent("home/projects/idle").path

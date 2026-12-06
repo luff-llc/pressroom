@@ -105,6 +105,24 @@ all of this.
 Each booted simulator runs a few hundred processes; two of them can hold most of a 64 GB
 machine. `devdisk sim` replaces "create a new simulator per task" with a small shared pool.
 
+For a test run, let devdisk hold the simulator for exactly as long as the command:
+
+```sh
+devdisk sim run --device-type "iPhone 17 Pro" -- \
+  xcodebuild test -project apple/Fawn.xcodeproj -scheme Fawn -destination '$DESTINATION'
+```
+
+`run` acquires with `--boot --wait`, sets `SIMULATOR_UDID`, `DESTINATION`
+(`platform=iOS Simulator,id=<udid>`) and `DEVDISK_SIM_LEASE` for the command, renews the lease
+while it runs (an argument holding a single-quoted `$DESTINATION` or `$SIMULATOR_UDID` gets the
+value, since the calling shell cannot know it yet), and however the command ends (passed, failed, INT, TERM or HUP, which it passes
+on first) terminates the apps that started in the simulator and releases the lease. A SIGKILL
+cannot be caught; the lease lapses at its TTL and `reap` frees it. It exits with the command's
+status. press refuses `sim run` because it runs any command: call `devdisk sim run` and let the
+harness judge the command it wraps.
+
+By hand:
+
 ```sh
 devdisk sim status
 UDID=$(devdisk sim acquire --owner "$SESSION_ID" --device-type "iPhone 18 Pro" --boot)  # lease id on stderr

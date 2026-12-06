@@ -48,7 +48,8 @@ A6. From `pressroom`: `status`, `version`, `lanes`, `leases`, `may-delete`, `job
     nothing; `lanes` runs `df` and `job fetch` runs `tar`, from the fixed `PATH` of A13.
 A7. From `devdisk`, as `press disk VERB` (`help`, `status`, `scan`, `where`, `hidden`,
     `guide`, `clean`, `claim`, `claims`, `release`, `finish`, `version`) and `press sim VERB`
-    (`help`, `status`, `acquire`, `renew`, `release`, `reap`). devdisk removes only what its
+    (`help`, `status`, `acquire`, `renew`, `release`, `reap`; not `run`, which runs any
+    command and so stays with the caller's harness as `devdisk sim run`). devdisk removes only what its
     own scan found, keeps what any lease covers, and is a dry run without `--apply`.
     `disk release` gives up claims and never removes a file, with or without `--apply`;
     removing a claimed path is `disk finish`'s alone (`finish PATH --apply` for one now).
