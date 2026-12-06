@@ -120,7 +120,11 @@ A17. A claim of kind `build` or `scratch`, which `finish` removes whatever it ho
      project). They never remove a build or scratch claim that holds a git repository of
      any kind at any depth (a `.git` folder or file, or a bare repository): a repository has
      too many places to hold the only copy of work. Past 100,000 folders the walk stops and
-     the claim is kept. Neither prunes pressroom's lanes; the daemon does when it needs
+     the claim is kept. A path inside a repository's own store (below a folder named `.git`,
+     or below a bare repository) is never claimed as build or scratch, and `finish` keeps
+     one. A worktree counts as clean or pushed only when no file is marked assume-unchanged
+     or skip-worktree and no staged version differs from both its file and `HEAD`, since
+     removing a pushed worktree uses `git worktree remove --force`. Neither prunes pressroom's lanes; the daemon does when it needs
      room. `sim release` shuts down and erases under the pool's lock. A shell that ran
      `press disk …` counts as carrying devdisk's own invocation only when its command is
      that and nothing else. devdisk runs git with `core.fsmonitor` off, no hooks, no

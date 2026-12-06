@@ -612,6 +612,22 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("uncommitted changes or untracked files"))
         try fm.removeItem(atPath: wt + "/notes.txt")
 
+        // A staged version that differs from the file (staged, then changed back): kept.
+        write(wt, "a.txt", "three\n")
+        git("add", "a.txt", in: wt)
+        write(wt, "a.txt", "two\n")
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("uncommitted changes or untracked files"))
+        git("reset", "-q", "--", "a.txt", in: wt)
+
+        // Files git was told not to look at: kept, whatever the rest shows.
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            git("update-index", flag, "a.txt", in: wt)
+            XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo),
+                           .unsaved("files marked assume-unchanged or skip-worktree"), flag)
+            git("update-index", flag.replacingOccurrences(of: "--", with: "--no-"), "a.txt", in: wt)
+        }
+        guard case .pushed = Rules.worktreeState(worktree: wt, repo: repo) else { return XCTFail("pushed again") }
+
         // A stash on its branch: kept.
         git("checkout", "-q", "-b", "r5", in: wt)
         write(wt, "stashed.txt", "later\n")
@@ -1233,6 +1249,25 @@ final class DevDiskTests: XCTestCase {
         let by = Dictionary(uniqueKeysWithValues: results.map { ($0.path, $0.outcome) })
         XCTAssertEqual(by[outer], "kept", "even a clean, pushed clone, at any depth")
         XCTAssertEqual(by[plain], "removed")
+    }
+
+    func testNothingInsideARepositorysOwnStoreIsBuildOrScratch() throws {
+        var o = try options([.tmp])
+        o.activity = Activity()
+        let store = try claimStore(o)
+        let repo = try make("tmp/store-repo", file: "a.txt")
+        git("init", "-q", "-b", "main", in: repo)
+        let objects = repo + "/.git/objects/ab"
+        try fm.createDirectory(atPath: objects, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try Claims.claim([objects], kind: .scratch, holder: "devdisk:d", ttl: 3600, store: store))
+        XCTAssertThrowsError(try Claims.claim([repo + "/.git"], kind: .build, holder: "devdisk:d", ttl: 3600, store: store))
+        let bare = try make("tmp/store-bare")
+        git("init", "-q", "--bare", bare + "/m.git", in: bare)
+        let inBare = bare + "/m.git/objects/cd"
+        try fm.createDirectory(atPath: inBare, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try Claims.claim([inBare], kind: .scratch, holder: "devdisk:d", ttl: 3600, store: store))
+        XCTAssertNotNil(Rules.insideRepositoryStore(inBare))
+        XCTAssertNil(Rules.insideRepositoryStore(repo + "/build"), "build output beside .git is a project's, not its store")
     }
 
     func testAnOldWorktreeClaimCannotBeRenewedAsScratch() throws {

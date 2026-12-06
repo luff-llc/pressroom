@@ -107,6 +107,38 @@ enum Rules {
         return nil
     }
 
+    /// Why a build or scratch claim on this path must be refused because the path is inside a
+    /// repository's own store, or nil: a folder named `.git` above it, or above it a bare
+    /// repository (HEAD, objects and refs). A fresh folder such as `.git/objects/ab` is the only
+    /// copy of objects, so it is never build or scratch. Links are resolved first.
+    static func insideRepositoryStore(_ path: String) -> String? {
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        let parts = resolved.split(separator: "/").map(String.init)
+        if parts.dropLast().contains(".git") || parts.last == ".git" {
+            return "\(resolved) is inside a git repository's .git folder"
+        }
+        var dir = (resolved as NSString).deletingLastPathComponent
+        while dir != "/" && !dir.isEmpty {
+            if ["HEAD", "objects", "refs"].allSatisfy({ FileManager.default.fileExists(atPath: dir + "/" + $0) }) {
+                return "\(resolved) is inside the bare git repository \(dir)"
+            }
+            dir = (dir as NSString).deletingLastPathComponent
+        }
+        return nil
+    }
+
+    /// Files git has been told not to look at (assume-unchanged or skip-worktree): their edits
+    /// never show in `git status`, so a worktree with any is never taken as clean.
+    static func hiddenFromStatus(_ path: String, timeout: TimeInterval) -> String? {
+        let listed = Shell.run("git", ["-C", path, "ls-files", "-v", "-z"], timeout: timeout)
+        guard listed.status == 0 else { return "a file list that failed or timed out" }
+        let hidden = listed.output.split(separator: "\0").contains { entry in
+            guard let tag = entry.first else { return false }
+            return tag == "S" || tag.isLowercase
+        }
+        return hidden ? "files marked assume-unchanged or skip-worktree" : nil
+    }
+
     static func worktreeState(worktree path: String, repo: String, budget: TimeInterval = 30) -> WorktreeState {
         let deadline = Date().addingTimeInterval(budget)
         let left = { max(0.1, deadline.timeIntervalSinceNow) }
@@ -125,6 +157,7 @@ enum Rules {
         let status = Shell.run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain", "-z",
                                        "--untracked-files=all"], timeout: 20)
         if status.status != 0 { return .unsaved("a status check that failed or timed out") }
+        if let hidden = hiddenFromStatus(path, timeout: left()) { return .unsaved(hidden) }
         if status.output.isEmpty { return .clean }
         let changes = "uncommitted changes or untracked files"
         guard deadline.timeIntervalSinceNow > 0 else { return .unsaved(changes + " (no time left to compare them with pushed commits)") }
@@ -169,6 +202,9 @@ enum Rules {
             let x = entry[entry.startIndex], y = entry[entry.index(after: entry.startIndex)]
             let file = String(entry.dropFirst(3))
             if x == "U" || y == "U" || (x == "A" && y == "A") || (x == "D" && y == "D") { return nil }
+            // Staged and then changed again: the index holds a third version that no
+            // comparison of working files sees, so it cannot count as pushed.
+            if x != " " && x != "?" && y != " " && y != "?" { return nil }
             if x == "R" || x == "C" {
                 guard i < fields.count else { return nil }
                 if x == "R" { absent.append(fields[i]) }
@@ -207,7 +243,8 @@ enum Rules {
 
     /// Remove a linked worktree, asking again first whether that would lose anything: files
     /// may have changed since the scan. One whose changes are already pushed goes with
-    /// `--force`, which git needs to drop changed files.
+    /// `--force`, which git needs to drop changed files; that state already excludes hidden
+    /// (assume-unchanged, skip-worktree) files and staged versions that differ from the files.
     static func removeWorktree(_ path: String, repo: String) -> (ok: Bool, detail: String) {
         let state = worktreeState(worktree: path, repo: repo)
         var argv = ["-C", repo, "worktree", "remove"]

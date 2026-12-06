@@ -98,6 +98,9 @@ public enum Claims {
                         return (held == .build || held == .scratch) && baseHolder(lease.holder) == baseHolder(holder)
                             && PressroomLeases.pathKey(lease.paths[0]) == key
                     }
+                    if let why = Rules.insideRepositoryStore(path) {
+                        throw ClaimError("\(why): a repository's own store is never build or scratch.")
+                    }
                     if (try? String(contentsOfFile: path + "/.git", encoding: .utf8))?.hasPrefix("gitdir:") == true {
                         throw ClaimError("\(path) is a linked git worktree: claim it with --kind worktree, "
                             + "which finish removes only when clean and merged or pushed.")
@@ -192,7 +195,7 @@ public enum Claims {
                     return result("kept", why)
                 }
                 // A build or scratch folder never goes while it holds a git repository.
-                if kind != .worktree, let why = Rules.holdsRepository(path) {
+                if kind != .worktree, let why = Rules.insideRepositoryStore(path) ?? Rules.holdsRepository(path) {
                     return result("kept", why)
                 }
 
