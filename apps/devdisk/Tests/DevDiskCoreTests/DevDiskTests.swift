@@ -909,7 +909,9 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(old.count, 1)
         XCTAssertEqual(Claims.live(store).map(\.id), renewed.map(\.id))
         XCTAssertNotEqual(old.first?.id, renewed.first?.id)
-        XCTAssertEqual(Claims.live(store).first?.holder, "devdisk:a/work")
+        let live = Claims.live(store).first?.holder ?? ""
+        XCTAssertEqual(Claims.baseHolder(live), "devdisk:a/work")
+        XCTAssertEqual(Claims.recordedIdentity(live), Claims.identity(scratch), "the claim records the folder it names")
 
         var options = o
         options.pressroom = store.live()
