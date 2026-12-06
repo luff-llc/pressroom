@@ -81,7 +81,7 @@ A11. `pressroom place`, and recipes run through it. A recipe's command is the ow
 A12. `press` replaces itself with the program it runs (exec), so exit codes, signals and
      standard streams are the program's own. A closed output pipe is not an error.
 A13. The program gets an environment of press's making, not the caller's: `PATH` is
-     press's own folder, then `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
+     press's own folder, then `/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin`;
      `HOME` comes from the user database, never `$HOME`; and of the caller's variables
      only `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`, `NO_COLOR`,
      `PRESSROOM_HOLDER`, `PRESSROOM_JOB`, `DEVDISK_OWNER`, `DEVDISK_SCOPE`, the agent
@@ -124,10 +124,11 @@ A17. devdisk deletes nothing git can see, except a clean linked worktree through
      It records the folder's device and inode, and `finish` removes only that same folder,
      checking again just before removal; a folder moved or put in its place is kept.
      A linked worktree counts as clean only when every commit its HEAD has pointed at (its
-     reflog, which goes with it) is merged into the main checkout's HEAD or pushed, no file is
-     marked assume-unchanged or skip-worktree, `git status` (submodules included, untracked
-     files all listed) is empty, and no ignored folder in it holds a repository. Git itself
-     then refuses a worktree with submodules or changes made since. `finish` and `clean`
+     whole reflog) and every ref private to it (`refs/worktree/`, `refs/bisect/`) is merged
+     into the main checkout's HEAD or pushed, no file is marked assume-unchanged or
+     skip-worktree, it has no submodules, `git status` (untracked files all listed) is
+     empty, it holds no ignored file but `.DS_Store` (ignored folders are build output), and
+     no folder in it holds a repository. Git itself then refuses a worktree changed since. `finish` and `clean`
      also keep a path for the uses `clean` keeps a finding for (a process naming it or
      working inside it, a build tool reading it, a LaunchAgent running from it, and, when
      its parent is a git checkout, a process or LaunchAgent at work in that project).
@@ -135,12 +136,17 @@ A17. devdisk deletes nothing git can see, except a clean linked worktree through
      shuts down and erases under the pool's lock. A shell that ran `press disk …` counts as
      carrying devdisk's own invocation only when its command is that and nothing else.
      devdisk runs git with `core.fsmonitor` off, no hooks, no transport
-     (`protocol.allow=never`), no lazy fetch and no signature programs, and never hashes
-     working files. Accepted: a clean or smudge filter a repository names can still run on
-     `git status`, as it does for anyone who runs it there; a worktree set up only through
-     `GIT_DIR` or `core.worktree`, with no `.git` marker, is not seen as a checkout; and a
-     rename into a claimed path in the instant between the last check and the removal.
-     Under press, devdisk runs only the `pressroom` beside it.
+     (`protocol.allow=never`), no lazy fetch, no signature programs, and every filter driver
+     the repository's config names switched off for `git status` and `git worktree remove`;
+     it never hashes working files. Under press, devdisk runs only the `pressroom` beside it,
+     and fails rather than search when that one is missing its execute bit.
+     Accepted, on Mike's word (6 December 2026: "I think you understand what's ok to delete,
+     so let's have you use your best judgement for that"), as rarer than the cleanup they
+     would cost: a git object directory laid out without `pack` and `info`; a checkout set up
+     only through `GIT_DIR` or `core.worktree`, with no `.git` marker; something moved into a
+     claimed or found folder between the last check and its removal; a repository inside a
+     pool simulator's data (pool simulators are disposable); and a simulator acquired between
+     a scan and its erase by `clean`. The daemon's own lane prune is outside press.
 
 **The rule a harness writes.**
 

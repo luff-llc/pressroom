@@ -3,6 +3,7 @@
 
 use std::ffi::{CStr, OsString};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
@@ -130,7 +131,7 @@ const PASSED: &[&str] = &[
     "CODEX_THREAD_ID",
 ];
 
-const SYSTEM_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
 
 const HELP_HEAD: &str = "\
 press: what an agent may run on this machine without asking anyone
@@ -425,7 +426,10 @@ fn main() {
             let file = dir.join(program.file());
             // devdisk then runs only the pressroom beside it, so both must be there (A17).
             let partner = dir.join("pressroom");
-            if !partner.is_file() {
+            let runnable = std::fs::metadata(&partner)
+                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false);
+            if !runnable {
                 eprintln!(
                     "press: no pressroom beside press (looked for {}); install the Pressroom release, which carries both",
                     partner.display()
@@ -480,8 +484,8 @@ mod tests {
     #[test]
     fn maps_disk_and_sim_onto_devdisk() {
         assert_eq!(
-            runs("disk clean --need 4G --apply --json"),
-            (D, "clean --need 4G --apply --json".into())
+            runs("disk clean --need 4G --json"),
+            (D, "clean --need 4G --json".into())
         );
         assert_eq!(
             runs("disk status --need 4G"),
@@ -492,10 +496,21 @@ mod tests {
             (D, "sim acquire --owner s --boot".into())
         );
         assert_eq!(runs("sim help"), (D, "sim help".into()));
+        assert_eq!(runs("disk finish --all"), (D, "finish --all".into()));
+        assert_eq!(
+            runs("sim release --owner s --all"),
+            (D, "sim release --owner s --all".into())
+        );
+    }
+
+    #[test]
+    fn deleting_verbs_pass_with_apply() {
         assert_eq!(
             runs("disk finish --all --apply"),
             (D, "finish --all --apply".into())
         );
+        assert_eq!(runs("sim reap --apply"), (D, "sim reap --apply".into()));
+        assert_eq!(runs("disk release /tmp/x"), (D, "release /tmp/x".into()));
     }
 
     #[test]
@@ -542,8 +557,8 @@ mod tests {
         assert!(refused("disk clean --all-safe --exclude !/x --apply"));
         assert!(refused("disk clean --all-safe --exclude=!/x --apply"));
         assert_eq!(
-            runs("disk clean --all-safe --apply"),
-            (D, "clean --all-safe --apply".into())
+            runs("disk clean --all-safe"),
+            (D, "clean --all-safe".into())
         );
         assert_eq!(
             runs("disk scan --root /tmp"),

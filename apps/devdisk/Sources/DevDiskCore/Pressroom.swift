@@ -236,7 +236,8 @@ final class PressroomFinder: @unchecked Sendable {
         // a search through PATH could run a substitute that someone else put there.
         if let own = Bundle.main.executableURL?.resolvingSymlinksInPath() {
             let sibling = own.deletingLastPathComponent().appendingPathComponent("pressroom").path
-            if FileManager.default.isExecutableFile(atPath: sibling) {
+            // Present but not runnable fails closed rather than searching elsewhere.
+            if FileManager.default.fileExists(atPath: sibling) {
                 let run = Shell.run(sibling, ["version"], timeout: 10)
                 let version = run.status == 0 ? Rules.pressroomVersion(run.output) : nil
                 tool = Rules.isUsable(version) ? sibling : nil

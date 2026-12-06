@@ -123,8 +123,17 @@ enum Rules {
     static func insideCheckout(_ path: String) -> String? {
         for spelled in spellings(path) {
             var dir = (spelled as NSString).deletingLastPathComponent
+            var nearest = true
             while dir != "/" && !dir.isEmpty {
-                if exists(dir + "/.git") {
+                if exists(dir + "/.git") && !nearest {
+                    // An outer checkout must track nothing in it either.
+                    let relative = String(spelled.dropFirst(dir.count + 1))
+                    let tracked = Shell.run("git", ["-C", dir, "ls-files", "-z", "--", relative], timeout: 20)
+                    if tracked.status != 0 || !tracked.output.isEmpty {
+                        return "\(spelled) holds files the checkout \(dir) tracks"
+                    }
+                } else if exists(dir + "/.git") {
+                    nearest = false
                     // Relative to the checkout, so git need not match /var with /private/var.
                     let relative = String(spelled.dropFirst(dir.count + 1))
                     let ignored = Shell.run("git", ["-C", dir, "check-ignore", "-q", "--", relative], timeout: 20)
@@ -133,7 +142,6 @@ enum Rules {
                     if tracked.status != 0 || !tracked.output.isEmpty {
                         return "\(spelled) holds files the checkout \(dir) tracks"
                     }
-                    break
                 }
                 dir = (dir as NSString).deletingLastPathComponent
             }
@@ -171,6 +179,23 @@ enum Rules {
 
     // MARK: Linked worktrees
 
+    /// `-c` options that switch off every filter driver the repository's config names, so that
+    /// `git status` and `git worktree remove` run no program the repository chose. Nil when the
+    /// config cannot be read.
+    static func filtersOff(_ path: String) -> [String]? {
+        let listed = Shell.run("git", ["-C", path, "config", "--name-only", "--get-regexp", "^filter\\."], timeout: 10)
+        guard listed.status == 0 || (listed.status == 1 && listed.output.isEmpty) else { return nil }
+        var names: Set<String> = []
+        for line in listed.output.split(separator: "\n") {
+            let key = line.dropFirst("filter.".count)
+            guard let dot = key.lastIndex(of: ".") else { continue }
+            names.insert(String(key[..<dot]))
+        }
+        return names.sorted().flatMap { name in
+            ["clean", "smudge", "process"].flatMap { ["-c", "filter.\(name).\($0)="] } + ["-c", "filter.\(name).required=false"]
+        }
+    }
+
     /// Files git has been told not to look at (assume-unchanged or skip-worktree): their edits
     /// never show in `git status`, so a worktree with any is never taken as clean.
     static func hiddenFromStatus(_ path: String, timeout: TimeInterval) -> String? {
@@ -189,8 +214,15 @@ enum Rules {
         let listed = Shell.run("git", ["-C", path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
                                        "--directory"], timeout: timeout)
         guard listed.status == 0 else { return "an ignored-file list that failed or timed out" }
-        for entry in listed.output.split(separator: "\0") where entry.hasSuffix("/") {
-            if let why = holdsRepository(path + "/" + String(entry.dropLast())) { return "an ignored folder that " + why }
+        // An ignored folder is build output; an ignored file (a .env, notes) may be the only copy.
+        let harmless: Set<String> = [".DS_Store"]
+        for entry in listed.output.split(separator: "\0") where !entry.hasSuffix("/") {
+            if !harmless.contains((String(entry) as NSString).lastPathComponent) { return "ignored files, such as \(entry)" }
+        }
+        // A repository anywhere inside, even in a tracked folder whose files are unchanged.
+        for child in Files.children(path) where (child as NSString).lastPathComponent != ".git" {
+            guard (try? FileManager.default.attributesOfItem(atPath: child))?[.type] as? FileAttributeType == .typeDirectory else { continue }
+            if let why = holdsRepository(child) { return "a folder that " + why }
         }
         return nil
     }
@@ -207,11 +239,14 @@ enum Rules {
         guard mainHead.status == 0 else { return .unsaved("a main checkout whose HEAD cannot be read") }
         let main = mainHead.output.trimmingCharacters(in: .whitespacesAndNewlines)
         // Every commit this worktree's HEAD has pointed at, newest first; the current one leads.
-        let reflog = Shell.run("git", ["-C", path, "log", "-g", "--format=%H", "-n", "1000", "HEAD"], timeout: 20)
+        let reflog = Shell.run("git", ["-C", path, "log", "-g", "--format=%H", "HEAD"], timeout: 20)
         guard reflog.status == 0 else { return .unsaved("a reflog check that failed or timed out") }
+        // Refs only this worktree has (refs/worktree/, bisect) go with it too.
+        let own = Shell.run("git", ["-C", path, "for-each-ref", "--format=%(objectname)", "refs/worktree/", "refs/bisect/"], timeout: 20)
+        guard own.status == 0 else { return .unsaved("a ref check that failed or timed out") }
         let current = Shell.run("git", ["-C", path, "rev-parse", "HEAD"], timeout: 20)
         guard current.status == 0 else { return .unsaved("a HEAD that cannot be read") }
-        let seen = Set(reflog.output.split(separator: "\n").map(String.init) + [current.output.trimmingCharacters(in: .whitespacesAndNewlines)])
+        let seen = Set((reflog.output + "\n" + own.output).split(separator: "\n").map(String.init) + [current.output.trimmingCharacters(in: .whitespacesAndNewlines)])
         let input = seen.sorted().joined(separator: "\n") + "\n--not\n" + main + "\n"
         let unpushed = Shell.run("git", ["-C", path, "rev-list", "--count", "--stdin"] + ["--not"] + pushedRefs(repo),
                                  timeout: left(), input: Data(input.utf8))
@@ -219,10 +254,14 @@ enum Rules {
             return .unsaved("commits that are neither merged nor pushed")
         }
         if let hidden = hiddenFromStatus(path, timeout: left()) { return .unsaved(hidden) }
+        // Submodules have configs (and filters) of their own; git refuses to remove such a
+        // worktree without --force anyway.
+        if FileManager.default.fileExists(atPath: path + "/.gitmodules") { return .unsaved("submodules") }
+        guard let off = filtersOff(path) else { return .unsaved("a config that cannot be read") }
         // `git status` reads the whole tree and is the slowest check. Untracked files are asked
-        // for explicitly, whatever status.showUntrackedFiles says; submodules are never ignored.
-        let status = Shell.run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain", "-z",
-                                       "--untracked-files=all", "--ignore-submodules=none"], timeout: left())
+        // for explicitly, whatever status.showUntrackedFiles says.
+        let status = Shell.run("git", ["--no-optional-locks"] + off + ["-C", path, "status", "--porcelain", "-z",
+                                       "--untracked-files=all"], timeout: left())
         if status.status != 0 { return .unsaved("a status check that failed or timed out") }
         if !status.output.isEmpty { return .unsaved("uncommitted changes or untracked files") }
         guard deadline.timeIntervalSinceNow > 0 else { return .unsaved("checks that ran out of time") }
@@ -244,7 +283,8 @@ enum Rules {
     static func removeWorktree(_ path: String, repo: String) -> (ok: Bool, detail: String) {
         let state = worktreeState(worktree: path, repo: repo)
         if case .unsaved(let why) = state { return (false, "kept: worktree now has " + why) }
-        let argv = ["-C", repo, "worktree", "remove", path]
+        guard let off = filtersOff(path) else { return (false, "kept: worktree has a config that cannot be read") }
+        let argv = off + ["-C", repo, "worktree", "remove", path]
         let run = Shell.run("git", argv, timeout: 120)
         return run.status == 0 ? (true, state.note ?? "removed")
                                : (false, "kept: `git \(argv.joined(separator: " "))` exited \(run.status)")

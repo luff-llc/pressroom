@@ -73,15 +73,12 @@ fn passes_allowed_commands_to_the_programs_beside_it() {
         "the program's own exit code (rule A12)"
     );
 
-    let out = press(&dir, &["disk", "clean", "--need", "4G", "--apply"]);
+    let out = press(&dir, &["disk", "clean", "--need", "4G"]);
     let said = text(&out.stdout);
-    assert!(
-        said.starts_with("devdisk clean --need 4G --apply"),
-        "{said}"
-    );
+    assert!(said.starts_with("devdisk clean --need 4G"), "{said}");
     let real = dir.canonicalize().unwrap();
     assert!(
-        said.contains(&format!("PATH={}:/opt/homebrew/bin:", real.display())),
+        said.contains(&format!("PATH={}:/usr/bin:/bin:", real.display())),
         "press's own folder first, then the system's, never the caller's (rule A13): {said}"
     );
     assert!(

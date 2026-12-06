@@ -613,6 +613,48 @@ final class DevDiskTests: XCTestCase {
         git("fetch", "-q", "origin", in: repo)
         XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .clean, "once pushed, nothing is lost")
 
+        // An ignored file (a .env) may be the only copy: kept. .DS_Store is not.
+        write(wt, "ignored-note.env", "SECRET=1\n")
+        try "ignored/\n*.env\n.DS_Store\n".write(toFile: repo + "/.git/info/exclude", atomically: true, encoding: .utf8)
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("ignored files, such as ignored-note.env"))
+        try fm.removeItem(atPath: wt + "/ignored-note.env")
+        write(wt, ".DS_Store", "x")
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .clean)
+
+        // A repository made inside a tracked folder whose files are unchanged: kept.
+        try fm.createDirectory(atPath: wt + "/src", withIntermediateDirectories: true)
+        write(wt + "/src", "main.c", "int main;\n")
+        commit(wt, "src")
+        git("push", "-q", "origin", "HEAD:refs/heads/src", in: wt)
+        git("fetch", "-q", "origin", in: repo)
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .clean)
+        git("init", "-q", in: wt + "/src")
+        guard case .unsaved(let inner) = Rules.worktreeState(worktree: wt, repo: repo) else { return XCTFail("inner repository") }
+        XCTAssertTrue(inner.contains("holds a git repository"), inner)
+        try fm.removeItem(atPath: wt + "/src/.git")
+
+        // A commit held only by a ref private to this worktree: kept.
+        write(wt, "c.txt", "private\n")
+        commit(wt, "private")
+        git("update-ref", "refs/worktree/keep", "HEAD", in: wt)
+        git("checkout", "-q", "--detach", "HEAD~1", in: wt)
+        git("reflog", "expire", "--expire=now", "--all", in: wt)
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("commits that are neither merged nor pushed"))
+        git("update-ref", "-d", "refs/worktree/keep", in: wt)
+
+        // A filter the repository names never runs while devdisk looks.
+        let marker = base.appendingPathComponent("filter-ran").path
+        try "*.txt filter=probe\n".write(toFile: repo + "/.git/info/attributes", atomically: true, encoding: .utf8)
+        git("config", "filter.probe.clean", "sh -c 'touch \(marker); cat'", in: repo)
+        git("config", "filter.probe.process", "sh -c 'touch \(marker)'", in: repo)
+        write(wt, "a.txt", "one\n")
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: wt + "/a.txt")
+        _ = Rules.worktreeState(worktree: wt, repo: repo)
+        XCTAssertFalse(fm.fileExists(atPath: marker), "no filter program ran")
+        try fm.removeItem(atPath: repo + "/.git/info/attributes")
+        git("config", "--unset", "filter.probe.clean", in: repo)
+        git("config", "--unset", "filter.probe.process", in: repo)
+
         // Out of time: kept.
         XCTAssertNotEqual(Rules.worktreeState(worktree: wt, repo: repo, budget: 0), .clean)
 
