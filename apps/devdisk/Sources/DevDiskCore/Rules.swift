@@ -1,0 +1,725 @@
+import Foundation
+
+/// Each rule proposes findings without sizes; the scanner measures them afterwards.
+enum Rules {
+    // MARK: Temporary directories
+
+    static func tmp(_ o: Options) -> [Finding] {
+        let uid = getuid()
+        let active = Files.activeDirectories().filter { cwd in o.tmpDirs.contains { Files.contains($0.path, cwd) } }
+        var findings: [Finding] = []
+        for dir in o.tmpDirs {
+            for path in Files.children(dir.path) {
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                      (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == uid,
+                      let type = attrs[.type] as? FileAttributeType,
+                      type == .typeDirectory || type == .typeRegular else { continue }
+                let name = (path as NSString).lastPathComponent
+                if name.hasPrefix("com.apple.") || name == "TemporaryItems" { continue }
+                if type == .typeDirectory, let parts = splitTmp(path, name: name, o) {
+                    findings += parts
+                    continue
+                }
+                // An entry modified recently is "review" whatever its children say, so only old
+                // entries pay for the look inside.
+                let own = (attrs[.modificationDate] as? Date).map { max(0, Int(o.now.timeIntervalSince($0) / 86400)) }
+                let age = (own ?? 0) < o.tmpDays || type == .typeRegular ? own : Files.ageDays(path, now: o.now)
+                let inUse = active.contains { Files.contains(path, $0) }
+                var finding = Finding(category: .tmp, path: path, ageDays: age, tier: .safe,
+                                      reason: "temporary files untouched for \(age ?? 0) days", action: .delete)
+                // A linked git worktree must leave through git, so the repository's list stays true,
+                // and only when nothing in it would be lost.
+                var unsaved: String?
+                if type == .typeDirectory, let repo = linkedWorktreeRepository(path) {
+                    finding.action = .command(["git", "-C", repo, "worktree", "remove", path])
+                    finding.reason = "git worktree of \(repo), untouched for \(age ?? 0) days"
+                    if (age ?? 0) >= o.tmpDays, !inUse {
+                        let state = worktreeState(worktree: path, repo: repo)
+                        if case .unsaved(let why) = state { unsaved = why }
+                        if case .pushed = state, let pushed = state.note { finding.reason += "; " + pushed }
+                    }
+                }
+                if let unsaved {
+                    finding.tier = .review
+                    finding.reason = "git worktree with " + unsaved
+                } else if inUse {
+                    finding.tier = .review
+                    finding.reason = "a running process is working inside it"
+                } else if (age ?? 0) < o.tmpDays {
+                    finding.tier = .review
+                    finding.reason = "modified within the last \(o.tmpDays) days"
+                }
+                findings.append(finding)
+            }
+        }
+        return findings
+    }
+
+    /// What removing a linked worktree would lose, or nil when it would lose nothing. Its branch
+    /// and the repository's stashes outlive it; what can be lost is uncommitted or untracked files
+    /// and commits that neither a remote nor the main checkout's HEAD reaches. A check that fails
+    /// or times out counts as something to lose.
+    static func unsavedWork(worktree path: String, repo: String) -> String? {
+        if case .unsaved(let why) = worktreeState(worktree: path, repo: repo) { return why }
+        return nil
+    }
+
+    /// Whether a linked worktree can go, and why.
+    public enum WorktreeState: Equatable, Sendable {
+        /// Nothing uncommitted, and its commits are merged or pushed.
+        case clean
+        /// Its uncommitted and untracked files are all, as they stand, in this pushed commit.
+        case pushed(String)
+        case unsaved(String)
+
+        /// How a finding says so, for a worktree that can go.
+        var note: String? {
+            switch self {
+            case .clean: return "clean, and its commits are merged or pushed"
+            case .pushed(let sha): return "changes already pushed in \(sha)"
+            case .unsaved: return nil
+            }
+        }
+    }
+
+    static func worktreeState(worktree path: String, repo: String, budget: TimeInterval = 30) -> WorktreeState {
+        let deadline = Date().addingTimeInterval(budget)
+        let left = { max(0.1, deadline.timeIntervalSinceNow) }
+        let mainHead = Shell.run("git", ["-C", repo, "rev-parse", "HEAD"], timeout: 20)
+        let merged = mainHead.status == 0 && Shell.run("git", ["-C", path, "merge-base", "--is-ancestor", "HEAD",
+            mainHead.output.trimmingCharacters(in: .whitespacesAndNewlines)], timeout: 20).status == 0
+        let pushedRefs = pushedRefs(repo)
+        if !merged {
+            let unpushed = Shell.run("git", ["-C", path, "rev-list", "--count", "HEAD", "--not"] + pushedRefs, timeout: 20)
+            if unpushed.status != 0 || unpushed.output.trimmingCharacters(in: .whitespacesAndNewlines) != "0" {
+                return .unsaved("commits that are neither merged nor pushed")
+            }
+        }
+        // `git status` reads the whole tree and is by far the slowest check, so it runs last.
+        // Untracked files are asked for explicitly, whatever status.showUntrackedFiles says.
+        let status = Shell.run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain", "-z",
+                                       "--untracked-files=all"], timeout: 20)
+        if status.status != 0 { return .unsaved("a status check that failed or timed out") }
+        if status.output.isEmpty { return .clean }
+        let changes = "uncommitted changes or untracked files"
+        guard deadline.timeIntervalSinceNow > 0 else { return .unsaved(changes + " (no time left to compare them with pushed commits)") }
+        // Changes may be what someone already committed and pushed from elsewhere. Kept anyway
+        // while a stash names this worktree's branch.
+        let branch = Shell.run("git", ["-C", path, "symbolic-ref", "--quiet", "--short", "HEAD"], timeout: 10)
+            .output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stashes = Shell.run("git", ["-C", repo, "stash", "list", "--format=%gs"], timeout: 10)
+        guard stashes.status == 0 else { return .unsaved(changes) }
+        let named = branch.isEmpty ? "(no branch)" : branch
+        if stashes.output.split(separator: "\n").contains(where: { $0.hasPrefix("WIP on \(named):") || $0.hasPrefix("On \(named):") }) {
+            return .unsaved(changes + ", and a stash on its branch")
+        }
+        if let sha = changesPushed(worktree: path, status: status.output, refs: pushedRefs, deadline: deadline, left: left) {
+            return .pushed(sha)
+        }
+        return .unsaved(changes)
+    }
+
+    /// Refs whose commits are on a remote. A bare repository (a CI mirror) holds the remote's
+    /// branches as its own, so its branches and tags count too.
+    private static func pushedRefs(_ repo: String) -> [String] {
+        let bare = Shell.run("git", ["-C", repo, "rev-parse", "--is-bare-repository"], timeout: 20)
+            .output.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+        return bare ? ["--remotes", "--branches", "--tags"] : ["--remotes"]
+    }
+
+    /// The newest of the last 200 pushed commits in which every changed file is as it stands in
+    /// the worktree: each modified, added or untracked file has the same blob at the same path,
+    /// and each deleted file is absent. Nil when none is, when a change cannot be compared
+    /// (a conflict, a submodule, an odd name), or when time runs out.
+    static func changesPushed(worktree path: String, status: String, refs: [String], deadline: Date,
+                              left: () -> TimeInterval) -> String? {
+        var present: [String] = []
+        var absent: [String] = []
+        let fields = status.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
+        var i = 0
+        while i < fields.count {
+            let entry = fields[i]
+            i += 1
+            guard entry.count > 3 else { return nil }
+            let x = entry[entry.startIndex], y = entry[entry.index(after: entry.startIndex)]
+            let file = String(entry.dropFirst(3))
+            if x == "U" || y == "U" || (x == "A" && y == "A") || (x == "D" && y == "D") { return nil }
+            if x == "R" || x == "C" {
+                guard i < fields.count else { return nil }
+                if x == "R" { absent.append(fields[i]) }
+                i += 1
+            }
+            if y == "D" || (x == "D" && y == " ") { absent.append(file) } else { present.append(file) }
+        }
+        let all = present + absent
+        guard !all.isEmpty, all.count <= 2000, !all.contains(where: { $0.contains("\n") }) else { return nil }
+
+        var blobs: [String] = []
+        if !present.isEmpty {
+            let hashed = Shell.run("git", ["-C", path, "hash-object", "--stdin-paths"], timeout: left(),
+                                   input: Data((present.joined(separator: "\n") + "\n").utf8))
+            blobs = hashed.output.split(separator: "\n").map(String.init)
+            guard hashed.status == 0, blobs.count == present.count else { return nil }
+        }
+        guard deadline.timeIntervalSinceNow > 0 else { return nil }
+        let listed = Shell.run("git", ["-C", path, "rev-list", "--max-count=200", "--date-order"] + refs, timeout: left())
+        let commits = listed.output.split(separator: "\n").map(String.init)
+        guard listed.status == 0, !commits.isEmpty, deadline.timeIntervalSinceNow > 0 else { return nil }
+        let query = commits.flatMap { commit in all.map { "\(commit):\($0)" } }.joined(separator: "\n") + "\n"
+        let looked = Shell.run("git", ["-C", path, "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                               timeout: left(), input: Data(query.utf8))
+        let answers = looked.output.split(separator: "\n").map(String.init)
+        guard looked.status == 0, answers.count == commits.count * all.count else { return nil }
+        for (c, commit) in commits.enumerated() {
+            let row = answers[(c * all.count)..<((c + 1) * all.count)]
+            let matches = row.enumerated().allSatisfy { k, answer in
+                k < present.count ? answer == blobs[k] + " blob" : answer.hasSuffix(" missing")
+            }
+            if matches { return String(commit.prefix(10)) }
+        }
+        return nil
+    }
+
+    /// Remove a linked worktree, asking again first whether that would lose anything: files
+    /// may have changed since the scan. One whose changes are already pushed goes with
+    /// `--force`, which git needs to drop changed files.
+    static func removeWorktree(_ path: String, repo: String) -> (ok: Bool, detail: String) {
+        let state = worktreeState(worktree: path, repo: repo)
+        var argv = ["-C", repo, "worktree", "remove"]
+        switch state {
+        case .unsaved(let why): return (false, "kept: worktree now has " + why)
+        case .pushed: argv.append("--force")
+        case .clean: break
+        }
+        let run = Shell.run("git", argv + [path], timeout: 120)
+        return run.status == 0 ? (true, state.note ?? "removed")
+                               : (false, "`git \((argv + [path]).joined(separator: " "))` exited \(run.status)")
+    }
+
+    /// For a linked worktree, the repository it belongs to: the main checkout, or a bare repository.
+    static func linkedWorktreeRepository(_ path: String) -> String? {
+        // `.git` is a file reading "gitdir: <repo>/.git/worktrees/<name>", or
+        // "gitdir: <repo>.git/worktrees/<name>" for a bare repository; the path may be relative.
+        guard let text = try? String(contentsOfFile: path + "/.git", encoding: .utf8), text.hasPrefix("gitdir: ") else { return nil }
+        var gitdir = text.dropFirst(8).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !gitdir.hasPrefix("/") { gitdir = ((path + "/" + gitdir) as NSString).standardizingPath }
+        guard let range = gitdir.range(of: "/worktrees/", options: .backwards) else { return nil }
+        let common = String(gitdir[..<range.lowerBound])
+        return common.hasSuffix("/.git") ? String(common.dropLast(5)) : common
+    }
+
+    // MARK: Build artifacts inside project roots
+
+    private static let alwaysArtifacts: Set<String> = [
+        "node_modules", ".next", ".nuxt", ".turbo", ".svelte-kit", ".parcel-cache", "DerivedData",
+    ]
+    private static let markerArtifacts: [String: [String]] = [
+        "target": ["Cargo.toml"],
+        ".build": ["Package.swift"],
+        "Pods": ["Podfile"],
+    ]
+    private static let ignoredOutputNames: Set<String> = ["build", "dist", "out"]
+
+    static func artifacts(_ o: Options) -> [Finding] {
+        // Each top-level project is walked on its own thread.
+        var starts: [(String, Int)] = []
+        var findings: [Finding] = []
+        for root in o.roots {
+            for entry in listing(root.path) where entry.isDirectory {
+                let found = classify(entry.path, in: root.path, o)
+                if !found.isEmpty {
+                    findings += found
+                } else if entry.name != ".git" {
+                    starts.append((entry.path, 1))
+                }
+            }
+        }
+        return findings + parallelMap(starts) { start -> [Finding] in
+            var found: [Finding] = []
+            walk(start.0, depth: start.1, o, &found)
+            return found
+        }.flatMap { $0 }
+    }
+
+    private struct Entry {
+        var path: String
+        var name: String
+        var isDirectory: Bool
+    }
+
+    /// Real directories (not symlinks) come back flagged; the attributes arrive with the listing.
+    private static func listing(_ dir: String) -> [Entry] {
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: URL(fileURLWithPath: dir), includingPropertiesForKeys: keys, options: [])) ?? []
+        return urls.map { url in
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            let real = values?.isDirectory == true && values?.isSymbolicLink != true
+            return Entry(path: dir + "/" + url.lastPathComponent, name: url.lastPathComponent, isDirectory: real)
+        }
+    }
+
+    /// Folders that look like build output but hold state nothing rebuilds: `wrangler dev`'s
+    /// local databases, and test results a project keeps.
+    static func neverOffered(_ name: String) -> String? {
+        if name == ".wrangler" { return "local state of `wrangler dev` (its D1, KV and R2 data); never offered" }
+        if name.hasSuffix(".xcresult") { return "Xcode test results kept by the project; re-running the tests would make different ones; never offered" }
+        return nil
+    }
+
+    static let lockfiles = ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock"]
+
+    /// The lockfile that pins a `node_modules` in `dir`: beside it, or at the workspace root above it.
+    static func lockfile(for dir: String, within root: String) -> String? {
+        var current = dir
+        while true {
+            if let found = lockfiles.first(where: { FileManager.default.fileExists(atPath: current + "/" + $0) }) {
+                return current + "/" + found
+            }
+            if current == root || FileManager.default.fileExists(atPath: current + "/.git") { return nil }
+            let parent = (current as NSString).deletingLastPathComponent
+            if parent == current || !Files.contains(root, parent) { return nil }
+            current = parent
+        }
+    }
+
+    /// Findings if `path` is a build artifact, none if it is an ordinary directory to descend into.
+    private static func classify(_ path: String, in dir: String, _ o: Options) -> [Finding] {
+        let name = (path as NSString).lastPathComponent
+        if let why = neverOffered(name) {
+            return [Finding(category: .artifacts, path: path, ageDays: Files.ageDays(path, now: o.now), tier: .info,
+                            reason: why, action: .none)]
+        }
+        if ignoredOutputNames.contains(name) {
+            guard gitIgnores(path, in: dir) else { return [] }
+            if let parts = splitOutput(path, o) { return parts }
+            let idle = repoIdleDays(dir, now: o.now)
+            let repoIdle = (idle ?? 0) >= idleRepoDays
+            return [Finding(
+                category: .artifacts, path: path, ageDays: Files.ageDays(path, now: o.now), tier: repoIdle ? .safe : .review,
+                reason: repoIdle ? "git-ignored output folder with no releases or evidence; nobody has worked in the repository for \(idle ?? 0) days"
+                                 : "git-ignored output folder; may hold release builds or evidence worth keeping",
+                action: .delete)]
+        }
+        return classifyOne(path, in: dir, o).map { [$0] } ?? []
+    }
+
+    private static func classifyOne(_ path: String, in dir: String, _ o: Options) -> Finding? {
+        let name = (path as NSString).lastPathComponent
+        var regenerable = alwaysArtifacts.contains(name)
+        if let markers = markerArtifacts[name] {
+            regenerable = markers.contains { FileManager.default.fileExists(atPath: dir + "/" + $0) }
+        }
+        // Anchor writes Solana program keypairs into target/deploy; those cannot be rebuilt.
+        if regenerable, name == "target",
+           Files.children(path + "/deploy").contains(where: { $0.hasSuffix("-keypair.json") }) {
+            return Finding(
+                category: .artifacts, path: path, ageDays: Files.ageDays(path, now: o.now), tier: .review,
+                reason: "build output that also holds Solana program keypairs in target/deploy; back them up first",
+                action: .delete)
+        }
+        // Without a lockfile a reinstall resolves every version afresh: not the same tree.
+        if regenerable, name == "node_modules",
+           lockfile(for: dir, within: o.roots.map(\.path).first { Files.contains($0, dir) } ?? dir) == nil {
+            return Finding(
+                category: .artifacts, path: path, ageDays: Files.ageDays(path, now: o.now), tier: .review,
+                reason: "node_modules with no lockfile beside it or above it; a reinstall may not give the same versions",
+                action: .delete)
+        }
+        if regenerable {
+            let age = Files.ageDays(path, now: o.now)
+            let fresh = (age ?? 0) < o.artifactDays
+            return Finding(
+                category: .artifacts, path: path, ageDays: age, tier: fresh ? .review : .safe,
+                reason: fresh ? "regenerable \(name), but used within \(o.artifactDays) days"
+                              : "regenerable \(name), untouched for \(age ?? 0) days",
+                action: .delete)
+        }
+        return nil
+    }
+
+    private static func walk(_ dir: String, depth: Int, _ o: Options, _ findings: inout [Finding]) {
+        guard depth <= o.maxDepth else { return }
+        for entry in listing(dir) where entry.isDirectory && entry.name != ".git" {
+            let found = classify(entry.path, in: dir, o)
+            if !found.isEmpty {
+                findings += found
+            } else {
+                walk(entry.path, depth: depth + 1, o, &findings)
+            }
+        }
+    }
+
+    private static func gitIgnores(_ path: String, in dir: String) -> Bool {
+        Shell.run("git", ["-C", dir, "check-ignore", "-q", path], timeout: 10).status == 0
+    }
+
+    // MARK: Git worktrees
+
+    static func worktrees(_ o: Options) -> [Finding] {
+        var repos: [String] = []
+        for root in o.roots {
+            for path in [root.path] + Files.children(root.path) where isDirectory(path + "/.git") {
+                repos.append(path)
+            }
+        }
+        // OpenClaw keeps worktrees in one folder, away from the repositories they belong to.
+        for path in Files.children(o.home.path + "/.openclaw/worktrees") {
+            if let repo = linkedWorktreeRepository(path), !repos.contains(repo) { repos.append(repo) }
+        }
+        return parallelMap(repos) { worktrees(ofRepo: $0, o) }.flatMap { $0 }
+    }
+
+    private static func worktrees(ofRepo repo: String, _ o: Options) -> [Finding] {
+        let listing = Shell.run("git", ["-C", repo, "worktree", "list", "--porcelain"], timeout: 20).output
+        let paths = listing.split(separator: "\n").filter { $0.hasPrefix("worktree ") }.map { String($0.dropFirst(9)) }
+        // The first entry is the main checkout itself.
+        return parallelMap(Array(paths.dropFirst())) { worktree($0, repo: repo, o) }.compactMap { $0 }
+    }
+
+    private static func worktree(_ path: String, repo: String, _ o: Options) -> Finding? {
+        guard isDirectory(path) else { return nil }
+        let age = Files.ageDays(path, now: o.now)
+        var problems: [String] = []
+        var note = "clean worktree whose commits are merged or pushed"
+        if (age ?? 0) < o.artifactDays { problems.append("activity within \(o.artifactDays) days") }
+        else {
+            let state = worktreeState(worktree: path, repo: repo)
+            if case .unsaved(let why) = state { problems.append(why) }
+            if case .pushed = state, let pushed = state.note { note = "worktree with " + pushed }
+        }
+        return Finding(
+            category: .worktrees, path: path, ageDays: age, tier: problems.isEmpty ? .safe : .review,
+            reason: problems.isEmpty ? note : "worktree has " + problems.joined(separator: ", "),
+            action: .command(["git", "-C", repo, "worktree", "remove", path]))
+    }
+
+    // MARK: Xcode
+
+    static func xcode(_ o: Options) -> [Finding] {
+        let dev = o.home.path + "/Library/Developer"
+        var findings: [Finding] = []
+        for path in Files.children(dev + "/Xcode/DerivedData") where isDirectory(path) {
+            let age = Files.ageDays(path, now: o.now)
+            let fresh = (age ?? 0) < o.artifactDays
+            findings.append(Finding(category: .xcode, path: path, ageDays: age, tier: fresh ? .review : .safe,
+                                    reason: fresh ? "DerivedData built within \(o.artifactDays) days"
+                                                  : "DerivedData, rebuilt on next build", action: .delete))
+        }
+        for platform in Files.children(dev + "/Xcode") where platform.hasSuffix("DeviceSupport") {
+            // Folder names look like "iPhone18,1 27.0.1 (24A446)"; keep the newest per device model.
+            let groups = Dictionary(grouping: Files.children(platform).filter(isDirectory)) {
+                String(($0 as NSString).lastPathComponent.split(separator: " ").first ?? "")
+            }
+            for (_, paths) in groups {
+                let sorted = paths.sorted { (Files.modified($0) ?? .distantPast) > (Files.modified($1) ?? .distantPast) }
+                for (index, path) in sorted.enumerated() {
+                    let age = Files.ageDays(path, now: o.now)
+                    // The newest set is kept, unless it is so old that the device has surely moved on.
+                    let stale = index == 0 && (age ?? 0) >= 180
+                    findings.append(Finding(
+                        category: .xcode, path: path, ageDays: age,
+                        tier: index == 0 ? (stale ? .review : .info) : .safe,
+                        reason: index == 0 ? (stale ? "debug symbols for this device, but \(age ?? 0) days old; it has likely updated since, and Xcode re-fetches them when it is connected"
+                                                    : "debug symbols for the device's current OS")
+                                           : "debug symbols for a superseded OS; Xcode re-fetches them from the device if needed",
+                        action: index == 0 && !stale ? .none : .delete))
+                }
+            }
+        }
+        for path in Files.children(dev + "/Xcode/Archives") where isDirectory(path) {
+            findings.append(Finding(category: .xcode, path: path, ageDays: Files.ageDays(path, now: o.now), tier: .review,
+                                    reason: "app archives; contain dSYMs needed to symbolicate shipped builds", action: .delete))
+        }
+        for (path, reason) in [
+            (dev + "/CoreSimulator/Caches", "simulator dyld caches, rebuilt on boot"),
+            (o.home.path + "/Library/Caches/com.apple.dt.Xcode", "Xcode cache"),
+        ] where isDirectory(path) {
+            let age = Files.ageDays(path, now: o.now, depth: 2)
+            let idle = (age ?? 0) >= o.artifactDays
+            findings.append(Finding(category: .xcode, path: path, ageDays: age, tier: idle ? .safe : .review,
+                                    reason: idle ? reason : reason + ", but used within \(o.artifactDays) days", action: .delete))
+        }
+        return findings
+    }
+
+    // MARK: Simulators
+
+    static func simulators(_ o: Options) -> [Finding] {
+        var findings: [Finding] = []
+        var usedBy: [String: [String]] = [:]
+        let iso = ISO8601DateFormatter()
+        let limits = SimLimits()
+        let temp = try? NSRegularExpression(pattern: limits.tempPattern)
+        let leased = Set(LeaseStore(home: o.home).read().filter { $0.expiresAt > o.now }.map(\.id))
+        func age(_ value: Any?) -> Int? {
+            (value as? String).flatMap(iso.date).map { max(0, Int(o.now.timeIntervalSince($0) / 86400)) }
+        }
+        // Simulators named after their device type ("iPhone 17") belong to no project: Xcode
+        // made them, and they grow. Erasing keeps the simulator for whoever runs it by name.
+        var stockNames: Set<String> = []
+        if let data = Shell.run("xcrun", ["simctl", "list", "devicetypes", "-j"]).output.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let types = root["devicetypes"] as? [[String: Any]] {
+            stockNames = Set(types.compactMap { $0["name"] as? String })
+        }
+        var activeRuntimes: Set<String> = []
+        if let data = Shell.run("xcrun", ["simctl", "list", "devices", "-j"]).output.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let runtimes = root["devices"] as? [String: [[String: Any]]] {
+            for (runtime, devices) in runtimes {
+                let runtimeName = runtime.split(separator: ".").last.map(String.init) ?? runtime
+                for device in devices {
+                    guard let udid = device["udid"] as? String, let dataPath = device["dataPath"] as? String else { continue }
+                    let name = device["name"] as? String ?? udid
+                    usedBy[runtime, default: []].append(name)
+                    if device["state"] as? String == "Booted" || leased.contains(udid) { activeRuntimes.insert(runtime) }
+                    let used = age(device["lastUsedAt"])
+                    var finding = Finding(
+                        category: .simulators, path: (dataPath as NSString).deletingLastPathComponent,
+                        bytes: (device["dataPathSize"] as? NSNumber)?.int64Value ?? 0, ageDays: used,
+                        tier: .info, reason: "simulator \(name) (\(runtimeName)), recently used",
+                        action: .command(["xcrun", "simctl", "delete", udid]))
+                    if device["isAvailable"] as? Bool == false {
+                        finding.tier = .safe
+                        finding.reason = "simulator \(name) (\(runtimeName)) has no installed runtime and cannot boot"
+                    } else if device["state"] as? String == "Booted" {
+                        finding.reason = "simulator \(name) (\(runtimeName)) is booted"
+                        finding.action = .none
+                    } else if !leased.contains(udid), device["state"] as? String == "Shutdown",
+                              name.hasPrefix(SimPlanner.poolPrefix), (device["dataPathSize"] as? NSNumber)?.int64Value ?? 1 > 0,
+                              let last = (device["lastUsedAt"] as? String).flatMap(iso.date),
+                              o.now.timeIntervalSince(last) >= limits.idle {
+                        finding.tier = .safe
+                        finding.reason = "pool simulator \(name) (\(runtimeName)), shut down and unleased for \(formatDuration(o.now.timeIntervalSince(last))); erasing empties its data and keeps it in the pool"
+                        finding.action = .command(["xcrun", "simctl", "erase", udid])
+                    } else if !leased.contains(udid), device["state"] as? String == "Shutdown",
+                              temp?.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil,
+                              (used ?? Int.max) >= Int(limits.tempAge / 86400) {
+                        finding.tier = .safe
+                        finding.reason = "temporary simulator \(name) (\(runtimeName)) unused for \(simulatorAge(used)); `devdisk sim reap --apply` removes these too"
+                    } else if !leased.contains(udid), device["state"] as? String == "Shutdown",
+                              stockNames.contains(name), (used ?? Int.max) >= 1 {
+                        finding.tier = .review
+                        finding.reason = "stock simulator \(name) (\(runtimeName)), unused for \(simulatorAge(used)); erasing empties it and keeps it for projects that run it by name"
+                        finding.action = .command(["xcrun", "simctl", "erase", udid])
+                    } else if (used ?? Int.max) >= o.simulatorDays {
+                        finding.tier = .review
+                        finding.reason = "simulator \(name) (\(runtimeName)) unused for \(used.map { "\($0) days" } ?? "its whole life"); deleting loses its installed apps and data"
+                    } else {
+                        finding.action = .none
+                    }
+                    findings.append(finding)
+                    if device["state"] as? String == "Shutdown" { findings += wallpaperCaches(dataPath, name: name, o) }
+                }
+            }
+        }
+        // The simulator SDKs the installed Xcode builds for: a runtime of one of these versions
+        // is the one Xcode runs tests on.
+        var sdks: [String: Set<[Int]>] = [:]
+        if let data = Shell.run("xcodebuild", ["-showsdks", "-json"], timeout: 30).output.data(using: .utf8),
+           let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            for sdk in list {
+                if let platform = sdk["platform"] as? String, platform.hasSuffix("simulator"),
+                   let version = sdk["sdkVersion"] as? String {
+                    sdks[platform, default: []].insert(SimulatorRuntimes.version(version))
+                }
+            }
+        }
+        if let data = Shell.run("xcrun", ["simctl", "runtime", "list", "-j"]).output.data(using: .utf8),
+           let runtimes = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] {
+            var newest: [String: [Int]] = [:]
+            for runtime in runtimes.values {
+                let platform = SimulatorRuntimes.platform(runtime["platformIdentifier"] as? String)
+                let version = SimulatorRuntimes.version(runtime["version"] as? String ?? "")
+                if newest[platform].map({ $0.lexicographicallyPrecedes(version) }) ?? true { newest[platform] = version }
+            }
+            for (identifier, runtime) in runtimes {
+                let platform = SimulatorRuntimes.platform(runtime["platformIdentifier"] as? String)
+                let version = SimulatorRuntimes.version(runtime["version"] as? String ?? "")
+                let runtimeID = runtime["runtimeIdentifier"] as? String ?? ""
+                if runtime["deletable"] as? Bool == true, !sdks.isEmpty,
+                   SimulatorRuntimes.superseded(version: version, newest: newest[platform] ?? version,
+                                                xcodeNeeds: sdks[platform] ?? [], active: activeRuntimes.contains(runtimeID)) {
+                    let name = runtimeID.split(separator: ".").last.map(String.init) ?? identifier
+                    findings.append(Finding(
+                        category: .simulators, path: runtime["path"] as? String ?? identifier,
+                        bytes: (runtime["sizeBytes"] as? NSNumber)?.int64Value ?? 0, ageDays: age(runtime["lastUsedAt"]),
+                        tier: .safe,
+                        reason: "simulator runtime \(name), older than this Mac's newest for its platform; the installed Xcode does not use it and no booted or leased simulator runs on it",
+                        action: .command(["xcrun", "simctl", "runtime", "delete", identifier])))
+                    continue
+                }
+                let name = (runtime["runtimeIdentifier"] as? String)?.split(separator: ".").last.map(String.init) ?? identifier
+                let used = age(runtime["lastUsedAt"])
+                let devices = usedBy[runtime["runtimeIdentifier"] as? String ?? ""] ?? []
+                let deletable = runtime["deletable"] as? Bool == true
+                // No lastUsedAt means simctl has no record, not that the runtime is unused.
+                let stale = deletable && ((used ?? 0) >= o.simulatorDays || devices.isEmpty)
+                let users = devices.isEmpty ? "no simulator uses it"
+                    : "used by \(devices.count) simulator\(devices.count == 1 ? "" : "s"): "
+                      + devices.sorted().prefix(4).joined(separator: ", ") + (devices.count > 4 ? ", …" : "")
+                findings.append(Finding(
+                    category: .simulators, path: runtime["path"] as? String ?? identifier,
+                    bytes: (runtime["sizeBytes"] as? NSNumber)?.int64Value ?? 0, ageDays: used,
+                    tier: stale ? .review : .info,
+                    reason: stale ? "simulator runtime \(name), \(users); unused for \(simulatorAge(used)); re-download is several GB"
+                                  : "simulator runtime \(name), \(users)",
+                    action: stale ? .command(["xcrun", "simctl", "runtime", "delete", identifier]) : .none))
+            }
+        }
+        return findings
+    }
+
+    /// iOS writes a wallpaper snapshot on every boot and appearance change and deletes none.
+    /// A cache: iOS draws the wallpaper again on the next boot. Only on a shut-down simulator.
+    static func wallpaperCaches(_ dataPath: String, name: String, _ o: Options) -> [Finding] {
+        let store = dataPath + "/Library/Application Support/PRBPosterExtensionDataStore"
+        guard isDirectory(store),
+              let walker = FileManager.default.enumerator(atPath: store) else { return [] }
+        var found: [Finding] = []
+        while let relative = walker.nextObject() as? String {
+            if walker.level > 8 { walker.skipDescendants(); continue }
+            guard (relative as NSString).lastPathComponent == "SnapshotCache.cachedb" else { continue }
+            walker.skipDescendants()
+            let path = store + "/" + relative
+            found.append(Finding(category: .simulators, path: path, ageDays: Files.ageDays(path, now: o.now), tier: .safe,
+                                 reason: "wallpaper snapshots in shut-down simulator \(name); iOS never prunes them and redraws the wallpaper on next boot",
+                                 action: .delete))
+        }
+        return found
+    }
+
+    private static func simulatorAge(_ days: Int?) -> String { days.map { "\($0) days" } ?? "its whole life" }
+
+    // MARK: Caches, browsers, agents, models, containers
+
+    static func caches(_ o: Options) -> [Finding] {
+        let home = o.home.path
+        var findings: [Finding] = []
+        let known: [(String, String)] = [
+            (".npm/_cacache", "npm download cache"), (".bun/install/cache", "bun download cache"),
+            (".gradle/caches", "Gradle dependency and build cache"), (".cargo/registry", "Cargo crate downloads"),
+            (".cocoapods/repos", "CocoaPods spec repos"), ("Library/Caches/Homebrew", "Homebrew downloads"),
+            ("Library/Caches/CocoaPods", "CocoaPods download cache"), ("Library/Caches/pip", "pip download cache"),
+            ("Library/Caches/Yarn", "Yarn download cache"), ("Library/Caches/ms-playwright", "Playwright browsers"),
+            ("Library/Caches/org.swift.swiftpm", "SwiftPM download cache"), ("Library/pnpm/store", "pnpm store"),
+        ]
+        for (relative, label) in known where isDirectory(home + "/" + relative) {
+            let path = home + "/" + relative
+            // Builds read these without touching them, and offline builds cannot re-download,
+            // so a cache is safe only after a long idle stretch. Protection also checks for running tools.
+            let age = Files.ageDays(path, now: o.now, depth: 2)
+            let idle = (age ?? 0) >= o.cacheDays || relative == "Library/Caches/Homebrew"
+            findings.append(Finding(
+                category: .caches, path: path, ageDays: age, tier: idle ? .safe : .review,
+                reason: idle ? label + ", untouched for \(age ?? 0) days; re-downloaded on demand"
+                             : label + ", added to within \(o.cacheDays) days; offline builds need it",
+                action: .delete))
+        }
+        for path in Files.children(home + "/.cache") where isDirectory(path) && !path.hasSuffix("/huggingface") {
+            findings.append(Finding(category: .caches, path: path, ageDays: Files.ageDays(path, now: o.now), tier: .review,
+                                    reason: "tool cache under ~/.cache; usually regenerable", action: .delete))
+        }
+        return findings
+    }
+
+    /// A browser's downloaded on-device model, untouched this long, is safe: the browser fetches it again when it needs it.
+    static let browserModelDays = 30
+
+    static func browsers(_ o: Options) -> [Finding] {
+        // Chrome leaves a full copy of itself behind on every update: <user temp>/../X/com.google.Chrome.code_sign_clone
+        var findings: [Finding] = []
+        let chromeRunning = Shell.run("/usr/bin/pgrep", ["-x", "Google Chrome"]).status == 0
+        for tmp in o.tmpDirs {
+            let clones = tmp.deletingLastPathComponent().path + "/X/com.google.Chrome.code_sign_clone"
+            let sorted = Files.children(clones).sorted { (Files.modified($0) ?? .distantPast) > (Files.modified($1) ?? .distantPast) }
+            for (index, path) in sorted.enumerated() {
+                let live = chromeRunning && index == 0
+                findings.append(Finding(
+                    category: .browsers, path: path, ageDays: Files.ageDays(path, now: o.now), tier: live ? .info : .safe,
+                    reason: live ? "code-sign clone used by the running Chrome" : "leftover Chrome code-sign clone from an earlier launch",
+                    action: live ? .none : .delete))
+            }
+        }
+        let model = o.home.path + "/Library/Application Support/Google/Chrome/OptGuideOnDeviceModel"
+        let modelAge = Files.ageDays(model, now: o.now)
+        if isDirectory(model) {
+            let stopped = Shell.run("/usr/bin/defaults", ["read", "com.google.Chrome", "GenAILocalFoundationalModelSettings"])
+                .output.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+            findings.append(Finding(
+                category: .browsers, path: model, ageDays: modelAge,
+                tier: (modelAge ?? 0) >= browserModelDays ? .safe : .review,
+                reason: stopped
+                    ? "Chrome's on-device AI model; the policy that stops its download is set, so it stays gone"
+                    : "Chrome's on-device AI model; Chrome downloads it again unless `defaults write com.google.Chrome GenAILocalFoundationalModelSettings -int 1` is set first (turns off Chrome's built-in AI), then Chrome is restarted",
+                action: chromeRunning ? .none : .delete))
+        }
+        return findings
+    }
+
+    private static func fixed(_ o: Options, _ category: Category, _ items: [(String, Tier, String)]) -> [Finding] {
+        items.compactMap { relative, tier, reason in
+            let path = o.home.path + "/" + relative
+            guard FileManager.default.fileExists(atPath: path) else { return nil }
+            return Finding(category: category, path: path, ageDays: Files.ageDays(path, now: o.now), tier: tier,
+                           reason: reason, action: tier == .info ? .none : .delete)
+        }
+    }
+
+    static func agents(_ o: Options) -> [Finding] {
+        openclaw(o) + fixed(o, .agents, [
+            (".codex/sessions", .info, "Codex session transcripts"),
+            (".codex/worktrees", .review, "Codex worktrees; check for unmerged work before removing"),
+            (".codex/thread_history_1.sqlite", .info, "Codex thread history"),
+            (".claude/projects", .info, "Claude Code session transcripts"),
+            (".claude/spares", .review, "Claude Code spare checkouts"),
+            ("Library/Application Support/Claude", .info, "Claude desktop app data, including session workspaces"),
+            (".gemini", .info, "Gemini CLI data"),
+            (".cursor", .info, "Cursor agent data"),
+        ])
+    }
+
+    static func models(_ o: Options) -> [Finding] {
+        fixed(o, .models, [
+            (".lmstudio/models", .info, "LM Studio models; remove unused ones in LM Studio"),
+            (".omlx/models", .info, "oMLX models"),
+            (".omlx/cache", .review, "oMLX cache"),
+            ("ComfyUI-Shared", .review, "ComfyUI model weights; a re-download is tens of GB"),
+            (".ollama/models", .info, "Ollama models; remove with `ollama rm`"),
+            (".cache/huggingface", .info, "Hugging Face model cache; prune with `hf cache delete`"),
+        ])
+    }
+
+    static func containers(_ o: Options) -> [Finding] {
+        fixed(o, .containers, [
+            ("Library/Containers/com.docker.docker", .info, "Docker Desktop disk image; shrink with `docker system prune -a --volumes`"),
+            (".orbstack", .info, "OrbStack data"),
+            (".colima", .info, "Colima VM disks"),
+            (".lima", .info, "Lima VM disks"),
+            (".android/avd", .info, "Android emulator images"),
+            ("Library/Android/sdk", .info, "Android SDK"),
+        ])
+    }
+}
+
+/// Which simulator runtimes the installed Xcode has moved past.
+enum SimulatorRuntimes {
+    /// `com.apple.platform.iphonesimulator` → `iphonesimulator`.
+    static func platform(_ identifier: String?) -> String {
+        (identifier ?? "").split(separator: ".").last.map(String.init) ?? ""
+    }
+
+    /// `27.0.1` → [27, 0, 1]; trailing zeros dropped so 27.0 and 27 compare equal.
+    static func version(_ text: String) -> [Int] {
+        var parts = text.split(separator: ".").compactMap { Int($0) }
+        while parts.count > 1, parts.last == 0 { parts.removeLast() }
+        return parts
+    }
+
+    /// A runtime may go without asking when it is older than the newest runtime of its platform,
+    /// no installed Xcode SDK is its version, and no booted or leased simulator runs on it.
+    static func superseded(version: [Int], newest: [Int], xcodeNeeds: Set<[Int]>, active: Bool) -> Bool {
+        !active && version.lexicographicallyPrecedes(newest) && !xcodeNeeds.contains(version)
+    }
+}

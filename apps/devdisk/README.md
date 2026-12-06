@@ -1,0 +1,180 @@
+# devdisk
+
+A small macOS CLI that explains where local development ate the disk and reclaims the part
+that is safe to reclaim. It is built for coding agents as much as for people: every command
+has `--json`, removal is a dry run by default, and only paths the scanner itself found can be
+removed.
+
+## Install
+
+```sh
+brew install luff-llc/tap/devdisk
+```
+
+Or from source:
+
+```sh
+swift build -c release
+cp .build/release/devdisk ~/.local/bin/
+```
+
+Requires macOS 13 or later and a Swift 5.9+ toolchain. No dependencies.
+
+## Use
+
+```sh
+devdisk status                 # free space and pressure: ok | low | critical
+devdisk scan                   # what is using space, by category and tier
+devdisk scan --category tmp --category xcode --json
+devdisk clean --all-safe       # dry run of everything in the safe tier
+devdisk clean --all-safe --apply
+devdisk clean --need 4G --apply --json  # oldest safe findings first, enough to cover 4 GB
+devdisk clean --path /private/tmp/old-review-clone --allow-review --apply
+devdisk status --need 4G       # room for a job writing 4 GB above pressroom's floor? if not, what to clean
+devdisk where ~ --min-size 3G  # size tree that opens every folder over 3 GB, rule or no rule
+devdisk where --growth          # folders that grew since the last `where` (each scan is saved); 60 s budget by default
+devdisk hidden                 # in use on the volume minus everything readable: root-only space, Spotlight
+devdisk claim <path> --kind build   # mark what this session created; `devdisk finish --all --apply` removes it
+devdisk release <path>         # give up one claimed worktree now; its builds leave pressroom's lanes
+devdisk guide                  # conventions to paste into AGENTS.md / CLAUDE.md
+```
+
+### Freeing space when work needs it
+
+Set `cleaner = /absolute/path/to/devdisk` in `~/.pressroom/machine.conf`. When a job
+submitted with `pressroom run --disk-gb 4 -- …` waits for disk, or free space falls below
+the floor, Pressroom asks devdisk to free the shortfall. `devdisk clean --need SIZE`
+selects the oldest safe findings across categories until their measured sizes cover SIZE
+in bytes or units such as `4G`. Use `--apply` to remove them. With `--json`, the report
+includes `freedBytes` and the result for each finding.
+
+`where` and `hidden` answer "what is taking the space" when no rule knows about it. `hidden`
+walks the whole Data volume (a couple of minutes) and compares it with what APFS reports in
+use; the gap is space only root can read (Spotlight's index, system logs, other users), and it
+prints a `sudo du` command to size those folders. Walks never download iCloud-only files.
+
+Sizes are measured with `getattrlistbulk` (one system call per directory instead of one per
+file) and remembered for an hour in `~/.local/state/devdisk/sizes.json`. A remembered size is
+reused only while the folder's own modification time is unchanged; `--no-cache` re-measures
+everything. Tiers and ages are always computed fresh.
+
+## Tiers
+
+| Tier | Meaning | Removed by |
+| --- | --- | --- |
+| `safe` | Regenerable and not recently used | `clean --apply` |
+| `review` | Probably removable, needs a decision | `clean --allow-review --apply` |
+| `info` | Explains the space; not devdisk's to remove | never |
+
+## Categories
+
+| Category | What it finds |
+| --- | --- |
+| `tmp` | Your entries in `/private/tmp` and `$TMPDIR`. Safe after 3 idle days unless a process is working inside. |
+| `artifacts` | `node_modules`, Cargo `target`, SwiftPM `.build`, `.next`, `Pods`, `DerivedData` under project roots. Safe after 7 idle days. Git-ignored `build`/`dist`/`out` folders are always `review`. |
+| `worktrees` | Git worktrees of repos in the project roots. Safe only when clean, merged or pushed, and idle; removed with `git worktree remove`. |
+| `xcode` | DerivedData, superseded device-support symbols (newest per device is kept), archives, caches. |
+| `simulators` | Simulator devices and runtimes, removed through `xcrun simctl`. |
+| `caches` | npm, bun, Gradle, Cargo, CocoaPods, Homebrew, pip, Yarn, SwiftPM, `~/.cache`. |
+| `browsers` | Chrome's leftover `code_sign_clone` copies. |
+| `agents` | Codex, Claude, Gemini and Cursor transcripts and worktrees; OpenClaw scratch files, spent runtimes, rollback snapshots and idle browser profiles. Projects under `~/.openclaw/workspace/projects` are scanned like any other root. |
+| `models` | LM Studio, oMLX, Ollama and Hugging Face model stores. |
+| `containers` | Docker, OrbStack, Colima, Lima, Android emulator images. |
+
+Project roots default to whichever of `~/projects`, `~/code`, `~/Developer`, `~/src`, `~/work`,
+`~/repos`, `~/dev`, `~/git` exist. Override with `--root` or `DEVDISK_ROOTS=a:b`.
+
+## Simulators
+
+Each booted simulator runs a few hundred processes; two of them can hold most of a 64 GB
+machine. `devdisk sim` replaces "create a new simulator per task" with a small shared pool.
+
+```sh
+devdisk sim status
+UDID=$(devdisk sim acquire --owner "$SESSION_ID" --device-type "iPhone 18 Pro" --boot)  # lease id on stderr
+trap 'devdisk sim release --udid "$UDID"' EXIT
+devdisk sim renew   --lease sim-1a2b3c4d          # or --owner "$SESSION_ID" for all of yours
+devdisk sim release --lease sim-1a2b3c4d [--erase] # or --udid, or --owner [--all]
+devdisk sim reap            # dry run; add --apply
+```
+
+- `acquire` only hands out devices it created (named `devdisk-*`), so personal simulators and
+  their data are never given to an agent. It creates a new one only below `--pool-max` (3).
+- Every acquire is a lease of its own, with its own id (`sim-…`, printed on standard error and in
+  `--json`). An owner that already holds a simulator gets a different one, so two runs under one
+  owner never share a device and one's `release --erase` cannot end the other's run.
+- `release --lease` and `release --udid` end exactly one lease. `release --owner` ends the owner's
+  only lease and refuses when it holds several, unless `--all` is given. A simulator another lease
+  still holds is never shut down or erased.
+- `--boot` is refused when `--max-booted` simulators are already up (default RAM / 32 GB, or
+  `$DEVDISK_MAX_BOOTED`) or less than 20% of memory is available.
+- Exit code 3 means no capacity. The output (and `--json`) lists the leases holding simulators
+  and any booted without a lease, so a coordinator can ask the holder to release.
+- Leases last `--ttl`, or `$DEVDISK_SIM_TTL`, default 1h; `renew` extends one (`--lease`) or all of
+  an owner's (`--owner`). They live in `~/.local/state/devdisk/leases.json`.
+- A lease whose simulator shows no use for `$DEVDISK_SIM_IDLE` (default 20m) is released by `reap`,
+  and by `acquire` when the pool or the boot limit is full. Use means an app installed into the
+  simulator (a test runner included) is running in it, or `xcodebuild`, `xctest` or `simctl` on the
+  Mac names its UDID. devdisk sees use only when it runs (`status`, `acquire`, `reap`, `renew`), so a
+  short check between two runs can go unseen; renew a lease you mean to keep through a pause.
+  The released simulator stays booted and free, so the next acquire gets it warm.
+- `reap` also shuts down unleased simulators booted longer than `--idle` (2h; data is kept) and
+  deletes unbootable ones and temporary ones (name contains `temp`/`tmp`) unused for `--temp-age` (1d).
+
+## Protecting work in progress
+
+Disk claims are Pressroom leases. `devdisk claim` requires Pressroom and defaults to
+seven days. Claim the same path again with the same owner and scope to renew it.
+`devdisk finish --apply` handles the owner's unscoped claims. Use `--scope NAME` for
+one scope or `--all` for every scope. Kept paths retain their claims.
+
+A folder of reusable entries, such as a CI runner's worktrees or build caches, takes a
+cache claim: `devdisk claim DIR --kind cache --keep-days 3 --ttl 3650d`. The folder stays
+claimed; each direct child counts as used at the newer of its mtime and a `.devdisk-used`
+stamp inside it (`touch DIR/ENTRY/.devdisk-used` when reusing one). A child unused for more
+than the keep-days, not leased by a running job and, if it is a git worktree, clean with its
+commit merged or pushed (for a bare mirror, on one of its branches), is safe for
+`devdisk clean`. `finish` only drops a cache claim. Never claim copies that cannot be
+fetched again as cache.
+
+Upgrading from devdisk 0.9, in this order, once per machine:
+
+```sh
+brew upgrade luff-llc/tap/pressroom luff-llc/tap/devdisk   # pressroom 0.2.2+, devdisk 0.10.1+
+pressroom service restart                                  # the daemon onto the new version, once idle
+python3 -I scripts/convert-claims-0.10.py                  # old claims become Pressroom leases
+```
+
+The script checks the pressroom command, the running daemon and devdisk first and says what
+to do if one is too old. It keeps each claim's owner, scope and remaining time (up to
+Pressroom's ten-year limit), and can be run again: a claim replaces the same holder's lease.
+devdisk refuses a pressroom older than 0.2 and names the copies it passed over.
+
+A finding is never `safe` while it is in use. After every scan devdisk checks the running
+processes and demotes a finding to `review` when:
+
+- a process has its working directory inside it, or inside the project that owns a build folder;
+- a process names it on its command line (compilers and build tools pass their output paths);
+- it is a shared cache and a tool that reads it is running (`~/.cargo/registry` with `cargo` or
+  `rustc`, the SwiftPM and Xcode caches with `xcodebuild` or `swift-build`, and so on).
+
+Shared download caches are also `review` until nothing has been added to them for 30 days,
+because offline builds need them and reads leave no trace.
+
+Build output is also kept out of the safe tier when a LaunchAgent runs from the same project,
+since a job on a timer is rarely running at the moment of the scan.
+
+For anything that must survive between builds, list it in `~/.config/devdisk/exclude`, one path
+or glob per line (`#` for comments, `~` for home), or pass `--exclude`. Excluded findings show
+as `info` and cannot be removed, even when named with `--path`. A finding that contains an
+excluded path is protected too.
+
+Temp folders that are git worktrees are removed with `git worktree remove`, so the repository's
+worktree list stays true and git refuses if there are uncommitted changes.
+
+## Safety
+
+- `clean` re-scans and removes only findings from that scan. A `--path` that is not a finding is ignored.
+- Direct deletes are refused outside the home and temp directories, and for symbolic links.
+- Worktrees and simulators are removed by `git` and `simctl`, which apply their own checks.
+- Every removal is appended to `~/Library/Logs/devdisk.log`.
