@@ -159,11 +159,15 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
         if let Some(note) = &choice.note {
             eprintln!("pressroom: {note}");
         }
+        // The work tree it builds from, so the daemon can trim the slot while it runs
+        // without touching that tree's builds (rule 42).
+        let tree = lease::normalise(&lane::work_tree(&cwd), Path::new("/"));
         request.push((
             "lane",
             obj(vec![
                 ("repo", s(&choice.repo)),
                 ("toolchain", s(&choice.toolchain)),
+                ("tree", s(tree.to_string_lossy())),
             ]),
         ));
     }
@@ -412,11 +416,6 @@ fn gb(bytes: u64) -> f64 {
     (bytes as f64 / GB as f64 * 10.0).round() / 10.0
 }
 
-/// The last measured size of a slot, else its size now.
-fn slot_size(slot: &Path) -> u64 {
-    prune::read_size(slot).unwrap_or_else(|| prune::size_on_disk(slot))
-}
-
 /// Rule 35: a job given a slot of a lane over its budget prunes that slot first. Returns
 /// the one line to tell the job, if anything was done or could not be.
 fn prune_for_job(slot: &Path, budget: u64, tree: &Path) -> Option<String> {
@@ -428,7 +427,7 @@ fn prune_for_job(slot: &Path, budget: u64, tree: &Path) -> Option<String> {
         .into_iter()
         .filter(|p| p != slot)
         .map(|p| prune::Slot {
-            bytes: slot_size(&p),
+            bytes: prune::known_size(&p),
             path: p,
             ..prune::Slot::default()
         })
@@ -517,7 +516,7 @@ pub fn prune(
     let budget = budget_gb
         .map(|g| (g * GB as f64) as u64)
         .or(config.lane_budget);
-    prune_with(layout, only, given_up, budget, apply, as_json, false, false, holder, &|request| {
+    prune_with(layout, only, given_up, budget, apply, as_json, false, false, false, holder, &|request| {
         ask(layout, request)
     });
     0
@@ -526,7 +525,8 @@ pub fn prune(
 /// Prune lane slots (rules 33 and 34), asking for each slot's `prune` lease through
 /// `ask_daemon`: over the socket from the command line, directly inside the daemon.
 /// Returns the bytes freed (or that would be). `quiet` prints nothing; `short` takes older
-/// builds whatever the budget (rule 40).
+/// builds whatever the budget (rule 40); `inside` also trims slots jobs hold, sparing the
+/// builds of the work tree each job builds from (rule 42).
 #[allow(clippy::too_many_arguments)]
 pub fn prune_with(
     layout: &Layout,
@@ -537,6 +537,7 @@ pub fn prune_with(
     as_json: bool,
     quiet: bool,
     short: bool,
+    inside: bool,
     holder: &str,
     ask_daemon: &dyn Fn(&Value) -> Result<Value, String>,
 ) -> u64 {
@@ -564,15 +565,23 @@ pub fn prune_with(
                 .find(|l| l.covers(&normal))
                 .map(|l| format!("{} ({})", l.holder, l.kind));
             let mut hold = None;
+            // Set when the slot is held by a running job: its work tree, and when it started.
+            let mut job: Option<(PathBuf, u64)> = None;
             if apply {
                 let request = obj(vec![
                     ("op", s("prune-begin")),
                     ("holder", s(holder)),
                     ("pid", n(std::process::id())),
                     ("paths", strs(&[normal.to_string_lossy().to_string()])),
+                    ("inside", Value::Bool(inside)),
                 ]);
                 match ask_daemon(&request) {
-                    Ok(reply) => hold = reply.str("id").map(str::to_string),
+                    Ok(reply) => {
+                        hold = reply.str("id").map(str::to_string);
+                        job = reply.get("inside").and_then(|i| {
+                            Some((PathBuf::from(i.str("tree")?), i.u64("since")?))
+                        });
+                    }
                     Err(why) => {
                         if !as_json && !quiet {
                             println!("{}  skipped: {why}", slot_name(path));
@@ -582,7 +591,18 @@ pub fn prune_with(
                 }
             }
             // The slot being pruned is read in full; the others only by size.
-            let own = prune::scan(path, &prune::read_known(path));
+            let scanned = prune::scan(path, &prune::read_known(path));
+            let mut own = scanned.clone();
+            if let Some((tree, since)) = &job {
+                // Rule 42: inside a running job's slot only builds of other work trees can
+                // go, and nothing written since the job started. Unread origins stay.
+                own.sets.retain(|set| {
+                    set.origin
+                        .as_deref()
+                        .is_some_and(|o| !prune::related(o, tree))
+                        && set.newest < *since
+                });
+            }
             let mut all = vec![own];
             all.extend(
                 paths
@@ -590,7 +610,7 @@ pub fn prune_with(
                     .enumerate()
                     .filter(|(i, _)| *i != k)
                     .map(|(_, p)| prune::Slot {
-                        bytes: after.get(p).copied().unwrap_or_else(|| slot_size(p)),
+                        bytes: after.get(p).copied().unwrap_or_else(|| prune::known_size(p)),
                         path: p.clone(),
                         ..prune::Slot::default()
                     }),
@@ -599,12 +619,18 @@ pub fn prune_with(
             prunable[0] = true;
             let ask_plan = prune::Ask {
                 budget: Some(lane_budget),
-                protect: None,
+                protect: job.as_ref().map(|(tree, _)| tree.as_path()),
                 given_up,
                 gone: &prune::is_gone,
                 short,
             };
-            let picks = prune::plan(&all, &prunable, &ask_plan);
+            // A free slot of a lane that copies another goes whole (rule 31).
+            let whole = duplicate && job.is_none() && !(held_by.is_some() && !apply);
+            let picks = if whole && all[0].bytes > 0 {
+                vec![prune::Pick { slot: 0, set: prune::whole(&all[0]), why: prune::Why::Copy }]
+            } else {
+                prune::plan(&all, &prunable, &ask_plan)
+            };
             let mut freed = 0;
             let mut failed = None;
             if let Some(id) = &hold {
@@ -622,14 +648,20 @@ pub fn prune_with(
                         }
                     }
                 }
-                let kept: Vec<prune::Set> = all[0]
-                    .sets
-                    .iter()
-                    .filter(|s| !removed.contains(&s.name))
-                    .cloned()
-                    .collect();
-                prune::write_known(path, &kept);
-                prune::write_size(path, all[0].bytes.saturating_sub(freed));
+                if whole && failed.is_none() && !picks.is_empty() {
+                    // Its records went with it; an empty slot folder and lane go too.
+                    let _ = std::fs::remove_dir(path);
+                    let _ = std::fs::remove_dir(&folder.path);
+                } else {
+                    let kept: Vec<prune::Set> = scanned
+                        .sets
+                        .iter()
+                        .filter(|s| !removed.contains(&s.name))
+                        .cloned()
+                        .collect();
+                    prune::write_known(path, &kept);
+                    prune::write_size(path, scanned.bytes.saturating_sub(freed));
+                }
                 let _ = ask_daemon(&obj(vec![("op", s("prune-end")), ("id", s(id))]));
             } else {
                 freed = picks.iter().map(|p| p.set.bytes).sum();

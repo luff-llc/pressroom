@@ -70,6 +70,8 @@ pub enum Why {
     Older,
     /// The lane is over its budget and its origin was used least recently.
     Unused,
+    /// The whole slot of a lane that copies another (rule 31).
+    Copy,
 }
 
 impl Why {
@@ -78,6 +80,7 @@ impl Why {
             Why::Gone => "gone",
             Why::Older => "older",
             Why::Unused => "unused",
+            Why::Copy => "copy",
         }
     }
 }
@@ -124,7 +127,7 @@ pub fn is_gone(path: &Path) -> bool {
         })
 }
 
-fn related(a: &Path, b: &Path) -> bool {
+pub fn related(a: &Path, b: &Path) -> bool {
     lease::within(a, b) || lease::within(b, a)
 }
 
@@ -580,7 +583,19 @@ pub fn write_known(slot: &Path, sets: &[Set]) {
     write_atomic(&slot.join(ORIGINS), &json::write(&obj(fields)));
 }
 
+/// Write one of pressroom's records in a slot so that the slot itself does not look
+/// changed: an unchanged record is left alone, and one that exists is rewritten in place,
+/// because renaming over it would change the slot folder's time, which removal reads as
+/// use (rule 3). A reader that meets a half-written record reads none and measures again.
 fn write_atomic(path: &Path, text: &str) {
+    match fs::read_to_string(path) {
+        Ok(was) if was == text => return,
+        Ok(_) => {
+            let _ = fs::write(path, text);
+            return;
+        }
+        Err(_) => {}
+    }
     let tmp = path.with_extension("tmp");
     if fs::write(&tmp, text).is_ok() {
         let _ = fs::rename(&tmp, path);
@@ -765,6 +780,25 @@ pub fn write_size(slot: &Path, bytes: u64) {
     write_atomic(&slot.join(SIZE), &bytes.to_string());
 }
 
+/// The last measured size of a slot, else its size now.
+pub fn known_size(slot: &Path) -> u64 {
+    read_size(slot).unwrap_or_else(|| size_on_disk(slot))
+}
+
+/// Everything in a slot as one set: a slot of a lane that copies another goes whole
+/// (rule 31), its records with it.
+pub fn whole(slot: &Slot) -> Set {
+    Set {
+        kind: Kind::Unit,
+        name: "(the whole slot)".into(),
+        key: String::new(),
+        origin: None,
+        paths: names(&slot.path).into_iter().map(|(_, p)| p).collect(),
+        bytes: slot.bytes,
+        newest: 0,
+    }
+}
+
 /// A slot known only by its last measured size: another job's, read for the budget.
 #[cfg(test)]
 pub fn sized(slot: &Path) -> Slot {
@@ -789,6 +823,24 @@ pub fn slots(lane: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeping_records_does_not_make_a_slot_look_changed() {
+        let slot = temp("records");
+        write_size(&slot, 1);
+        let old = std::process::Command::new("touch")
+            .args(["-t", "202001010000"])
+            .arg(&slot)
+            .status()
+            .unwrap();
+        assert!(old.success());
+        let time = || fs::metadata(&slot).unwrap().modified().unwrap();
+        let before = time();
+        write_size(&slot, 1);
+        write_size(&slot, 2);
+        assert_eq!(time(), before);
+        assert_eq!(read_size(&slot), Some(2));
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("pr-prune-{}-{name}", std::process::id()));

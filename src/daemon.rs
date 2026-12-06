@@ -38,6 +38,8 @@ struct Job {
     threads: u32,
     memory: u64,
     lane: Option<PathBuf>,
+    /// The work tree it builds from, when it named one (rule 42).
+    tree: Option<PathBuf>,
     pid: Option<u32>,
     started: u64,
     lease_ids: Vec<String>,
@@ -187,6 +189,7 @@ impl Shared {
                 budget,
                 true,
                 false,
+                true,
                 true,
                 true,
                 "pressroom:disk",
@@ -655,11 +658,20 @@ fn run(
             }
             _ => return Err("diskGb must be a number, 0 or more".into()),
         };
+        let mut tree = None;
         let lane = match request.get("lane") {
             None | Some(Value::Null) => None,
             Some(lane @ Value::Obj(_)) => {
                 // One toolchain, one lane, however it is spelled (rule 29).
                 let toolchain = part(lane, "toolchain", crate::lane::NO_TOOLCHAIN)?;
+                // The work tree it builds from (rule 42); unknown keeps the slot whole.
+                tree = match lane.get("tree") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Str(t)) if t.starts_with('/') && t.len() <= 4096 => {
+                        Some(PathBuf::from(t))
+                    }
+                    _ => return Err("lane tree must be an absolute path".into()),
+                };
                 Some((
                     part(lane, "repo", "")?,
                     crate::lane::canonical_toolchain(&toolchain),
@@ -691,7 +703,7 @@ fn run(
             _ => return Err("within must name a job".into()),
         };
         Ok((
-            holder, label, class, threads, memory, disk, lane, leased, kind, device, within,
+            holder, label, class, threads, memory, disk, (lane, tree), leased, kind, device, within,
         ))
     })();
     let deny = |stream: &mut UnixStream, holder: &str, reason: String| {
@@ -702,7 +714,7 @@ fn run(
         ]);
         refuse(stream, reason)
     };
-    let (holder, label, class, threads, memory, disk, lane, leased, lease_kind, device, within) =
+    let (holder, label, class, threads, memory, disk, (lane, tree), leased, lease_kind, device, within) =
         match parsed {
             Ok(parsed) => parsed,
             Err(reason) => return deny(stream, request.str("holder").unwrap_or("unknown"), reason),
@@ -830,6 +842,13 @@ fn run(
                 };
             }
         }
+        if let (Decision::Admit { .. }, Some(base)) = (&decision, &lane_base) {
+            if let Some(SlotFor::Trimming(slot)) = slot_for(&state, &live, base) {
+                decision = Decision::Wait {
+                    reason: format!("lane slot {} is being trimmed to its budget", slot.display()),
+                };
+            }
+        }
         if outer.is_none() && matches!(decision, Decision::Admit { .. }) {
             if let Some(reason) = shared.disk_wait(&mut state, seq, disk) {
                 decision = Decision::Wait { reason };
@@ -848,7 +867,7 @@ fn run(
                     class,
                     threads,
                     memory,
-                    &lane_base,
+                    (&lane_base, &tree),
                     &leased,
                     &lease_kind,
                     pid,
@@ -998,10 +1017,19 @@ fn run(
             continue_job(job);
         }
     }
+    // Rule 41: a slot that comes free in a lane over its budget is held for trimming before
+    // the job's own lease on it goes, so no one is given it untrimmed.
+    let trim = ended
+        .as_ref()
+        .and_then(|j| j.lane.clone())
+        .and_then(|slot| shared.hold_for_trim(&slot));
     for id in &lease_ids {
         shared.store.remove(id);
     }
     shared.changed.notify_all();
+    if let Some((slot, id)) = trim {
+        shared.trim(slot, id);
+    }
     let missing = outcome.strings("missing");
     let mut fields = vec![
         ("event", s("ended")),
@@ -1114,7 +1142,7 @@ fn start(
     class: Class,
     threads: u32,
     memory: u64,
-    lane_base: &Option<PathBuf>,
+    (lane_base, tree): (&Option<PathBuf>, &Option<PathBuf>),
     leased: &[PathBuf],
     lease_kind: &str,
     pid: Option<u32>,
@@ -1139,20 +1167,13 @@ fn start(
         Ok(())
     };
 
-    // One lane per running build: the lowest-numbered lane for this repository and
-    // toolchain that no running job holds and nobody is removing.
+    // One lane slot per running build (rule 41).
     let mut lane_path = None;
     if let Some(base) = lane_base {
-        let free = (0..4096u32)
-            .map(|i| base.join(i.to_string()))
-            .find(|candidate| {
-                !state
-                    .running
-                    .iter()
-                    .any(|j| j.lane.as_ref() == Some(candidate))
-                    && !live.iter().any(|l| l.covers(candidate))
-            });
-        let path = free.ok_or("no free lane")?;
+        let path = match slot_for(state, live, base) {
+            Some(SlotFor::Free(path)) => path,
+            _ => return Err("no free lane".into()),
+        };
         fs::create_dir_all(&path).map_err(|e| format!("cannot create lane {path:?}: {e}"))?;
         // Normalise after creating, so the lease names the real path.
         let path = lease::normalise(&path, Path::new("/"));
@@ -1183,6 +1204,7 @@ fn start(
         threads,
         memory,
         lane: lane_path.clone(),
+        tree: tree.clone(),
         pid,
         started: at,
         lease_ids: lease_ids.clone(),
@@ -1343,10 +1365,21 @@ fn prune_begin(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
     if let Some(file) = unreadable.first() {
         return Err(format!("lease file {file} cannot be read"));
     }
+    // Rule 42: a slot a job holds is trimmed only around that job's own work tree.
+    let mut inside = None;
     if let Some(job) = state.running.iter().find(|j| j.lane.as_ref() == Some(path)) {
-        return Err(format!("in use by {} ({})", job.holder, job.label));
+        let asked = matches!(request.get("inside"), Some(Value::Bool(true)));
+        match (&job.tree, asked) {
+            (Some(tree), true) => inside = Some((tree.clone(), job.started, job.lease_ids.clone())),
+            _ => return Err(format!("in use by {} ({})", job.holder, job.label)),
+        }
     }
-    if let Some(lease) = shared.store.blockers(path, at, None).first() {
+    let others = shared
+        .store
+        .blockers(path, at, None)
+        .into_iter()
+        .find(|l| !inside.as_ref().is_some_and(|(_, _, ids)| ids.contains(&l.id)));
+    if let Some(lease) = others {
         return Err(format!("held by {} ({})", lease.holder, lease.kind));
     }
     state.seq += 1;
@@ -1361,11 +1394,131 @@ fn prune_begin(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
         expires: at + ttl,
         pid: pid_of(request),
     })?;
-    Ok(obj(vec![
+    let mut reply = vec![
         ("ok", Value::Bool(true)),
         ("id", s(id)),
         ("expires", n64(at + ttl)),
-    ]))
+    ];
+    if let Some((tree, since, _)) = inside {
+        reply.push((
+            "inside",
+            obj(vec![("tree", s(tree.to_string_lossy())), ("since", n64(since))]),
+        ));
+    }
+    Ok(obj(reply))
+}
+
+/// Which slot of a lane a job gets (rule 41).
+enum SlotFor {
+    /// The lowest-numbered slot that exists, no job holds and no lease covers.
+    Free(PathBuf),
+    /// None is free, but this one is being trimmed: wait for it rather than start a
+    /// new slot from nothing.
+    Trimming(PathBuf),
+}
+
+fn slot_for(state: &State, live: &[Lease], base: &Path) -> Option<SlotFor> {
+    let held = |slot: &PathBuf| state.running.iter().any(|j| j.lane.as_ref() == Some(slot));
+    let existing = crate::prune::slots(base);
+    if let Some(free) = existing
+        .iter()
+        .find(|slot| !held(slot) && !live.iter().any(|l| l.covers(slot)))
+    {
+        return Some(SlotFor::Free(free.clone()));
+    }
+    if let Some(trimming) = existing.iter().find(|slot| {
+        !held(slot) && live.iter().any(|l| l.kind == "prune" && l.covers(slot))
+    }) {
+        return Some(SlotFor::Trimming(trimming.clone()));
+    }
+    // Every slot is in use: a new one, the lowest number free.
+    (0..4096u32)
+        .map(|i| base.join(i.to_string()))
+        .find(|slot| !slot.exists() && !held(slot) && !live.iter().any(|l| l.covers(slot)))
+        .map(SlotFor::Free)
+}
+
+impl Shared {
+    /// Rule 41: hold a slot that has just come free for trimming, if its lane is over its
+    /// budget. Called before the job's own lease on it is removed.
+    fn hold_for_trim(&self, slot: &Path) -> Option<(PathBuf, String)> {
+        let lane = slot.parent()?;
+        let configured = self.lock().config.lane_budget;
+        let copies = crate::lane::duplicates(&crate::lane::folders(&self.layout.lanes()));
+        let budget = crate::lane::budget(
+            configured,
+            lane,
+            machine::disk_total(&self.layout.home),
+            crate::lane::is_copy(&copies, lane),
+        );
+        let total: u64 = crate::prune::slots(lane)
+            .iter()
+            .map(|s| crate::prune::known_size(s))
+            .sum();
+        if total <= budget {
+            return None;
+        }
+        let mut state = self.lock();
+        let at = now();
+        state.seq += 1;
+        let id = format!("p-{at}-{}", state.seq);
+        self.store
+            .put(&Lease {
+                id: id.clone(),
+                holder: "pressroom:trim".into(),
+                kind: "prune".into(),
+                mode: "in-use".into(),
+                paths: vec![slot.to_string_lossy().to_string()],
+                created: at,
+                expires: at + 3600,
+                pid: Some(std::process::id()),
+            })
+            .ok()?;
+        Some((slot.to_path_buf(), id))
+    }
+
+    /// Trim the lane of a slot held by `hold_for_trim`: that slot first, then the lane's
+    /// other free slots, then around the work trees of jobs holding the rest (rule 42).
+    fn trim(self: &Arc<Self>, slot: PathBuf, id: String) {
+        let shared = self.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let lane = slot.parent().map(|l| l.to_path_buf()).unwrap_or_default();
+            let name = format!(
+                "{}/{}",
+                lane.parent().and_then(|r| r.file_name()).unwrap_or_default().to_string_lossy(),
+                lane.file_name().unwrap_or_default().to_string_lossy()
+            );
+            let budget = shared.lock().config.lane_budget;
+            let mine = slot.to_string_lossy().to_string();
+            let freed = crate::client::prune_with(
+                &shared.layout,
+                Some(&name),
+                &[],
+                budget,
+                true,
+                false,
+                true,
+                false,
+                true,
+                "pressroom:trim",
+                &|request| match request.str("op") {
+                    Some("prune-begin") if request.strings("paths") == [mine.clone()] => {
+                        Ok(obj(vec![("ok", Value::Bool(true)), ("id", s(&id))]))
+                    }
+                    Some("prune-begin") => prune_begin(&shared, request),
+                    _ => release(&shared, request),
+                },
+            );
+            let _ = release(&shared, &obj(vec![("id", s(&id))]));
+            shared.event(vec![
+                ("event", s("lane_trimmed")),
+                ("lane", s(&name)),
+                ("freedBytes", n64(freed)),
+                ("secs", n64(started.elapsed().as_secs())),
+            ]);
+        });
+    }
 }
 
 /// The person says "I need the whole machine" (`hold`), "take it all, I am away" (`give`),

@@ -265,7 +265,10 @@ each, and for each version of it, long after the worktree is gone.
     output names them with the workspace in front. A set built from a registry or git
     dependency, or whose origin cannot be read, or whose origin would be fewer than three
     folders deep, has none, and is never pruned. Each `run` given a lane records in the
-    slot's `pressroom-uses.json` the work tree it ran in and when.
+    slot's `pressroom-uses.json` the work tree it ran in and when. Pressroom's records in a
+    slot (`pressroom-uses.json`, `pressroom-origins.json`, `pressroom-size`) are left alone
+    when unchanged and rewritten in place, so keeping them never makes the slot look
+    recently changed (rule 16).
 33. **What pruning removes,** from a slot it holds (rule 34), whole sets only:
     - every set whose origin no longer exists ("no such file"; any other error keeps it,
       and so does an origin no folder of which, below the top level, exists: that is a
@@ -280,13 +283,15 @@ each, and for each version of it, long after the worktree is gone.
     Every lane has a budget: `lane_budget_gb`, else the default (15 GB a slot, at most a
     tenth of the disk). A lane that is the same repository's under another spelling of
     its toolchain, or `default` beside a named Rust toolchain (rule 31), has a budget of
-    zero, so everything in it with an origin goes; a lane named for a task keeps its own. The slot itself, and sets with no
-    origin, stay.
+    zero, and a free slot of it goes whole, records and all, then the slot folder, then
+    the lane folder if it is empty: a copy has nothing a named lane does not rebuild. A
+    lane named for a task keeps its own budget. Otherwise the slot itself, and sets with
+    no origin, stay.
 34. **A slot is pruned only while held**: by the job it was given, before its command
     starts (rule 35), or by `pressroom prune --apply`, which asks the daemon for a `prune`
     lease on one free slot at a time (`prune-begin`, under the lock admission gives slots
-    out under) and skips a slot a job or lease holds. A slot with a `prune` lease is not
-    given out (rule 8); the next is. Before removing each path the tool checks its lease
+    out under) and skips a slot a job or lease holds, or by the daemon itself (rules 40 to
+    42). A slot with a `prune` lease is not given out (rule 41). Before removing each path the tool checks its lease
     still stands, and stops if not. The grace time (rule 16) does not apply inside a
     lane: only build output goes, which the next build makes again.
 35. **The budget at admission.** The daemon says what the lane's budget is when it
@@ -303,7 +308,8 @@ each, and for each version of it, long after the worktree is gone.
 it reads only, and needs no daemon, unless `--apply`. `--budget-gb` stands in for
 `lane_budget_gb`, to see what a budget would do. With `--json`, `[{"slot","lane","sizeGb",
 "heldBy","noOriginGb","wouldFreeGb" or "freedGb","error","picks":[{"why","origin","gb",
-"sets"}]}]`, `why` being `gone`, `older` or `unused`.
+"sets"}]}]`, `why` being `gone`, `older`, `unused` or `copy` (a whole slot of a lane
+that copies another).
 
 **Disk admission and cleanup.**
 
@@ -328,7 +334,26 @@ it reads only, and needs no daemon, unless `--apply`. `--budget-gb` stands in fo
     skipping a slot a job or lease holds. Disk being short, older builds go whatever the
     budget; whole worktrees' builds go only over the lane's budget (rule 33). It records
     `lanes_pruned` with `needBytes`, `freedBytes` and `secs`, then runs the cleaner for
-    what is still short, if anything. This happens with no cleaner configured too.
+    what is still short, if anything. This happens with no cleaner configured too. Slots
+    that jobs hold are trimmed around their work trees (rule 42).
+41. **Trim on release.** When a job with a lane ends and the lane's slots together hold
+    more than its budget (each at its last measured size), the daemon puts a `prune`
+    lease (holder `pressroom:trim`) on the job's slot before the job's own lease on it
+    goes, so no one is given it untrimmed. It then prunes that slot by rule 33, the
+    lane's other free slots, and the slots jobs hold by rule 42, outside the admission
+    lock, and records `lane_trimmed` with `lane`, `freedBytes` and `secs`. A job is
+    given the lowest-numbered slot of its lane that exists and that no job holds and no
+    lease covers; if there is none, but a slot is being pruned, it waits for that slot
+    ("lane slot … is being trimmed to its budget") rather than start a new one from
+    nothing; only when every slot is in use does it get a new one.
+42. **Trimming inside a held slot.** `run` names the work tree it builds from in its
+    lane request (`lane.tree`). The daemon's own prunes (rules 40 and 41) may take a
+    `prune` lease on a slot a job holds, beside the job's lease, when that job named its
+    work tree; the reply says the tree and when the job started. In that slot only sets
+    whose origin is known and is neither inside nor around the job's work tree go, and
+    none changed since the job started; sets with no origin stay. `pressroom prune` from
+    the command line never does this. When the job ends, its slot is not given out while
+    the lease stands.
 
 ## Lease file
 
