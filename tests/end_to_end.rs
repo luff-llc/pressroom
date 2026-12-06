@@ -2122,7 +2122,10 @@ fn disk_admission_keeps_the_floor_without_reserving_running_jobs_space() {
     for part in ["waiting", "25.0 GB free", "floor is 20.0 GB", "needs 6.0 GB"] {
         assert!(wait.contains(part), "{wait}");
     }
-    assert!(m.status().contains("\"cleaner\":null"));
+    // With no cleaner, only the lane prune runs (rule 40), and ends.
+    m.wait_for("the lane prune ended", |s| s.contains("\"cleaner\":null"));
+    assert!(fs::read_to_string(m.home.join("events.log")).unwrap().contains("\"lanes_pruned\""));
+    assert!(!fs::read_to_string(m.home.join("events.log")).unwrap().contains("\"cleaner_ran\""));
     drop(first);
     // Two running jobs may both count the same five GB.
     let mut jobs = Vec::new();
@@ -2196,4 +2199,28 @@ printf '{"freedBytes":1048576,"results":[]}\n'
     m.wait_for("floor reached again", |s| s.contains("\"diskFreeGb\":20,"));
     set_free(19);
     m.wait_for("another cleanup after a new crossing", |_| count() == 3);
+}
+
+#[test]
+fn short_of_disk_the_daemon_prunes_free_lane_slots_before_the_cleaner() {
+    let m = disk_machine("prune-first", 25, Some(r#"#!/bin/sh
+printf '%s\n' "$@" > "$PRESSROOM_HOME/cleaner-args"
+printf '{"freedBytes":0,"results":[]}\n'
+"#));
+    let slot = m.home.join("lanes/forme/default/0");
+    let (gone, here) = (m.home.join("wt/gone"), m.home.join("wt/here"));
+    fs::create_dir_all(&here).unwrap();
+    cargo_unit(&slot, &gone, "00000000000000a1");
+    cargo_unit(&slot, &here, "00000000000000b1");
+    let job = raw(&m, r#"{"op":"run","label":"needs-room","diskGb":6,"memoryGb":0}"#);
+    m.wait_for("the cleaner ran after the prune", |_| {
+        fs::read_to_string(m.home.join("events.log")).unwrap_or_default().contains("\"cleaner_ran\"")
+    });
+    assert!(!slot.join("target/debug/deps/libforme-00000000000000a1.rlib").exists());
+    assert!(slot.join("target/debug/deps/libforme-00000000000000b1.rlib").exists());
+    let events = fs::read_to_string(m.home.join("events.log")).unwrap();
+    let (pruned, cleaned) = (events.find("\"lanes_pruned\""), events.find("\"cleaner_ran\""));
+    assert!(pruned.is_some() && cleaned.is_some() && pruned < cleaned, "{events}");
+    assert!(text(&m.cmd(&["leases", "--json"]).stdout) == "[]", "the prune lease ended");
+    drop(job);
 }

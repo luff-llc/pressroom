@@ -447,6 +447,7 @@ fn prune_for_job(slot: &Path, budget: u64, tree: &Path) -> Option<String> {
         protect: Some(tree),
         given_up: &[],
         gone: &prune::is_gone,
+        short: false,
     };
     let picks = prune::plan(&all, &prunable, &ask);
     let mut freed = 0;
@@ -515,6 +516,29 @@ pub fn prune(
     let budget = budget_gb
         .map(|g| (g * GB as f64) as u64)
         .or(config.lane_budget);
+    prune_with(layout, only, given_up, budget, apply, as_json, false, false, holder, &|request| {
+        ask(layout, request)
+    });
+    0
+}
+
+/// Prune lane slots (rules 33 and 34), asking for each slot's `prune` lease through
+/// `ask_daemon`: over the socket from the command line, directly inside the daemon.
+/// Returns the bytes freed (or that would be). `quiet` prints nothing; `short` takes older
+/// builds whatever the budget (rule 40).
+#[allow(clippy::too_many_arguments)]
+pub fn prune_with(
+    layout: &Layout,
+    only: Option<&str>,
+    given_up: &[PathBuf],
+    budget: Option<u64>,
+    apply: bool,
+    as_json: bool,
+    quiet: bool,
+    short: bool,
+    holder: &str,
+    ask_daemon: &dyn Fn(&Value) -> Result<Value, String>,
+) -> u64 {
     let store = Store::new(layout.leases());
     let live = store.live(now());
     let mut rows = Vec::new();
@@ -541,10 +565,10 @@ pub fn prune(
                     ("pid", n(std::process::id())),
                     ("paths", strs(&[normal.to_string_lossy().to_string()])),
                 ]);
-                match ask(layout, &request) {
+                match ask_daemon(&request) {
                     Ok(reply) => hold = reply.str("id").map(str::to_string),
                     Err(why) => {
-                        if !as_json {
+                        if !as_json && !quiet {
                             println!("{}  skipped: {why}", slot_name(path));
                         }
                         continue;
@@ -572,6 +596,7 @@ pub fn prune(
                 protect: None,
                 given_up,
                 gone: &prune::is_gone,
+                short,
             };
             let picks = prune::plan(&all, &prunable, &ask_plan);
             let mut freed = 0;
@@ -599,7 +624,7 @@ pub fn prune(
                     .collect();
                 prune::write_known(path, &kept);
                 prune::write_size(path, all[0].bytes.saturating_sub(freed));
-                let _ = ask(layout, &obj(vec![("op", s("prune-end")), ("id", s(id))]));
+                let _ = ask_daemon(&obj(vec![("op", s("prune-end")), ("id", s(id))]));
             } else {
                 freed = picks.iter().map(|p| p.set.bytes).sum();
             }
@@ -665,7 +690,7 @@ pub fn prune(
                         ),
                     ),
                 ]));
-            } else {
+            } else if !quiet {
                 let held = held_by
                     .as_ref()
                     .filter(|_| !apply)
@@ -699,7 +724,8 @@ pub fn prune(
             }
         }
     }
-    if as_json {
+    if quiet {
+    } else if as_json {
         println!("{}", json::write(&Value::Arr(rows)));
     } else {
         let budget = budget.map_or("no budget".to_string(), |b| {
@@ -711,7 +737,7 @@ pub fn prune(
             gb(freed_all)
         );
     }
-    0
+    freed_all
 }
 
 /// Tell the daemon how the job ended. Returns the exit code, for the early returns.
@@ -1155,6 +1181,7 @@ fn with_lease_store(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn lease_add(
     layout: &Layout,
     holder: &str,

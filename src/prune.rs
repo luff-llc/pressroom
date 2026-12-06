@@ -101,6 +101,8 @@ pub struct Ask<'a> {
     pub given_up: &'a [PathBuf],
     /// Whether a folder is gone. Only "no such file" counts; anything else keeps it.
     pub gone: &'a dyn Fn(&Path) -> bool,
+    /// Disk is short (rule 40): older builds go whatever the budget.
+    pub short: bool,
 }
 
 /// Whether an origin is gone: "no such file", and some folder above it, below the top
@@ -169,7 +171,7 @@ pub fn plan(slots: &[Slot], prunable: &[bool], ask: &Ask) -> Vec<Pick> {
             take(&mut picks, &mut taken, &mut total, si, i, Why::Gone);
         }
     }
-    if !over(total) {
+    if !over(total) && !ask.short {
         return picks;
     }
 
@@ -194,7 +196,7 @@ pub fn plan(slots: &[Slot], prunable: &[bool], ask: &Ask) -> Vec<Pick> {
         .collect();
     older.sort_by_key(|&(si, i, at)| (at, si, i));
     for (si, i, _) in older {
-        if !over(total) {
+        if !over(total) && !ask.short {
             return picks;
         }
         take(&mut picks, &mut taken, &mut total, si, i, Why::Older);
@@ -1005,6 +1007,7 @@ mod tests {
             protect,
             given_up: &[],
             gone: &is_gone,
+            short: false,
         };
         let all = vec![true; slots.len()];
         let mut out: Vec<(String, &'static str)> = plan(slots, &all, &ask)
@@ -1058,6 +1061,7 @@ mod tests {
             protect: None,
             given_up: &given,
             gone: &|_| false,
+            short: false,
         };
         assert_eq!(plan(std::slice::from_ref(&scanned), &all, &ask).len(), 2);
         // A slot that is held loses nothing.
@@ -1066,6 +1070,7 @@ mod tests {
             protect: None,
             given_up: &given,
             gone: &|_| true,
+            short: false,
         };
         assert!(plan(&[scanned], &[false], &ask).is_empty());
         let _ = fs::remove_dir_all(&slot);
@@ -1126,6 +1131,30 @@ mod tests {
                 None,
                 &[]
             ),
+            [
+                ("debug/colophon-ffi-00000000000000a1".to_string(), "older"),
+                (
+                    "debug/incremental/colophon_ffi-0aaaaaaaaaaa1".to_string(),
+                    "older"
+                ),
+            ]
+        );
+        // Disk short with no budget (rule 40): older builds go, and nothing else.
+        let short = Ask {
+            budget: None,
+            protect: None,
+            given_up: &[],
+            gone: &|_| false,
+            short: true,
+        };
+        let mut picked: Vec<(String, &'static str)> =
+            plan(std::slice::from_ref(&scanned), &[true], &short)
+                .into_iter()
+                .map(|p| (p.set.name, p.why.name()))
+                .collect();
+        picked.sort();
+        assert_eq!(
+            picked,
             [
                 ("debug/colophon-ffi-00000000000000a1".to_string(), "older"),
                 (
@@ -1202,6 +1231,7 @@ mod tests {
             protect: None,
             given_up: &[],
             gone: &|_| false,
+            short: false,
         };
         let picks = plan(&[own.clone(), other.clone()], &[true, false], &ask);
         assert!(!picks.is_empty() && picks.iter().all(|p| p.slot == 0));
