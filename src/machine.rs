@@ -487,6 +487,27 @@ pub fn disk_free(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// The size of the filesystem holding `dir`, in bytes; 0 when it cannot be read.
+pub fn disk_total(dir: &Path) -> u64 {
+    let mut probe = dir.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    output("df", &["-Pk", &probe.to_string_lossy()])
+        .and_then(|t| {
+            t.lines()
+                .nth(1)?
+                .split_whitespace()
+                .nth(1)?
+                .parse::<u64>()
+                .ok()
+        })
+        .map(|kb| kb * 1024)
+        .unwrap_or(0)
+}
+
 pub fn parse_df(text: &str) -> Option<u64> {
     let line = text.lines().nth(1)?;
     line.split_whitespace()

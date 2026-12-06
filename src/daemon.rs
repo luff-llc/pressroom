@@ -905,6 +905,12 @@ fn run(
             state.config.lane_budget,
         )
     };
+    // Every lane has a budget: `lane_budget_gb`, or the default (rule 33).
+    let lane_budget = lane_path.as_ref().and_then(|slot| slot.parent()).map(|lane| {
+        let copies = crate::lane::duplicates(&crate::lane::folders(&shared.layout.lanes()));
+        let duplicate = crate::lane::is_copy(&copies, lane);
+        crate::lane::budget(lane_budget, lane, machine::disk_total(&shared.layout.home), duplicate)
+    });
     shared.event(vec![
         ("event", s("started")),
         ("job", s(&job_id)),
