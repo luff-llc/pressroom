@@ -772,6 +772,24 @@ fn one_daemon_per_home() {
     );
 }
 
+#[test]
+fn a_live_daemon_is_never_replaced() {
+    let m = Machine::start("unreachable", WORKER);
+    let pid = fs::read_to_string(m.home.join("daemon.pid")).unwrap();
+    // The newcomer cannot reach the socket, as from inside a sandbox, and the pid file is old.
+    fs::remove_file(m.home.join("sock")).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    let newcomer = Command::new(BIN)
+        .args(["daemon", "--if-not-running"])
+        .env("PRESSROOM_HOME", &m.home)
+        .output()
+        .unwrap();
+    assert!(newcomer.status.success(), "{}", text(&newcomer.stderr));
+    assert!(text(&newcomer.stderr).contains("already running"));
+    assert_eq!(fs::read_to_string(m.home.join("daemon.pid")).unwrap(), pid, "the pid file is kept");
+    assert!(!m.home.join("sock").exists(), "the newcomer did not open a socket of its own");
+}
+
 /// A stand-in for Galley's sender: it keeps its arguments, its environment and the report it was
 /// given, and exits as told by the file `exit` beside it (0 when absent).
 fn fake_sender(dir: &Path) -> PathBuf {
