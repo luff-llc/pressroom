@@ -649,7 +649,10 @@ final class DevDiskTests: XCTestCase {
         git("config", "filter.probe.process", "sh -c 'touch \(marker)'", in: repo)
         write(wt, "a.txt", "one\n")
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: wt + "/a.txt")
-        _ = Rules.worktreeState(worktree: wt, repo: repo)
+        guard case .unsaved(let filtered) = Rules.worktreeState(worktree: wt, repo: repo) else { return XCTFail("filtered files") }
+        XCTAssertTrue(filtered.contains("filter program"), filtered)
+        XCTAssertFalse(Rules.removeWorktree(wt, repo: repo).ok)
+        XCTAssertTrue(Cleaner.trackedDeletions([CleanResult(path: wt + "/gone", bytes: 1, tier: .safe, outcome: "removed", detail: "")]).isEmpty)
         XCTAssertFalse(fm.fileExists(atPath: marker), "no filter program ran")
         try fm.removeItem(atPath: repo + "/.git/info/attributes")
         git("config", "--unset", "filter.probe.clean", in: repo)

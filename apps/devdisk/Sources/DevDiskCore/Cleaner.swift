@@ -143,10 +143,12 @@ public enum Cleaner {
             if top.status == 0 { repos.insert(top.output.trimmingCharacters(in: .whitespacesAndNewlines)) }
         }
         return repos.sorted().compactMap { repo in
-            let status = Shell.run("git", ["--no-optional-locks", "-C", repo, "status", "--porcelain"], timeout: 30).output
-            let deleted = status.split(separator: "\n").filter { $0.hasPrefix(" D") || $0.hasPrefix("D ") }
-            guard !deleted.isEmpty else { return nil }
-            let names = deleted.prefix(3).map { String($0.dropFirst(3)) }.joined(separator: ", ")
+            // `ls-files --deleted` compares the index with the files by name alone: no content
+            // check, so no filter program runs.
+            let listed = Shell.run("git", ["--no-optional-locks", "-C", repo, "ls-files", "--deleted", "-z"], timeout: 30)
+            let deleted = listed.output.split(separator: "\0").map(String.init)
+            guard listed.status == 0, !deleted.isEmpty else { return nil }
+            let names = deleted.prefix(3).joined(separator: ", ")
             return "\(repo): \(deleted.count) tracked file\(deleted.count == 1 ? "" : "s") now deleted (\(names)); restore with git restore"
         }
     }

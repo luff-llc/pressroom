@@ -179,21 +179,25 @@ enum Rules {
 
     // MARK: Linked worktrees
 
-    /// `-c` options that switch off every filter driver the repository's config names, so that
-    /// `git status` and `git worktree remove` run no program the repository chose. Nil when the
-    /// config cannot be read.
-    static func filtersOff(_ path: String) -> [String]? {
-        let listed = Shell.run("git", ["-C", path, "config", "--name-only", "--get-regexp", "^filter\\."], timeout: 10)
-        guard listed.status == 0 || (listed.status == 1 && listed.output.isEmpty) else { return nil }
-        var names: Set<String> = []
-        for line in listed.output.split(separator: "\n") {
-            let key = line.dropFirst("filter.".count)
-            guard let dot = key.lastIndex(of: ".") else { continue }
-            names.insert(String(key[..<dot]))
+    /// Why devdisk will not run `git status` in this checkout, or nil: a tracked file carries a
+    /// `filter` attribute, so status could start a program the repository chose. Reading the
+    /// attributes runs nothing. Such a worktree is kept, never assessed or removed.
+    static func usesFilters(_ path: String, timeout: TimeInterval) -> String? {
+        let files = Shell.run("git", ["-C", path, "ls-files", "-z"], timeout: timeout)
+        guard files.status == 0 else { return "a file list that failed or timed out" }
+        if files.output.isEmpty { return nil }
+        let attrs = Shell.run("git", ["-C", path, "check-attr", "-z", "--stdin", "filter"], timeout: timeout,
+                              input: Data(files.output.utf8))
+        guard attrs.status == 0 else { return "an attribute check that failed or timed out" }
+        let fields = attrs.output.split(separator: "\0", omittingEmptySubsequences: false)
+        var i = 0
+        while i + 2 < fields.count {
+            if fields[i + 2] != "unspecified" && fields[i + 2] != "unset" {
+                return "files a filter program handles (\(fields[i])), which devdisk never runs"
+            }
+            i += 3
         }
-        return names.sorted().flatMap { name in
-            ["clean", "smudge", "process"].flatMap { ["-c", "filter.\(name).\($0)="] } + ["-c", "filter.\(name).required=false"]
-        }
+        return nil
     }
 
     /// Files git has been told not to look at (assume-unchanged or skip-worktree): their edits
@@ -257,10 +261,10 @@ enum Rules {
         // Submodules have configs (and filters) of their own; git refuses to remove such a
         // worktree without --force anyway.
         if FileManager.default.fileExists(atPath: path + "/.gitmodules") { return .unsaved("submodules") }
-        guard let off = filtersOff(path) else { return .unsaved("a config that cannot be read") }
+        if let filtered = usesFilters(path, timeout: left()) { return .unsaved(filtered) }
         // `git status` reads the whole tree and is the slowest check. Untracked files are asked
         // for explicitly, whatever status.showUntrackedFiles says.
-        let status = Shell.run("git", ["--no-optional-locks"] + off + ["-C", path, "status", "--porcelain", "-z",
+        let status = Shell.run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain", "-z",
                                        "--untracked-files=all"], timeout: left())
         if status.status != 0 { return .unsaved("a status check that failed or timed out") }
         if !status.output.isEmpty { return .unsaved("uncommitted changes or untracked files") }
@@ -283,8 +287,7 @@ enum Rules {
     static func removeWorktree(_ path: String, repo: String) -> (ok: Bool, detail: String) {
         let state = worktreeState(worktree: path, repo: repo)
         if case .unsaved(let why) = state { return (false, "kept: worktree now has " + why) }
-        guard let off = filtersOff(path) else { return (false, "kept: worktree has a config that cannot be read") }
-        let argv = off + ["-C", repo, "worktree", "remove", path]
+        let argv = ["-C", repo, "worktree", "remove", path]
         let run = Shell.run("git", argv, timeout: 120)
         return run.status == 0 ? (true, state.note ?? "removed")
                                : (false, "kept: `git \(argv.joined(separator: " "))` exited \(run.status)")

@@ -136,9 +136,11 @@ A17. devdisk deletes nothing git can see, except a clean linked worktree through
      shuts down and erases under the pool's lock. A shell that ran `press disk …` counts as
      carrying devdisk's own invocation only when its command is that and nothing else.
      devdisk runs git with `core.fsmonitor` off, no hooks, no transport
-     (`protocol.allow=never`), no lazy fetch, no signature programs, and every filter driver
-     the repository's config names switched off for `git status` and `git worktree remove`;
-     it never hashes working files. Under press, devdisk runs only the `pressroom` beside it,
+     (`protocol.allow=never`), no lazy fetch and no signature programs. It never runs
+     `git status` or `git worktree remove` in a checkout where a tracked file has a `filter`
+     attribute (read with `git check-attr`, which runs nothing): such a worktree is kept. It
+     never hashes working files, and finds tracked files a clean deleted with
+     `git ls-files --deleted`, which compares by name alone. Under press, devdisk runs only the `pressroom` beside it,
      and fails rather than search when that one is missing its execute bit.
      Accepted, on Mike's word (6 December 2026: "I think you understand what's ok to delete,
      so let's have you use your best judgement for that"), as rarer than the cleanup they
