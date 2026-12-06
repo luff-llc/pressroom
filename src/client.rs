@@ -1333,3 +1333,103 @@ fn busiest() -> Vec<String> {
         .take(4)
         .collect()
 }
+
+/// Restart the daemon through the service manager, only while nothing runs or waits.
+/// launchd: `bootout` then `bootstrap` of `~/Library/LaunchAgents/works.luff.pressroom.plist`
+/// (`kickstart -k` can be refused for a re-signed binary). systemd: the user unit `pressroom`.
+pub fn service_restart(layout: &Layout, wait_minutes: f64) -> i32 {
+    const LABEL: &str = "works.luff.pressroom";
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs_f64((wait_minutes.max(0.0) * 60.0).min(7.0 * 86400.0));
+    let old_pid = loop {
+        let reply = match ask(layout, &obj(vec![("op", s("status"))])) {
+            Ok(reply) => reply,
+            // No daemon answers: nothing can be running through it.
+            Err(_) => break None,
+        };
+        let busy: Vec<String> = ["running", "waiting"]
+            .iter()
+            .flat_map(|key| reply.arr(key).iter().map(move |j| {
+                format!("{key}: {} ({})", j.str("label").unwrap_or("?"), j.str("holder").unwrap_or("?"))
+            }))
+            .collect();
+        if busy.is_empty() {
+            break std::fs::read_to_string(layout.home.join("daemon.pid"))
+                .ok()
+                .and_then(|t| t.trim().parse::<u32>().ok());
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!("pressroom: not restarted: work runs or waits. Try again later or pass --wait-minutes.");
+            for line in busy {
+                eprintln!("  {line}");
+            }
+            return 1;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    };
+    let run = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+    };
+    if cfg!(target_os = "macos") {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let plist = format!("{home}/Library/LaunchAgents/{LABEL}.plist");
+        if !Path::new(&plist).exists() {
+            eprintln!("pressroom: no LaunchAgent at {plist}; this daemon is not run by launchd as {LABEL}");
+            return 1;
+        }
+        let uid = std::fs::metadata(&home).map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(0);
+        let domain = format!("gui/{uid}");
+        // Not loaded is fine; anything else is reported by the bootstrap that follows.
+        let _ = run("launchctl", &["bootout", &format!("{domain}/{LABEL}")]);
+        if let Some(pid) = old_pid {
+            for _ in 0..100 {
+                if !lease::pid_alive(pid) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        match run("launchctl", &["bootstrap", &domain, &plist]) {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                eprintln!("pressroom: launchctl bootstrap failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("pressroom: cannot run launchctl: {e}");
+                return 1;
+            }
+        }
+    } else {
+        match run("systemctl", &["--user", "restart", "pressroom"]) {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                eprintln!("pressroom: systemctl --user restart pressroom failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("pressroom: cannot run systemctl: {e}");
+                return 1;
+            }
+        }
+    }
+    for _ in 0..200 {
+        if let Ok(reply) = ask(layout, &obj(vec![("op", s("status"))])) {
+            let pid = std::fs::read_to_string(layout.home.join("daemon.pid")).unwrap_or_default();
+            if Some(pid.trim().parse::<u32>().unwrap_or(0)) != old_pid {
+                println!(
+                    "pressroom: daemon restarted: version {}, process {}",
+                    reply.str("version").unwrap_or("?"),
+                    pid.trim()
+                );
+                return 0;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eprintln!("pressroom: the service manager started it, but no new daemon answered within 20 s");
+    1
+}

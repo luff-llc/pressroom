@@ -91,7 +91,8 @@ workstation counts its person as present.
 13. A path being removed (rule 17) cannot be leased. A job that depends on it, or whose
     lanes are inside it, waits.
 
-36. `lease add` may omit a process. Such a lease stands until its end or `lease release ID`.
+36. `lease add` may omit a process. A lease lasts the `ttlSecs` it asks for, up to 3650 days;
+    a longer one is refused in words, never shortened. Such a lease stands until its end or `lease release ID`.
     With a daemon both commands use the socket, so rules 12 and 13 apply. Without a daemon
     they work on the lease files directly, using the same atomic writes. The daemon honors
     every live lease file it reads, including those written while it was away. A job's lease
@@ -133,7 +134,10 @@ A tool that is about to remove something uses `delete-begin`.
     comes first. A restart of the daemon forgets it. Each is written to `events.log`
     (`person_says`, and `person_says_ended` when it runs out).
 
-**When the daemon is replaced.**
+**When the daemon is replaced.** `pressroom service restart` replaces it through the service
+manager (launchd's `works.luff.pressroom`, by `bootout` then `bootstrap`; or the systemd user
+unit `pressroom`), and only while nothing runs or waits; it refuses otherwise. A daemon started
+by hand or by an agent is not the machine's daemon (one per home).
 
 22. A daemon that stops forgets its line and what it admitted. Work that was waiting is
     not failed by that: its `run` looks for a daemon for up to two minutes and joins the
@@ -354,6 +358,7 @@ One object. Numbers in GB may have fractions; seconds are whole.
 | Field | |
 |---|---|
 | `protocol` | `pressroom.local/1` |
+| `version` | The daemon's own version, such as `0.2.2` |
 | `name`, `kind`, `os`, `arch` | The machine. `kind` is `workstation` or `worker` (`server` reads as `worker`). |
 | `threads`, `memoryGb` | What the machine has |
 | `offeredThreads`, `offeredMemoryGb` | What it offers now (rule 1) |

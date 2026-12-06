@@ -22,7 +22,8 @@ pub const KINDS: [&str; 9] = [
     "prune",
 ];
 /// The longest a lease without a live process may run before it must be renewed.
-pub const MAX_TTL_SECS: u64 = 30 * 24 * 3600;
+/// The longest a lease may be taken for: ten years. Longer is refused, never shortened.
+pub const MAX_TTL_SECS: u64 = 3650 * 24 * 3600;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lease {

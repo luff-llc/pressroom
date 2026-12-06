@@ -47,6 +47,11 @@ pressroom: the gatekeeper for work on this machine
       Inside a running job (PRESSROOM_JOB is set) it is part of that job and does not wait.
 
   pressroom status [--json]       what is running, what waits and why, what is leased
+  pressroom version               this program's version (status --json gives the daemon's)
+  pressroom service restart [--wait-minutes N]
+      Restart the daemon through the system's service manager (launchd label
+      works.luff.pressroom, or the systemd user unit pressroom), once nothing runs or waits.
+      Refuses while work runs or waits, unless it becomes idle within N minutes.
   pressroom lanes [--json]        every lane folder, its size, and which look like duplicates
   pressroom measure               this machine, measured now, as JSON
   pressroom prune [--lane REPO[/TOOLCHAIN]] [--origin PATH]... [--budget-gb N] [--apply] [--json]
@@ -424,6 +429,24 @@ fn main() {
             (Some("ssh"), None) => job::ssh(&layout),
             (Some("recipes"), None) => job::recipes(&layout),
             _ => usage("job probe | run | show ID | fetch ID | ssh | recipes"),
+        },
+        "version" | "--version" => {
+            println!("pressroom {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        "service" => match rest.first().map(String::as_str) {
+            Some("restart") => {
+                let (options, extra) = split(&rest[1..], &[], &["--wait-minutes"]);
+                if !extra.is_empty() {
+                    usage("service restart takes only --wait-minutes");
+                }
+                let mut wait = 0.0;
+                for (name, value) in options {
+                    wait = number(&name, &value);
+                }
+                client::service_restart(&layout, wait)
+            }
+            _ => usage("service restart [--wait-minutes N]"),
         },
         "help" | "--help" | "-h" => {
             print!("{HELP}");
