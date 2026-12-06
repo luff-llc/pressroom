@@ -196,7 +196,7 @@ enum Files {
         newest(path, depth: depth).map { max(0, Int(now.timeIntervalSince($0) / 86400)) }
     }
 
-    private static func newest(_ path: String, depth: Int) -> Date? {
+    static func newest(_ path: String, depth: Int) -> Date? {
         var newest = modified(path)
         guard depth > 0 else { return newest }
         for child in children(path).prefix(200) {

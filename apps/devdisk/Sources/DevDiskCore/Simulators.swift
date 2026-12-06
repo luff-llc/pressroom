@@ -40,6 +40,8 @@ public struct SimLimits: Sendable {
     /// Shut-down temporary simulators are deleted after this long unused.
     public var tempAge: TimeInterval = 24 * 3600
     public var tempPattern = "(?i)(^|[-_ ])(te?mp)([-_ ]|$)"
+    /// How long a boot may take to bring up SpringBoard (`$DEVDISK_SIM_BOOT_MINUTES`, default 5).
+    public var bootTimeout: TimeInterval = 300
 
     public init(memoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
                 environment: [String: String] = ProcessInfo.processInfo.environment) {
@@ -47,6 +49,7 @@ public struct SimLimits: Sendable {
             ?? max(1, Int(memoryBytes >> 30) / 32)
         leaseTTL = environment["DEVDISK_SIM_TTL"].flatMap(parseDuration).flatMap { $0 > 0 ? $0 : nil } ?? 3600
         leaseIdle = environment["DEVDISK_SIM_IDLE"].flatMap(parseDuration).flatMap { $0 > 0 ? $0 : nil } ?? 20 * 60
+        if let minutes = environment["DEVDISK_SIM_BOOT_MINUTES"].flatMap(Double.init), minutes > 0 { bootTimeout = minutes * 60 }
     }
 }
 
@@ -64,6 +67,44 @@ public struct ReapAction: Codable, Equatable, Sendable {
 /// Pure decisions, kept apart from `simctl` so they can be tested.
 public enum SimPlanner {
     public static let poolPrefix = "devdisk-"
+
+    /// Whether SpringBoard runs inside the simulator `udid`: the sign an iOS boot finished, which
+    /// `simctl bootstatus` alone does not give when the system's daemons crash-loop.
+    /// Input is the output of `ps -axo pid=,ppid=,rss=,etime=,command=`.
+    public static func springBoardRunning(udid: String, psOutput: String) -> Bool {
+        var parent: [Int: Int] = [:]
+        var root: Int?
+        var boards: [Int] = []
+        for line in psOutput.split(separator: "\n") {
+            let parts = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
+            guard parts.count == 5, let pid = Int(parts[0]), let ppid = Int(parts[1]) else { continue }
+            parent[pid] = ppid
+            let command = parts[4]
+            if command.hasPrefix("launchd_sim "), command.contains("/Devices/\(udid)/") { root = pid }
+            if command.contains("/SpringBoard.app/SpringBoard") { boards.append(pid) }
+        }
+        guard let root else { return false }
+        return boards.contains { pid in
+            var current = pid, steps = 0
+            while let up = parent[current], steps < 64 {
+                if up == root { return true }
+                current = up
+                steps += 1
+            }
+            return false
+        }
+    }
+
+    /// Boots a device, and if the boot does not finish, shuts it down, erases it and boots the
+    /// now fresh device once more. A device that fails both is shut down and erased again, so it
+    /// is never left booted half-way. True when a boot finished.
+    public static func bootWithRetry(boot: () -> Bool, reset: () -> Void) -> Bool {
+        for _ in 0..<2 {
+            if boot() { return true }
+            reset()
+        }
+        return false
+    }
 
     public enum Pick: Equatable {
         case reuse(SimDevice)
@@ -328,6 +369,22 @@ enum SimHost {
     }
 
     @discardableResult
+    /// Boots `device` and waits up to `timeout` for it to finish: `bootstatus`, and for iOS,
+    /// SpringBoard running inside it.
+    static func bootAndWait(_ device: SimDevice, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        simctl("boot", device.udid)
+        let status = Shell.run("xcrun", ["simctl", "bootstatus", device.udid, "-b"],
+                               timeout: max(10, deadline.timeIntervalSinceNow))
+        guard status.status == 0 else { return false }
+        guard device.runtime.contains("iOS") else { return true }
+        while true {
+            if SimPlanner.springBoardRunning(udid: device.udid, psOutput: processes()) { return true }
+            if Date() >= deadline { return false }
+            Thread.sleep(forTimeInterval: 3)
+        }
+    }
+
     static func simctl(_ arguments: String...) -> ShellResult {
         Shell.run("xcrun", ["simctl"] + arguments, timeout: 300)
     }

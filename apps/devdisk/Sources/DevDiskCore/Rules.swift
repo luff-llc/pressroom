@@ -468,8 +468,13 @@ enum Rules {
     static func worktrees(_ o: Options) -> [Finding] {
         var repos: [String] = []
         for root in o.roots {
-            for path in [root.path] + Files.children(root.path) where isDirectory(path + "/.git") {
-                repos.append(path)
+            for path in [root.path] + Files.children(root.path) {
+                if isDirectory(path + "/.git") {
+                    if !repos.contains(path) { repos.append(path) }
+                } else if let repo = linkedWorktreeRepository(path), !repos.contains(repo) {
+                    // A folder of worktrees whose repository lives elsewhere (a CI mirror).
+                    repos.append(repo)
+                }
             }
         }
         // OpenClaw keeps worktrees in one folder, away from the repositories they belong to.
@@ -575,6 +580,11 @@ enum Rules {
         if let data = Shell.run("xcrun", ["simctl", "list", "devices", "-j"]).output.data(using: .utf8),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let runtimes = root["devices"] as? [String: [[String: Any]]] {
+            // Folders in the device set that simctl does not know: what a deleted device left behind.
+            let known = Set(runtimes.values.flatMap { $0 }.compactMap { $0["udid"] as? String })
+            for folder in Files.children(o.home.path + "/Library/Developer/CoreSimulator/Devices") {
+                if let finding = orphanDeviceFolder(folder, known: known, now: o.now) { findings.append(finding) }
+            }
             for (runtime, devices) in runtimes {
                 let runtimeName = runtime.split(separator: ".").last.map(String.init) ?? runtime
                 for device in devices {
@@ -677,6 +687,33 @@ enum Rules {
             }
         }
         return findings
+    }
+
+    /// A device folder simctl does not list, with no device.plist and nothing but empty folders
+    /// inside, unchanged for a day: the skeleton a deleted device leaves when something recreates
+    /// its folders. CoreDevice's DeviceFS keeps asking CoreSimulator for such a device, twice a
+    /// second, for as long as the folder exists.
+    static let orphanDeviceReason = "empty folder of a deleted simulator"
+
+    static func orphanDeviceFolder(_ path: String, known: Set<String>, now: Date) -> Finding? {
+        let name = (path as NSString).lastPathComponent
+        guard UUID(uuidString: name) != nil, !known.contains(name), isDirectory(path), !Files.isSymlink(path),
+              !FileManager.default.fileExists(atPath: path + "/device.plist") else { return nil }
+        var newest = Files.modified(path) ?? now
+        guard let walker = FileManager.default.enumerator(atPath: path) else { return nil }
+        var entries = 0
+        while let relative = walker.nextObject() as? String {
+            entries += 1
+            let item = path + "/" + relative
+            // Any file, link or deep tree: not a bare skeleton.
+            guard entries <= 64, walker.level <= 6, isDirectory(item), !Files.isSymlink(item) else { return nil }
+            if let date = Files.modified(item), date > newest { newest = date }
+        }
+        let idle = now.timeIntervalSince(newest)
+        guard idle >= 86400 else { return nil }
+        return Finding(category: .simulators, path: path, ageDays: Int(idle / 86400), tier: .safe,
+                       reason: orphanDeviceReason + " (\(name)); simctl does not list it, and CoreDevice keeps polling for it",
+                       action: .delete)
     }
 
     /// iOS writes a wallpaper snapshot on every boot and appearance change and deletes none.

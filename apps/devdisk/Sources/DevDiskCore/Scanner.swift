@@ -61,7 +61,7 @@ public enum Scanner {
     public static func scan(_ o: Options) -> ScanReport {
         let started = Date()
         let rules: [(Category, (Options) -> [Finding])] = [
-            (.tmp, Rules.tmp), (.artifacts, Rules.artifacts), (.worktrees, Rules.worktrees), (.xcode, Rules.xcode),
+            (.tmp, Rules.tmp), (.artifacts, Rules.artifacts), (.worktrees, Rules.worktrees), (.worktrees, Rules.scratchRoots), (.xcode, Rules.xcode),
             (.simulators, Rules.simulators), (.caches, Rules.caches), (.caches, Rules.pressroom), (.caches, Rules.cacheClaims), (.browsers, Rules.browsers),
             (.agents, Rules.agents), (.models, Rules.models), (.containers, Rules.containers),
         ].filter { o.categories.contains($0.0) }
@@ -117,10 +117,14 @@ public enum Scanner {
         if !cut.isEmpty { unfinished.append("sizes") }
         cache?.save(now: o.now)
         var small: [String: Int64] = [:]
+        // Every child of a discovered root is listed, whatever its size, so nothing there goes unexplained.
+        let rootChildren = Set(o.scratchRoots.map(\.path))
         findings = findings.compactMap { finding in
             var finding = finding
             if finding.bytes == 0 { finding.bytes = sizes[finding.path] ?? 0 }
-            if finding.bytes < o.minBytes {
+            // A deleted simulator's empty folder weighs nothing, but CoreDevice polls for it while it exists.
+            if finding.bytes < o.minBytes, !rootChildren.contains((finding.path as NSString).deletingLastPathComponent),
+               !finding.reason.hasPrefix(Rules.orphanDeviceReason) {
                 small[finding.category.rawValue, default: 0] += finding.bytes
                 return nil
             }
