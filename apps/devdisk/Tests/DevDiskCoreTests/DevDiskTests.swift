@@ -1181,6 +1181,32 @@ final class DevDiskTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: committed), "a commit on no remote branch is unsaved work")
     }
 
+    func testALinkedWorktreeIsClaimedOnlyAsAWorktreeAndDetachedWorkIsKept() throws {
+        var o = try options([.tmp])
+        o.activity = Activity()
+        let store = try claimStore(o)
+        let repo = try make("tmp/origin-repo", file: "a.txt")
+        git("init", "-q", "-b", "main", in: repo)
+        git("add", "a.txt", in: repo)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init", in: repo)
+        let wt = base.appendingPathComponent("tmp/linked-wt").path
+        git("worktree", "add", "-q", "--detach", wt, in: repo)
+        XCTAssertThrowsError(try Claims.claim([wt], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store))
+
+        // A clone whose only commit sits on a detached HEAD, inside a scratch folder.
+        let outer = try make("tmp/scratch-detached")
+        let clone = outer + "/clone"
+        git("clone", "-q", repo, clone, in: outer)
+        git("checkout", "-q", "--detach", in: clone)
+        try "b".write(toFile: clone + "/b.txt", atomically: true, encoding: .utf8)
+        git("add", "b.txt", in: clone)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "detached", in: clone)
+        _ = try Claims.claim([outer], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store)
+        let results = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .scope(nil))
+        XCTAssertEqual(results.map(\.outcome), ["kept"], results.map(\.detail).joined(separator: "; "))
+        XCTAssertTrue(fm.fileExists(atPath: clone + "/b.txt"))
+    }
+
     func testAnOldWorktreeClaimCannotBeRenewedAsScratch() throws {
         let o = try options([.tmp])
         let store = try claimStore(o)

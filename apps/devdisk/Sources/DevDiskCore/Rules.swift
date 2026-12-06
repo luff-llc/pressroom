@@ -83,9 +83,10 @@ enum Rules {
     }
 
     /// Why a git checkout holds something unsaved, or nil when its tree is clean, nothing is
-    /// stashed, and every local branch is on a remote branch.
+    /// stashed, and HEAD and every local branch are on a remote branch.
     static func unsavedCheckout(_ path: String) -> String? {
-        let status = Shell.run("git", ["-C", path, "status", "--porcelain"], timeout: 30)
+        let status = Shell.run("git", ["-C", path, "-c", "status.showUntrackedFiles=all", "-c", "core.excludesFile=/dev/null",
+                                       "status", "--porcelain", "--untracked-files=all"], timeout: 30)
         guard status.status == 0 else { return "a git checkout whose state cannot be read" }
         if !status.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "a git checkout with uncommitted changes"
@@ -93,7 +94,8 @@ enum Rules {
         let stash = Shell.run("git", ["-C", path, "stash", "list"], timeout: 30)
         guard stash.status == 0 else { return "a git checkout whose stash cannot be read" }
         if !stash.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "a git checkout with stashed work" }
-        let ahead = Shell.run("git", ["-C", path, "rev-list", "--count", "--branches", "--not", "--remotes"], timeout: 30)
+        // HEAD too: a detached HEAD's commits are on no branch.
+        let ahead = Shell.run("git", ["-C", path, "rev-list", "--count", "HEAD", "--branches", "--not", "--remotes"], timeout: 30)
         guard ahead.status == 0 else { return "a git checkout whose commits cannot be checked" }
         return ahead.output.trimmingCharacters(in: .whitespacesAndNewlines) == "0" ? nil
             : "a git checkout with commits on no remote branch"

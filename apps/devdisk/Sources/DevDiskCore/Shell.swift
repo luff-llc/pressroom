@@ -14,10 +14,12 @@ enum Shell {
                     input: Data? = nil) -> ShellResult {
         let started = Date()
         let process = Process()
-        // A repository's own config can name programs git runs on status (core.fsmonitor) or
-        // on a commit (hooks); devdisk only reads, so neither is ever run for it.
+        // A repository's own config can name programs git runs on status (core.fsmonitor), on a
+        // commit (hooks) or to fetch a missing object in a partial clone (its transport);
+        // devdisk only reads, so none is ever run for it, and git never fetches for it.
         let arguments = (executable as NSString).lastPathComponent == "git"
-            ? ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"] + arguments : arguments
+            ? ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never"] + arguments
+            : arguments
         if executable.hasPrefix("/") {
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments
@@ -26,6 +28,10 @@ enum Shell {
             process.arguments = [executable] + arguments
         }
         if let cwd { process.currentDirectoryURL = URL(fileURLWithPath: cwd) }
+        var environment = environment
+        if (executable as NSString).lastPathComponent == "git" {
+            environment = (environment ?? ProcessInfo.processInfo.environment).merging(["GIT_NO_LAZY_FETCH": "1"]) { $1 }
+        }
         if let environment { process.environment = environment }
         let pipe = Pipe()
         process.standardOutput = pipe

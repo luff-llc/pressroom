@@ -98,6 +98,10 @@ public enum Claims {
                         return (held == .build || held == .scratch) && baseHolder(lease.holder) == baseHolder(holder)
                             && PressroomLeases.pathKey(lease.paths[0]) == key
                     }
+                    if (try? String(contentsOfFile: path + "/.git", encoding: .utf8))?.hasPrefix("gitdir:") == true {
+                        throw ClaimError("\(path) is a linked git worktree: claim it with --kind worktree, "
+                            + "which finish removes only when clean and merged or pushed.")
+                    }
                     if !renewing, let why = notFresh(path) {
                         throw ClaimError("\(why). Only what this session made in the last day can be claimed as \(kind.rawValue), "
                             + "because finish removes it whatever it holds. Claim a git worktree with --kind worktree "
@@ -179,7 +183,11 @@ public enum Claims {
                 if index.working.contains(path) { return result("kept", "a running process is working inside it") }
                 // What clean keeps for use, finish keeps too: a process naming it or working in its
                 // project, a build tool reading it, a LaunchAgent running from it or its project.
-                let asFinding = Finding(category: .artifacts, path: path, tier: .safe, reason: "", action: .delete)
+                // Build output of a project (its parent holds a .git) is kept while a process works in
+                // that project; anything else only for use of the path itself.
+                let parent = (path as NSString).deletingLastPathComponent
+                let category: Category = FileManager.default.fileExists(atPath: parent + "/.git") ? .artifacts : .tmp
+                let asFinding = Finding(category: category, path: path, tier: .safe, reason: "", action: .delete)
                 if let why = Protection.inUse(asFinding, index) ?? Protection.scheduledUse(asFinding, index, o) {
                     return result("kept", why)
                 }
