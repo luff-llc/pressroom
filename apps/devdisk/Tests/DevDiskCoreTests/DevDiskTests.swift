@@ -1162,6 +1162,25 @@ final class DevDiskTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: named), "a running process names it")
     }
 
+    func testFinishKeepsAFolderHoldingACheckoutWithUnsavedWork() throws {
+        var o = try options([.tmp])
+        o.activity = Activity()
+        let store = try claimStore(o)
+        let outer = try make("tmp/scratch-outer")
+        let nested = try make("tmp/scratch-outer/deep/clone")
+        XCTAssertEqual(Shell.run("git", ["-C", nested, "init", "-q"]).status, 0)
+        let committed = try make("tmp/scratch-committed", file: "a.txt")
+        for args in [["init", "-q"], ["add", "a.txt"],
+                     ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "one"]] {
+            XCTAssertEqual(Shell.run("git", ["-C", committed] + args).status, 0, args.joined(separator: " "))
+        }
+        _ = try Claims.claim([outer, committed], kind: .scratch, holder: "devdisk:a", ttl: 3600, store: store)
+        let results = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .scope(nil))
+        XCTAssertEqual(results.map(\.outcome), ["kept", "kept"], results.map(\.detail).joined(separator: "; "))
+        XCTAssertTrue(fm.fileExists(atPath: nested), "a nested checkout with an untracked file is unsaved work")
+        XCTAssertTrue(fm.fileExists(atPath: committed), "a commit on no remote branch is unsaved work")
+    }
+
     func testAnOldWorktreeClaimCannotBeRenewedAsScratch() throws {
         let o = try options([.tmp])
         let store = try claimStore(o)

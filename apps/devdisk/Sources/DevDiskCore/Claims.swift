@@ -177,11 +177,14 @@ public enum Claims {
                     return result("kept", "the claim ended")
                 }
                 if index.working.contains(path) { return result("kept", "a running process is working inside it") }
-                if index.named.contains(path) { return result("kept", "a running process refers to it on its command line") }
-                if index.scheduled.contains(path) { return result("kept", "a LaunchAgent runs something inside it") }
-                // A checkout claimed as build or scratch goes only when nothing in it is unsaved.
-                if kind != .worktree, FileManager.default.fileExists(atPath: path + "/.git"),
-                   let why = Rules.unsavedCheckout(path) {
+                // What clean keeps for use, finish keeps too: a process naming it or working in its
+                // project, a build tool reading it, a LaunchAgent running from it or its project.
+                let asFinding = Finding(category: .artifacts, path: path, tier: .safe, reason: "", action: .delete)
+                if let why = Protection.inUse(asFinding, index) ?? Protection.scheduledUse(asFinding, index, o) {
+                    return result("kept", why)
+                }
+                // A build or scratch folder goes only when no checkout in it holds unsaved work.
+                if kind != .worktree, let why = Rules.unsavedCheckout(within: path) {
                     return result("kept", why)
                 }
 

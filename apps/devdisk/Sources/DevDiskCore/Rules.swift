@@ -82,18 +82,46 @@ enum Rules {
         }
     }
 
-    /// Why a plain checkout (a clone, not a linked worktree) holds something unsaved, or nil
-    /// when its tree is clean and every commit is on a remote branch.
+    /// Why a git checkout holds something unsaved, or nil when its tree is clean, nothing is
+    /// stashed, and every local branch is on a remote branch.
     static func unsavedCheckout(_ path: String) -> String? {
         let status = Shell.run("git", ["-C", path, "status", "--porcelain"], timeout: 30)
         guard status.status == 0 else { return "a git checkout whose state cannot be read" }
         if !status.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "a git checkout with uncommitted changes"
         }
-        let ahead = Shell.run("git", ["-C", path, "rev-list", "--count", "HEAD", "--not", "--remotes"], timeout: 30)
+        let stash = Shell.run("git", ["-C", path, "stash", "list"], timeout: 30)
+        guard stash.status == 0 else { return "a git checkout whose stash cannot be read" }
+        if !stash.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "a git checkout with stashed work" }
+        let ahead = Shell.run("git", ["-C", path, "rev-list", "--count", "--branches", "--not", "--remotes"], timeout: 30)
         guard ahead.status == 0 else { return "a git checkout whose commits cannot be checked" }
         return ahead.output.trimmingCharacters(in: .whitespacesAndNewlines) == "0" ? nil
-            : "a git checkout with commits that are on no remote"
+            : "a git checkout with commits on no remote branch"
+    }
+
+    /// Folders a checkout is not looked for inside: regenerable output, never a place for work.
+    static let outputFolders: Set<String> = ["node_modules", "target", ".build", "DerivedData", ".next", "Pods"]
+
+    /// Why a folder, or any checkout inside it, holds unsaved work, or nil. Walks at most
+    /// `limit` folders, not following links; past that it says so, and the folder is kept.
+    static func unsavedCheckout(within root: String, limit: Int = 50_000) -> String? {
+        var stack = [root]
+        var walked = 0
+        while let dir = stack.popLast() {
+            walked += 1
+            if walked > limit { return "more than \(limit) folders inside, too many to check for git checkouts" }
+            if FileManager.default.fileExists(atPath: dir + "/.git"), let why = unsavedCheckout(dir) {
+                return dir == root ? why : "\(why) at \(dir)"
+            }
+            for child in Files.children(dir) {
+                let name = (child as NSString).lastPathComponent
+                guard name != ".git", !outputFolders.contains(name),
+                      (try? FileManager.default.attributesOfItem(atPath: child))?[.type] as? FileAttributeType == .typeDirectory
+                else { continue }
+                stack.append(child)
+            }
+        }
+        return nil
     }
 
     static func worktreeState(worktree path: String, repo: String, budget: TimeInterval = 30) -> WorktreeState {
