@@ -164,7 +164,10 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
     let path = layout.config();
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(config),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            config.cleaner = shipped_cleaner();
+            return Ok(config);
+        }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
     for (i, line) in text.lines().enumerate() {
@@ -310,7 +313,17 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
         ))
         }
     };
+    if config.cleaner.is_none() {
+        config.cleaner = shipped_cleaner();
+    }
     Ok(config)
+}
+
+/// The devdisk shipped beside this executable, if there is one (agent-v1.md rule A15).
+fn shipped_cleaner() -> Option<PathBuf> {
+    let me = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let devdisk = me.parent()?.join("devdisk");
+    devdisk.is_file().then_some(devdisk)
 }
 
 fn output(program: &str, args: &[&str]) -> Option<String> {

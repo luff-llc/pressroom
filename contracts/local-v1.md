@@ -33,7 +33,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `away_after_minutes` | `5` | Minutes without input before the person counts as away |
 | `memory_reserve_gb` | a quarter of memory | Memory never offered |
 | `disk_floor_gb` | `20` | Free disk kept below what work may write (rule 37) |
-| `cleaner` | | Absolute path to the disk cleanup program, normally devdisk (rules 38 and 39) |
+| `cleaner` | the `devdisk` beside `pressroom` | Absolute path to the disk cleanup program, normally devdisk (rules 38 and 39; agent-v1.md rule A15) |
 | `grace_hours` | `24` | A path changed more recently than this is not removable |
 | `managed` | | A further folder a cleanup tool may touch. Repeatable. |
 | `cap` | `hold` | `hold`: a running job is held to its grant by the best means here (rule 23). `stop`: held by stopping, even where a scope would work. `measure`: its use is measured and charged (rule 24), not held. |
@@ -322,7 +322,7 @@ that copies another).
     in the background outside the admission lock, and kills it after 15 minutes. `BYTES`
     is the shortfall left after the lane prune (rule 40). The daemon reads `freedBytes` from the cleaner's JSON output and
     measures free disk again. Each run records `cleaner_ran` with `needBytes`, `freedBytes`,
-    `exit` and `secs`. An unset cleaner leaves work waiting for room.
+    `exit` and `secs`. With no cleaner set and no devdisk beside `pressroom`, work waits for room.
 39. The first in line can trigger the cleaner once when disk is the only thing holding it
     back. A measurement below the floor can also trigger one run, re-armed when a measurement
     reaches the floor again. A run triggered by a job below the floor also counts for that

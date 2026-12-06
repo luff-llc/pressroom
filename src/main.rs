@@ -99,6 +99,10 @@ pressroom: the gatekeeper for work on this machine
   pressroom job recipes             the recipes this machine has, and any it cannot read
 
 Files live in $PRESSROOM_HOME, else ~/.pressroom. Limits are in machine.conf there.
+
+Agents use `press`, which offers only what they may run without asking (no `run`, `person`,
+`place` or `service`) plus devdisk's disk and simulator commands; `press help` lists it and `press
+allowlist` gives each agent harness its rule. contracts/agent-v1.md.
 ";
 
 fn usage(why: &str) -> ! {
@@ -412,6 +416,12 @@ fn main() {
                     "--id" => a.id = Some(value),
                     "--holder" => a.holder = value,
                     _ => a.dry_run = true,
+                }
+            }
+            // The id names a folder here and travels to other machines: check it before both.
+            if let Some(id) = &a.id {
+                if !recipe::valid_id(id) {
+                    usage("--id is letters, digits, - and _, at most 100");
                 }
             }
             if a.repo.is_empty() || a.kind.is_empty() {
