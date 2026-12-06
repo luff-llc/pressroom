@@ -136,7 +136,8 @@ A17. devdisk deletes nothing git can see, except a clean linked worktree through
      shuts down and erases under the pool's lock. A shell that ran `press disk …` counts as
      carrying devdisk's own invocation only when its command is that and nothing else.
      devdisk runs git with `core.fsmonitor` off, no hooks, no transport
-     (`protocol.allow=never`), no lazy fetch and no signature programs. It never runs
+     (`protocol.allow=never`), no lazy fetch, no signature programs and no `GIT_*` variable
+     from the caller. It never runs
      `git status` or `git worktree remove` in a checkout where a tracked file has a `filter`
      attribute (read with `git check-attr`, which runs nothing), or whose config names a filter
      driver `unset` or `unspecified` (which check-attr cannot tell from no filter): such a

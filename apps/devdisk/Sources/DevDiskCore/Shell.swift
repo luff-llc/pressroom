@@ -33,7 +33,10 @@ enum Shell {
         if let cwd { process.currentDirectoryURL = URL(fileURLWithPath: cwd) }
         var environment = environment
         if (executable as NSString).lastPathComponent == "git" {
-            environment = (environment ?? ProcessInfo.processInfo.environment).merging(["GIT_NO_LAZY_FETCH": "1"]) { $1 }
+            // No GIT_* override from the caller (GIT_CONFIG, GIT_DIR, GIT_CONFIG_COUNT...) changes
+            // which repository or config git reads.
+            environment = (environment ?? ProcessInfo.processInfo.environment).filter { !$0.key.hasPrefix("GIT_") }
+                .merging(["GIT_NO_LAZY_FETCH": "1"]) { $1 }
         }
         if let environment { process.environment = environment }
         let pipe = Pipe()
