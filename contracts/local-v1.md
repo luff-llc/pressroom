@@ -67,7 +67,11 @@ workstation counts its person as present.
    free if that is at least half of what it asked. It is never given more than is free.
 4. Work asking for more memory than the offer is refused, not queued.
 5. Waiting work is ordered by class (`waiting`, then `gate`, then `batch`), then by
-   arrival. Only the first in line may be admitted.
+   arrival. Only the first in line may be admitted, with one exception: work held back
+   only by disk (rule 37) may be passed by later work whose own disk need fits now, until
+   it has been passed six times or has waited twenty minutes on disk. Then it holds new
+   starts again until it fits. Its wait says how often it has been passed and when it
+   will hold the queue.
 6. Every wait has a reason in plain words, shown to the asker and in `status`. An asker
    that stays connected but stops reading for two seconds loses its place in line.
 7. With no daemon, `run` does not run the command. It exits 69.
@@ -318,18 +322,21 @@ that copies another).
     amount the work will write. It defaults to zero. Work inside an admitted job counts
     as part of that job (rule 26). A disk wait reports the free space,
     floor and amount the work needs.
-38. When configured, the daemon runs `CLEANER clean --need BYTES --apply --json` directly,
+38. When configured, the daemon runs `CLEANER clean --need BYTES --budget 300s --apply --json` directly,
     with `PRESSROOM_HOME` pointing to this daemon's home. It runs one cleaner at a time,
     in the background outside the admission lock, and kills it after 15 minutes. `BYTES`
     is the shortfall left after the lane prune (rule 40). The daemon reads `freedBytes` from the cleaner's JSON output and
     measures free disk again. Each run records `cleaner_ran` with `needBytes`, `freedBytes`,
     `exit` and `secs`. With no cleaner set and no devdisk beside `pressroom`, work waits for room.
-39. The first in line can trigger the cleaner once when disk is the only thing holding it
-    back. A measurement below the floor can also trigger one run, re-armed when a measurement
+39. Work that disk alone holds back triggers the cleaner when it first waits, then again
+    only when something may have changed: free disk moved by 1 GB either way, or a job
+    ended, and never sooner than two minutes after the last run; with no change, it looks
+    again after ten minutes. A measurement below the floor can also trigger one run, re-armed when a measurement
     reaches the floor again. A run triggered by a job below the floor also counts for that
     time below the floor.
-    A disk wait shows how much is being freed and for how long, then what was freed and how
-    much is still needed if the job still waits on disk.
+    A disk wait shows how much it needs above the floor and how much is free, how much is
+    being freed and for how long, then what was freed, how much is still needed and when
+    the next check is.
 40. Before the cleaner, the daemon prunes its own lanes, as `prune --apply` does (rules 33
     and 34): one free slot at a time, each under a `prune` lease (holder `pressroom:disk`),
     skipping a slot a job or lease holds. Disk being short, older builds go whatever the

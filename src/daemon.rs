@@ -79,7 +79,14 @@ struct Waiter {
     label: String,
     since: u64,
     reason: String,
-    cleaned: Option<u64>,
+    /// What the cleaner last found when it ran for this request (rule 39).
+    cleaned: Option<admit::Cleaned>,
+    /// How much of the disk this request will write.
+    disk: u64,
+    /// Whether disk alone held it at its last pass, and since when and how often later
+    /// work has passed it (rule 5).
+    on_disk: bool,
+    disk_hold: Option<admit::DiskHold>,
 }
 
 struct Cleaning {
@@ -93,6 +100,8 @@ struct State {
     disk_sample: Instant,
     cleaner: Option<Cleaning>,
     cleaned_below_floor: bool,
+    /// How many jobs have ended since the daemon started: an end can free disk.
+    ended: u64,
     toolchains: Vec<(String, String)>,
     os: String,
     running: Vec<Job>,
@@ -223,12 +232,18 @@ impl Shared {
                 let mut state = shared.lock();
                 state.measure_disk(free, sample);
                 state.cleaner = None;
+                let mark = admit::Cleaned {
+                    freed,
+                    at: now(),
+                    free: state.measured.disk_free,
+                    ended: state.ended,
+                };
                 if let Some(w) = state
                     .waiting
                     .iter_mut()
                     .find(|w| Some(w.request.seq) == waiter)
                 {
-                    w.cleaned = Some(freed);
+                    w.cleaned = Some(mark);
                 }
             }
             shared.changed.notify_all();
@@ -242,32 +257,55 @@ impl Shared {
         if need == 0 {
             return None;
         }
-        let cleaned = state
+        let at = now();
+        let (cleaned, hold) = state
             .waiting
             .iter()
             .find(|w| w.request.seq == seq)
-            .and_then(|w| w.cleaned);
-        if cleaned.is_none() {
+            .map_or((None, None), |w| (w.cleaned, w.disk_hold));
+        // Rule 39: once per change in free disk or ended job, at most every CLEAN_GAP.
+        let next = admit::clean_next(cleaned.as_ref(), free, state.ended, at);
+        if next.is_ok() {
             self.start_cleaner(state, need, Some(seq));
         }
         let mut reason = format!(
-            "disk has {} free, the floor is {}, and this work needs {}",
-            admit::bytes(free),
+            "needs {} above the {} floor, {} free",
+            admit::bytes(disk),
             admit::bytes(floor),
-            admit::bytes(disk)
+            admit::bytes(free)
         );
         if let Some(running) = &state.cleaner {
             reason.push_str(&format!(
-                ", freeing {} with devdisk, for {} s",
+                "; freeing {} with devdisk, for {} s",
                 admit::bytes(running.need),
                 running.started.elapsed().as_secs()
             ));
-        } else if let Some(freed) = cleaned {
+        } else if let Some(last) = cleaned {
             reason.push_str(&format!(
-                ", devdisk freed {}, {} still needed",
-                admit::bytes(freed),
-                admit::bytes(need)
+                "; devdisk freed {}, {} still needed ({} ago)",
+                admit::bytes(last.freed),
+                admit::bytes(need),
+                ago(at.saturating_sub(last.at))
             ));
+            if let Err(next) = next {
+                reason.push_str(&format!(
+                    "; next check in {} (sooner after a job ends or free disk moves by 1 GB)",
+                    ago(next.saturating_sub(at))
+                ));
+            }
+        }
+        if let Some(hold) = hold.filter(|h| h.passed > 0 || !h.may_be_passed(at)) {
+            if hold.may_be_passed(at) {
+                reason.push_str(&format!(
+                    "; {} later job{} started past it, it holds the queue after {} more or in {}",
+                    hold.passed,
+                    if hold.passed == 1 { "" } else { "s" },
+                    admit::PASS_LIMIT - hold.passed,
+                    ago((hold.since + admit::PASS_SECS).saturating_sub(at))
+                ));
+            } else {
+                reason.push_str("; it now holds the queue until it fits");
+            }
         }
         Some(reason)
     }
@@ -337,6 +375,7 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
             disk_sample: Instant::now(),
             cleaner: None,
             cleaned_below_floor: false,
+            ended: 0,
             toolchains: machine::toolchains(),
             os: machine::os(),
             running: Vec::new(),
@@ -745,6 +784,9 @@ fn run(
             since: now(),
             reason: String::new(),
             cleaned: None,
+            disk,
+            on_disk: false,
+            disk_hold: None,
         });
         seq
     };
@@ -759,6 +801,16 @@ fn run(
         let mut state = shared.lock();
         let in_use = state.in_use();
         let limits = state.config.limits.clone();
+        // Work held only by disk may be passed by work that fits on disk now, for a while
+        // (rule 5). Work inside a running job needs no disk of its own.
+        let fits = within.is_some()
+            || state.measured.disk_free >= limits.disk_floor.saturating_add(disk);
+        let held: Vec<(Request, Option<admit::DiskHold>)> = state
+            .waiting
+            .iter()
+            .map(|w| (w.request.clone(), w.disk_hold.filter(|_| w.on_disk)))
+            .collect();
+        let passing = admit::passable(&held, seq, fits, now());
         // Work inside a running job, and work that waits only for a device slot, holds up
         // no one behind it (rules 26 and 27).
         let requests: Vec<Request> = state
@@ -770,7 +822,9 @@ fn run(
                     .as_ref()
                     .is_some_and(|id| state.running.iter().any(|j| &j.id == id));
                 w.request.seq == seq
-                    || !(inside || admit::waits_for_device(&limits, in_use, &w.request))
+                    || !(inside
+                        || admit::waits_for_device(&limits, in_use, &w.request)
+                        || passing.contains(&w.request.seq))
             })
             .map(|w| w.request.clone())
             .collect();
@@ -849,14 +903,26 @@ fn run(
                 };
             }
         }
+        let mut on_disk = false;
         if outer.is_none() && matches!(decision, Decision::Admit { .. }) {
             if let Some(reason) = shared.disk_wait(&mut state, seq, disk) {
                 decision = Decision::Wait { reason };
+                on_disk = true;
             }
         }
         match decision {
             Decision::Admit { threads } => {
                 state.waiting.retain(|w| w.request.seq != seq);
+                // Count the pass against each disk-held job this one went ahead of.
+                for w in state
+                    .waiting
+                    .iter_mut()
+                    .filter(|w| passing.contains(&w.request.seq))
+                {
+                    if let Some(hold) = &mut w.disk_hold {
+                        hold.passed += 1;
+                    }
+                }
                 let job = match start(
                     shared,
                     &mut state,
@@ -892,6 +958,13 @@ fn run(
             Decision::Wait { reason } => {
                 if let Some(w) = state.waiting.iter_mut().find(|w| w.request.seq == seq) {
                     w.reason = reason.clone();
+                    w.on_disk = on_disk;
+                    if on_disk && w.disk_hold.is_none() {
+                        w.disk_hold = Some(admit::DiskHold {
+                            since: now(),
+                            passed: 0,
+                        });
+                    }
                 }
                 drop(state);
                 let line = obj(vec![
@@ -1026,6 +1099,8 @@ fn run(
     for id in &lease_ids {
         shared.store.remove(id);
     }
+    // Its slot and leases are free now, so work short of disk may clean again (rule 39).
+    shared.lock().ended += 1;
     shared.changed.notify_all();
     if let Some((slot, id)) = trim {
         shared.trim(slot, id);
@@ -1756,6 +1831,15 @@ fn status(shared: &Arc<Shared>) -> Value {
 
 /// Text cut to at most `max` bytes at a character boundary, never empty or blank, with
 /// control characters replaced, so Galley's checks never refuse a whole report for one label.
+/// A span of seconds, said for a person.
+fn ago(secs: u64) -> String {
+    if secs < 90 {
+        format!("{secs} s")
+    } else {
+        format!("{} min", (secs + 30) / 60)
+    }
+}
+
 fn clip(text: &str, max: usize) -> Value {
     let clean: String = text
         .chars()

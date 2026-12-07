@@ -343,6 +343,81 @@ pub fn ahead_of(waiting: &[Request], seq: u64) -> usize {
         .count()
 }
 
+/// Work held back only by disk may be passed by later work that fits on disk now (rule 5),
+/// until it has been passed this many times or has waited this long on disk. Then it holds
+/// new starts again, so it is never starved by small work slipping past.
+pub const PASS_LIMIT: u32 = 6;
+pub const PASS_SECS: u64 = 20 * 60;
+
+/// How long a wait on disk has gone on and how often later work has passed it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DiskHold {
+    pub since: u64,
+    pub passed: u32,
+}
+
+impl DiskHold {
+    pub fn may_be_passed(&self, now: u64) -> bool {
+        self.passed < PASS_LIMIT && now.saturating_sub(self.since) < PASS_SECS
+    }
+}
+
+/// The waiting requests ahead of `seq` that it may pass: each is held only by disk and
+/// may still be passed, and `seq`'s own disk need fits under the floor now.
+pub fn passable(
+    waiting: &[(Request, Option<DiskHold>)],
+    seq: u64,
+    fits: bool,
+    now: u64,
+) -> Vec<u64> {
+    let Some((me, _)) = waiting.iter().find(|(r, _)| r.seq == seq) else {
+        return Vec::new();
+    };
+    if !fits {
+        return Vec::new();
+    }
+    waiting
+        .iter()
+        .filter(|(r, hold)| {
+            (r.class, r.seq) < (me.class, me.seq) && hold.is_some_and(|h| h.may_be_passed(now))
+        })
+        .map(|(r, _)| r.seq)
+        .collect()
+}
+
+/// After the cleaner has run for a job still short of disk, it runs again for that job
+/// only when something may have changed: free disk moved by `CLEAN_MOVE` either way, or a
+/// job ended (its slot and simulators come free), and never sooner than `CLEAN_GAP` after
+/// the last run. With no change it still looks again after `CLEAN_EVERY`.
+pub const CLEAN_GAP: u64 = 2 * 60;
+pub const CLEAN_EVERY: u64 = 10 * 60;
+pub const CLEAN_MOVE: u64 = GB;
+
+/// What the disk looked like when the cleaner last finished for a job.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cleaned {
+    pub freed: u64,
+    pub at: u64,
+    pub free: u64,
+    pub ended: u64,
+}
+
+/// Whether to clean now for a job short of disk, else the time of the next look.
+pub fn clean_next(last: Option<&Cleaned>, free: u64, ended: u64, now: u64) -> Result<(), u64> {
+    let Some(last) = last else { return Ok(()) };
+    let changed = free.abs_diff(last.free) >= CLEAN_MOVE || ended != last.ended;
+    let next = if changed {
+        last.at + CLEAN_GAP
+    } else {
+        last.at + CLEAN_EVERY
+    };
+    if now >= next {
+        Ok(())
+    } else {
+        Err(next)
+    }
+}
+
 pub const GB: u64 = 1 << 30;
 
 pub fn bytes(n: u64) -> String {
@@ -756,5 +831,52 @@ mod tests {
         assert!(!still_stands(Said::Give, at, until, 3000, Some(100)));
         // Where presence cannot be told, only the end ends it.
         assert!(still_stands(Said::Give, at, until, 3000, None));
+    }
+
+    #[test]
+    fn work_held_only_by_disk_is_passed_by_work_that_fits_until_the_guard() {
+        let head = DiskHold { since: 1000, passed: 0 };
+        let waiting = vec![
+            (req(1, Class::Waiting, 8, 1), Some(head)),
+            (req(2, Class::Waiting, 2, 1), None),
+            (req(3, Class::Waiting, 2, 1), None),
+        ];
+        // Job 2 fits on disk: it may pass the head, which waits only for disk.
+        assert_eq!(passable(&waiting, 2, true, 1060), vec![1]);
+        // Job 3 passes the head too, but not job 2, which holds it in line as before.
+        assert_eq!(passable(&waiting, 3, true, 1060), vec![1]);
+        assert_eq!(ahead_of(&[waiting[1].0.clone(), waiting[2].0.clone()], 3), 1);
+        // Work that does not fit on disk now passes no one.
+        assert!(passable(&waiting, 2, false, 1060).is_empty());
+        // The head is never passed by work ahead of it.
+        assert!(passable(&waiting, 1, true, 1060).is_empty());
+
+        // The guard: passed PASS_LIMIT times, or waiting PASS_SECS, it holds new starts.
+        let passed = DiskHold { since: 1000, passed: PASS_LIMIT };
+        assert!(!passed.may_be_passed(1060));
+        let long = DiskHold { since: 1000, passed: 0 };
+        assert!(long.may_be_passed(1000 + PASS_SECS - 1));
+        assert!(!long.may_be_passed(1000 + PASS_SECS));
+        let guarded = vec![(req(1, Class::Waiting, 8, 1), Some(passed)), (req(2, Class::Waiting, 2, 1), None)];
+        assert!(passable(&guarded, 2, true, 1060).is_empty());
+        // Work held by something other than disk is never passed.
+        let busy = vec![(req(1, Class::Waiting, 8, 1), None), (req(2, Class::Waiting, 2, 1), None)];
+        assert!(passable(&busy, 2, true, 1060).is_empty());
+    }
+
+    #[test]
+    fn the_cleaner_runs_once_per_blocked_job_per_change_in_free_space() {
+        // Never run for this job yet: run now.
+        assert_eq!(clean_next(None, 18 * GB, 0, 5000), Ok(()));
+        let last = Cleaned { freed: 0, at: 5000, free: 18 * GB, ended: 3 };
+        // Nothing changed: no second run until CLEAN_EVERY has passed.
+        assert_eq!(clean_next(Some(&last), 18 * GB, 3, 5001), Err(5000 + CLEAN_EVERY));
+        assert_eq!(clean_next(Some(&last), 18 * GB + GB / 2, 3, 5000 + CLEAN_EVERY - 1), Err(5000 + CLEAN_EVERY));
+        assert_eq!(clean_next(Some(&last), 18 * GB, 3, 5000 + CLEAN_EVERY), Ok(()));
+        // Free disk moved by a GB either way, or a job ended: again, but not before CLEAN_GAP.
+        for (free, ended) in [(19 * GB, 3), (17 * GB, 3), (18 * GB, 4)] {
+            assert_eq!(clean_next(Some(&last), free, ended, 5001), Err(5000 + CLEAN_GAP));
+            assert_eq!(clean_next(Some(&last), free, ended, 5000 + CLEAN_GAP), Ok(()));
+        }
     }
 }
