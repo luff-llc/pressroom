@@ -381,12 +381,26 @@ struct ClaimStore {
         guard let tool else { throw ClaimError(Rules.pressroomProblem() ?? "devdisk needs pressroom for claims") }
         var environment = ProcessInfo.processInfo.environment
         environment["PRESSROOM_HOME"] = folder.path
-        let result = Shell.run(tool, args, timeout: 30, environment: environment, includeStderr: true)
-        guard result.status == 0 else {
-            throw ClaimError(result.output.split(separator: "\n").first.map(String.init)
-                             ?? "pressroom exited \(result.status)")
+        var result = Shell.run(tool, args, timeout: 30, environment: environment, includeStderr: true)
+        if result.status == -1 {
+            // A daemon under heavy load can take longer than 30 s to answer; ask once more.
+            result = Shell.run(tool, args, timeout: 60, environment: environment, includeStderr: true)
         }
+        guard result.status == 0 else { throw ClaimError(Self.failure(args, result)) }
         return result.output
+    }
+
+    /// What went wrong, said plainly: a timeout, a signal or an exit code, with what pressroom said.
+    static func failure(_ args: [String], _ result: ShellResult) -> String {
+        let command = "pressroom " + args.prefix(2).joined(separator: " ")
+        let said = result.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }.map { ": " + $0 } ?? ""
+        switch result.status {
+        case -1: return "\(command) gave no answer in 30 s, nor in 60 s when asked again (is the daemon overloaded?)\(said)"
+        case 127: return "\(command) could not be started\(said)"
+        case 129...: return "\(command) was killed by signal \(result.status - 128)\(said)"
+        default: return "\(command) exited \(result.status)\(said.isEmpty ? " and said nothing" : said)"
+        }
     }
 }
 
