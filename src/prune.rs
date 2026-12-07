@@ -49,6 +49,13 @@ pub struct Set {
     pub bytes: u64,
     /// The newest change to any of its files, in seconds since 1970.
     pub newest: u64,
+    /// A registry or git dependency's unit: it has no origin of its own and is kept for
+    /// the builds that use it (rule 33).
+    pub dependency: bool,
+    /// The unit's own fingerprint, as the units built on it name it.
+    pub own: Option<u64>,
+    /// The fingerprints of the units it was built on.
+    pub deps: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -72,6 +79,8 @@ pub enum Why {
     Unused,
     /// The whole slot of a lane that copies another (rule 31).
     Copy,
+    /// A dependency no build left in its slot is built on.
+    Unneeded,
 }
 
 impl Why {
@@ -81,6 +90,7 @@ impl Why {
             Why::Older => "older",
             Why::Unused => "unused",
             Why::Copy => "copy",
+            Why::Unneeded => "unneeded",
         }
     }
 }
@@ -131,8 +141,49 @@ pub fn related(a: &Path, b: &Path) -> bool {
     lease::within(a, b) || lease::within(b, a)
 }
 
+/// A dependency goes once no set of its slot that stays is built on it, whatever the
+/// budget: it is kept for those builds alone. Repeated until none is left, so a chain of
+/// dependencies goes with the last build that used it. One whose own fingerprint cannot be
+/// read is kept, since nothing could be seen to use it.
+fn unneeded(slots: &[Slot], prunable: &[bool], taken: &HashSet<(usize, usize)>) -> Vec<(usize, usize)> {
+    let mut gone: HashSet<(usize, usize)> = HashSet::new();
+    for (si, slot) in slots.iter().enumerate() {
+        if !prunable.get(si).copied().unwrap_or(false) {
+            continue;
+        }
+        loop {
+            let used: HashSet<u64> = slot
+                .sets
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !taken.contains(&(si, *i)) && !gone.contains(&(si, *i)))
+                .flat_map(|(_, set)| set.deps.iter().copied())
+                .collect();
+            let more: Vec<usize> = slot
+                .sets
+                .iter()
+                .enumerate()
+                .filter(|(i, set)| {
+                    set.dependency
+                        && !taken.contains(&(si, *i))
+                        && !gone.contains(&(si, *i))
+                        && set.own.is_some_and(|own| !used.contains(&own))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            gone.extend(more.into_iter().map(|i| (si, i)));
+        }
+    }
+    let mut out: Vec<(usize, usize)> = gone.into_iter().collect();
+    out.sort();
+    out
+}
+
 /// Rule 33. `slots` is every slot of one lane; only those `prunable` say lose anything.
-/// Sets with no origin are never picked.
+/// Sets with no origin are picked only as dependencies nothing left uses.
 pub fn plan(slots: &[Slot], prunable: &[bool], ask: &Ask) -> Vec<Pick> {
     let mut picks: Vec<Pick> = Vec::new();
     let mut taken: HashSet<(usize, usize)> = HashSet::new();
@@ -174,6 +225,9 @@ pub fn plan(slots: &[Slot], prunable: &[bool], ask: &Ask) -> Vec<Pick> {
             take(&mut picks, &mut taken, &mut total, si, i, Why::Gone);
         }
     }
+    for (si, i) in unneeded(slots, prunable, &taken) {
+        take(&mut picks, &mut taken, &mut total, si, i, Why::Unneeded);
+    }
     if !over(total) && !ask.short {
         return picks;
     }
@@ -198,11 +252,19 @@ pub fn plan(slots: &[Slot], prunable: &[bool], ask: &Ask) -> Vec<Pick> {
         })
         .collect();
     older.sort_by_key(|&(si, i, at)| (at, si, i));
+    let mut stopped = false;
     for (si, i, _) in older {
         if !over(total) && !ask.short {
-            return picks;
+            stopped = true;
+            break;
         }
         take(&mut picks, &mut taken, &mut total, si, i, Why::Older);
+    }
+    for (si, i) in unneeded(slots, prunable, &taken) {
+        take(&mut picks, &mut taken, &mut total, si, i, Why::Unneeded);
+    }
+    if stopped {
+        return picks;
     }
 
     // Whole origins, the least recently used first; never the asker's own.
@@ -240,6 +302,9 @@ pub fn plan(slots: &[Slot], prunable: &[bool], ask: &Ask) -> Vec<Pick> {
             .collect();
         for (si, i) in sets {
             take(&mut picks, &mut taken, &mut total, si, i, Why::Unused);
+        }
+        for (si, i) in unneeded(slots, prunable, &taken) {
+            take(&mut picks, &mut taken, &mut total, si, i, Why::Unneeded);
         }
     }
     picks
@@ -521,6 +586,86 @@ fn search(files: &[PathBuf], sources: &[String]) -> Option<PathBuf> {
     None
 }
 
+/// The folder the compiler ran in, from object files' debug strings: rustc writes a
+/// compile unit's name (a source as the `.d` file names it, then `/@/` and an id) and,
+/// right after it, that folder in full. Only the first few object files are read.
+fn compiled_in(files: &[PathBuf], sources: &[String]) -> Option<PathBuf> {
+    let mut objects: Vec<&PathBuf> = files
+        .iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "o"))
+        .collect();
+    objects.sort();
+    for file in objects.into_iter().take(4) {
+        let Ok(bytes) = fs::read(file) else { continue };
+        for source in sources.iter().take(32) {
+            let needle = format!("\0{source}/@/").into_bytes();
+            let mut from = 0;
+            while let Some(at) = find(&bytes[from..], &needle).map(|i| i + from) {
+                from = at + 1;
+                let rest = &bytes[at + needle.len()..];
+                let Some(end) = rest.iter().position(|&c| c == 0) else { break };
+                let dir = &rest[end + 1..];
+                let Some(len) = dir.iter().position(|&c| c == 0) else { break };
+                let Ok(dir) = std::str::from_utf8(&dir[..len]) else { continue };
+                let root = Path::new(dir);
+                let deep = root
+                    .components()
+                    .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                    .count()
+                    >= 3;
+                if dir.starts_with('/')
+                    && deep
+                    && !root.components().any(|c| {
+                        matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)
+                    })
+                {
+                    return Some(root.to_path_buf());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The incremental folder a linked unit's objects came from, as its debug map names them
+/// (`…/incremental/<crate>-<id>/…`): a test or binary on macOS keeps its debug
+/// information there, so that folder's tree is the unit's too.
+fn incremental_named(files: &[PathBuf]) -> Option<String> {
+    const NEEDLE: &[u8] = b"/incremental/";
+    let mut budget = SEARCH_BYTES;
+    for file in files {
+        if file.extension().is_some_and(|e| e == "d") {
+            continue;
+        }
+        let Ok(mut f) = fs::File::open(file) else { continue };
+        let mut buf: Vec<u8> = Vec::new();
+        let mut piece = vec![0u8; 8 << 20];
+        loop {
+            if budget == 0 {
+                return None;
+            }
+            let Ok(got) = f.read(&mut piece) else { break };
+            if got == 0 {
+                break;
+            }
+            budget = budget.saturating_sub(got as u64);
+            buf.extend_from_slice(&piece[..got]);
+            if let Some(at) = find(&buf, NEEDLE) {
+                let rest = &buf[at + NEEDLE.len()..];
+                if let Some(end) = rest.iter().position(|&c| c == b'/' || c == 0) {
+                    if rest.get(end) == Some(&b'/') && end > 0 {
+                        return std::str::from_utf8(&rest[..end]).ok().map(str::to_string);
+                    }
+                }
+            }
+            if buf.len() > 4096 {
+                buf.drain(..buf.len() - 4096);
+            }
+        }
+    }
+    None
+}
+
 fn files_in(path: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![path.to_path_buf()];
@@ -563,6 +708,69 @@ fn unit_key(pkg: &str, fingerprint: &Path) -> String {
         }
     }
     parts.join("|")
+}
+
+/// A unit's own fingerprint and those of the units it was built on, from its
+/// `.fingerprint` folder: Cargo writes its own as 16 hex digits of the number's
+/// little-endian bytes, beside a JSON file whose `deps` name each dependency's as a number.
+fn fingerprints(fingerprint: &Path) -> (Option<u64>, Vec<u64>) {
+    let (mut own, mut deps) = (None, Vec::new());
+    for (name, path) in names(fingerprint) {
+        if name.ends_with(".json") {
+            deps.extend(dep_fingerprints(&fs::read_to_string(&path).unwrap_or_default()));
+        } else if !name.starts_with("dep-") && !name.contains('.') {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            let text = text.trim();
+            if text.len() == 16 {
+                if let Ok(bytes) = (0..8)
+                    .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16))
+                    .collect::<Result<Vec<u8>, _>>()
+                {
+                    own = Some(u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8])));
+                }
+            }
+        }
+    }
+    (own, deps)
+}
+
+/// The fourth field of each entry in a fingerprint's `"deps":[[id,"name",bool,N],...]`,
+/// read from the text: the numbers are 64-bit and would lose digits as floating point.
+fn dep_fingerprints(text: &str) -> Vec<u64> {
+    let Some(at) = text.find("\"deps\":[") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let (mut depth, mut quoted, mut field, mut word) = (1, false, 0, String::new());
+    for c in text[at + 8..].chars() {
+        match c {
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '[' => {
+                depth += 1;
+                field = 0;
+                word.clear();
+            }
+            ',' if depth == 2 => {
+                field += 1;
+                word.clear();
+            }
+            ']' => {
+                if depth == 2 && field == 3 {
+                    if let Ok(n) = word.trim().parse() {
+                        out.push(n);
+                    }
+                }
+                if depth == 1 {
+                    break;
+                }
+                depth -= 1;
+            }
+            c if depth == 2 && field == 3 => word.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Origins read before: set name → (origin, or "" for none; its newest change then).
@@ -712,16 +920,21 @@ pub fn scan(slot: &Path, known: &Known) -> Slot {
             };
             // `/tmp/x` and `/private/tmp/x` are one folder.
             let origin = origin.map(|o| lease::normalise(&o, Path::new("/")));
+            let (own, deps) = fingerprints(&fingerprint);
             unit_sets.push(Set {
                 kind: Kind::Unit,
                 key: unit_key(pkg, &fingerprint),
                 name,
+                dependency: origin.is_none() && relative.is_empty() && !dep_files.is_empty(),
                 origin,
                 paths,
                 bytes,
                 newest,
+                own,
+                deps,
             });
         }
+        let mut incremental_origin: HashMap<String, PathBuf> = HashMap::new();
         for (name, dir) in names(&profile.join("incremental")) {
             let Some(dash) = name.rfind('-') else {
                 continue;
@@ -737,10 +950,14 @@ pub fn scan(slot: &Path, known: &Known) -> Slot {
                     let mut sources = sources.clone();
                     sources.sort();
                     sources.dedup();
-                    search(&files_in(&dir), &sources)
+                    let files = files_in(&dir);
+                    search(&files, &sources).or_else(|| compiled_in(&files, &sources))
                 }),
             };
             let origin = origin.map(|o| lease::normalise(&o, Path::new("/")));
+            if let Some(origin) = &origin {
+                incremental_origin.insert(name.clone(), origin.clone());
+            }
             sets.push(Set {
                 kind: Kind::Incremental,
                 name: set_name,
@@ -749,7 +966,15 @@ pub fn scan(slot: &Path, known: &Known) -> Slot {
                 paths: vec![dir],
                 bytes,
                 newest,
+                dependency: false,
+                own: None,
+                deps: Vec::new(),
             });
+        }
+        // A test or binary whose own files name no tree takes the tree of the incremental
+        // folder its objects came from.
+        for unit in unit_sets.iter_mut().filter(|u| u.origin.is_none() && !u.dependency) {
+            unit.origin = incremental_named(&unit.paths).and_then(|inc| incremental_origin.get(&inc).cloned());
         }
         sets.extend(unit_sets);
     }
@@ -817,6 +1042,9 @@ pub fn whole(slot: &Slot) -> Set {
         paths: names(&slot.path).into_iter().map(|(_, p)| p).collect(),
         bytes: slot.bytes,
         newest: 0,
+        dependency: false,
+        own: None,
+        deps: Vec::new(),
     }
 }
 
@@ -1089,6 +1317,103 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    /// One unit in `slot`: `own` is its fingerprint, `deps` those it was built on; a
+    /// workspace crate of `origin`, or a registry dependency when `origin` is empty.
+    fn unit(slot: &Path, pkg: &str, hash: &str, origin: &str, own: Option<u64>, deps: &[u64]) {
+        let d = slot.join("target/debug");
+        let krate = pkg.replace('-', "_");
+        let fp = d.join(format!(".fingerprint/{pkg}-{hash}"));
+        let deps: Vec<String> = deps.iter().map(|n| format!(r#"[1,"d",false,{n}]"#)).collect();
+        put(
+            &fp.join(format!("lib-{krate}.json")),
+            format!(r#"{{"rustc":1,"features":"[]","deps":[{}],"local":[]}}"#, deps.join(",")).as_bytes(),
+        );
+        if let Some(own) = own {
+            let hex: String = own.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            put(&fp.join(format!("lib-{krate}")), hex.as_bytes());
+        }
+        let source = if origin.is_empty() {
+            format!("/home/someone/.cargo/registry/src/index/{pkg}-1.0/src/lib.rs")
+        } else {
+            format!("crates/{pkg}/src/lib.rs")
+        };
+        put(&d.join(format!("deps/{krate}-{hash}.d")), format!("x: {source}\n").as_bytes());
+        let mut rlib = vec![0u8; 100];
+        if !origin.is_empty() {
+            rlib.extend_from_slice(format!("\x05{origin}/crates/{pkg}/src/lib.rs\x00").as_bytes());
+        }
+        put(&d.join(format!("deps/lib{krate}-{hash}.rlib")), &rlib);
+    }
+
+    #[test]
+    fn an_incremental_folder_is_traced_by_the_folder_its_objects_were_compiled_in() {
+        let slot = temp("objects");
+        build(&slot, "/work/colophon-wt/a", "00000000000000a1", "0aaaaaaaaaaaa", "");
+        // An integration test's folder: its objects write the tree and the source apart.
+        let session = slot.join("target/debug/incremental/colophon_ffi-0cccccccccccc/s-abc-def");
+        put(&session.join("query-cache.bin"), b"..colophon-ffi/src/lib.rs..");
+        put(
+            &session.join("1x.o"),
+            b"rustc 1.99\x00crates/colophon-ffi/src/lib.rs/@/05l3cjeug1\x00/work/colophon-wt/a\x00std\x00",
+        );
+        let scanned = scan(&slot, &Known::new());
+        let set = scanned
+            .sets
+            .iter()
+            .find(|s| s.name.ends_with("colophon_ffi-0cccccccccccc"))
+            .unwrap();
+        assert_eq!(set.origin.as_deref(), Some(Path::new("/work/colophon-wt/a")));
+        // A test binary that names no tree itself, only the folder its objects came from.
+        let d = slot.join("target/debug");
+        let fp = d.join(".fingerprint/colophon-ffi-00000000000000e1");
+        put(&fp.join("test-integration-test-law.json"), br#"{"rustc":1,"deps":[]}"#);
+        put(&d.join("deps/law-00000000000000e1.d"), b"x: crates/colophon-ffi/tests/law.rs\n");
+        let mut binary = vec![0u8; 100];
+        binary.extend_from_slice(
+            format!("\x00{}/incremental/colophon_ffi-0cccccccccccc/s-abc-def/1x.o\x00", d.display()).as_bytes(),
+        );
+        put(&d.join("deps/law-00000000000000e1"), &binary);
+        let scanned = scan(&slot, &Known::new());
+        let test = scanned.sets.iter().find(|s| s.name.ends_with("-00000000000000e1")).unwrap();
+        assert_eq!(test.origin.as_deref(), Some(Path::new("/work/colophon-wt/a")));
+        let _ = fs::remove_dir_all(&slot);
+    }
+
+    #[test]
+    fn a_dependency_goes_with_the_last_build_that_used_it() {
+        let root = temp("deps");
+        let slot = root.join("slot");
+        let (a, b) = ("/work/trees/a", "/work/trees/b");
+        // Big numbers: Cargo's fingerprints use all 64 bits.
+        let (core, shared, only_a, deep, unread) =
+            (u64::MAX - 1, 1u64 << 60, (1u64 << 63) + 7, 12_345_678_901_234_567_890u64, 99);
+        unit(&slot, "deep-dep", "00000000000000d1", "", Some(deep), &[]);
+        unit(&slot, "only-a", "00000000000000a1", "", Some(only_a), &[deep]);
+        unit(&slot, "shared", "00000000000000b1", "", Some(shared), &[]);
+        unit(&slot, "unread", "00000000000000c1", "", None, &[]);
+        unit(&slot, "app", "1111111111111111", a, Some(core), &[only_a, shared]);
+        unit(&slot, "app", "2222222222222222", b, Some(core + 1), &[shared, unread]);
+        let scanned = scan(&slot, &Known::new());
+        assert_eq!(
+            dep_fingerprints(r#"{"deps":[[1,"a,b",false,18446744073709551614],[2,"c",true,5]],"x":[[9,9,9,9]]}"#),
+            vec![u64::MAX - 1, 5]
+        );
+
+        // Nothing gone: every dependency is still built on.
+        assert!(plan_for(std::slice::from_ref(&scanned), None, None, &[]).is_empty());
+        // Tree a gone: its build goes, then what only it used, all the way down; what b
+        // uses stays, and so does a dependency whose own fingerprint could not be read.
+        assert_eq!(
+            plan_for(&[scanned], None, None, &[a]),
+            vec![
+                ("debug/app-1111111111111111".to_string(), "gone"),
+                ("debug/deep-dep-00000000000000d1".to_string(), "unneeded"),
+                ("debug/only-a-00000000000000a1".to_string(), "unneeded"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

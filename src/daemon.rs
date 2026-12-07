@@ -29,6 +29,9 @@ const WRITE: Duration = Duration::from_secs(2);
 const MAX_PATHS: usize = 32;
 /// The longest a person's word stands: a week.
 const MAX_SAID_SECS: u64 = 7 * 24 * 3600;
+/// How long a stopped daemon's line is kept for its waiters to rejoin in their places
+/// (rule 22): a waiting `run` looks for a new daemon for two minutes.
+const CARRY_SECS: u64 = 180;
 
 struct Job {
     id: String,
@@ -77,6 +80,8 @@ struct Waiter {
     within: Option<String>,
     holder: String,
     label: String,
+    /// Its `run`'s process, by which it is known when it rejoins after a restart.
+    pid: Option<u32>,
     since: u64,
     reason: String,
     /// What the cleaner last found when it ran for this request (rule 39).
@@ -107,6 +112,10 @@ struct State {
     running: Vec<Job>,
     waiting: Vec<Waiter>,
     seq: u64,
+    /// The line a stopped daemon left, by the process of each waiting `run`: the place
+    /// (`seq`) and the time it first queued, kept for it until it rejoins (rule 22).
+    carried: std::collections::HashMap<u32, (u64, u64)>,
+    started: Instant,
     /// What the person last said (rules 19 to 21). Not kept across a restart.
     person: Option<PersonSays>,
 }
@@ -159,6 +168,25 @@ struct Shared {
 }
 
 impl Shared {
+    /// Keep the line in `line.json`, in order, so a daemon that replaces this one gives each
+    /// waiting `run` back its place when it rejoins (rule 22).
+    fn save_line(&self, state: &State) {
+        let mut waiters: Vec<&Waiter> = state.waiting.iter().filter(|w| w.pid.is_some()).collect();
+        waiters.sort_by_key(|w| w.request.seq);
+        let line = Value::Arr(
+            waiters
+                .iter()
+                .map(|w| obj(vec![("pid", n(w.pid.unwrap_or(0))), ("since", n64(w.since))]))
+                .collect(),
+        );
+        let text = json::write(&obj(vec![("at", n64(now())), ("line", line)]));
+        let path = self.layout.home.join("line.json");
+        let tmp = path.with_extension("tmp");
+        if fs::write(&tmp, text).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // A panic in one connection must not stop the machine admitting work.
         self.state
@@ -345,6 +373,7 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
 
     let store = Store::new(layout.leases());
     store.sweep(now());
+    let carried = read_line_left(&layout);
     drop(startup);
     let budget = admit::budget(&config.limits, &measured, Said::Nothing);
     eprintln!(
@@ -367,7 +396,9 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
             os: machine::os(),
             running: Vec::new(),
             waiting: Vec::new(),
-            seq: 0,
+            seq: carried.len() as u64,
+            carried,
+            started: Instant::now(),
             person: None,
         }),
         changed: Condvar::new(),
@@ -643,6 +674,31 @@ fn part(request: &Value, key: &str, default: &str) -> Result<String, String> {
     }
 }
 
+/// The line a daemon that stopped within `CARRY_SECS` left: each waiting `run`'s process
+/// → its place, counted from 1, and when it first queued.
+fn read_line_left(layout: &Layout) -> std::collections::HashMap<u32, (u64, u64)> {
+    let mut out = std::collections::HashMap::new();
+    let Some(left) = fs::read_to_string(layout.home.join("line.json"))
+        .ok()
+        .and_then(|t| json::parse(&t).ok())
+    else {
+        return out;
+    };
+    if left.u64("at").is_none_or(|at| now().saturating_sub(at) > CARRY_SECS) {
+        return out;
+    }
+    if let Some(Value::Arr(line)) = left.get("line") {
+        for (i, w) in line.iter().enumerate() {
+            if let (Some(pid), Some(since)) = (w.u64("pid"), w.u64("since")) {
+                if let Ok(pid) = u32::try_from(pid) {
+                    out.insert(pid, (i as u64 + 1, since));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn pid_of(request: &Value) -> Option<u32> {
     request
         .u64("pid")
@@ -755,8 +811,14 @@ fn run(
 
     let seq = {
         let mut state = shared.lock();
-        state.seq += 1;
-        let seq = state.seq;
+        // A `run` rejoining after a restart takes back its place and its time (rule 22).
+        let (seq, since) = match pid.and_then(|p| state.carried.remove(&p)) {
+            Some(place) => place,
+            None => {
+                state.seq += 1;
+                (state.seq, now())
+            }
+        };
         state.waiting.push(Waiter {
             request: Request {
                 seq,
@@ -768,17 +830,22 @@ fn run(
             within: within.clone(),
             holder: holder.clone(),
             label: label.clone(),
-            since: now(),
+            pid,
+            since,
             reason: String::new(),
             cleaned: None,
             disk,
             held_back: false,
             hold: None,
         });
+        shared.save_line(&state);
         seq
     };
     let leave_queue = |shared: &Arc<Shared>| {
-        shared.lock().waiting.retain(|w| w.request.seq != seq);
+        let mut state = shared.lock();
+        state.waiting.retain(|w| w.request.seq != seq);
+        shared.save_line(&state);
+        drop(state);
         shared.changed.notify_all();
     };
 
@@ -844,7 +911,18 @@ fn run(
             // It shares its outer job's device slot.
             me.device = false;
         }
-        let ahead = ahead_of(&requests, seq);
+        // Work that waited ahead of this one before a restart and has not rejoined yet, while
+        // its `run` lives and may still (rule 22).
+        let rejoining = if state.started.elapsed() < Duration::from_secs(CARRY_SECS) {
+            state
+                .carried
+                .iter()
+                .filter(|(pid, (place, _))| *place < seq && lease::pid_alive(**pid))
+                .count()
+        } else {
+            0
+        };
+        let ahead = ahead_of(&requests, seq) + rejoining;
         let mut decision = match &outer {
             Some((_, outer_threads, _)) => {
                 if admit::waits_for_device(&limits, in_use, &me) {
@@ -919,6 +997,7 @@ fn run(
         match decision {
             Decision::Admit { threads } => {
                 state.waiting.retain(|w| w.request.seq != seq);
+                shared.save_line(&state);
                 // Count the pass against each disk-held job this one went ahead of.
                 for w in state
                     .waiting
@@ -957,6 +1036,7 @@ fn run(
             }
             Decision::Refuse { reason } => {
                 state.waiting.retain(|w| w.request.seq != seq);
+                shared.save_line(&state);
                 drop(state);
                 shared.changed.notify_all();
                 return deny(stream, &holder, reason);

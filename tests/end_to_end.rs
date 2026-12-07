@@ -612,6 +612,42 @@ fn waiting_work_rejoins_the_line_when_the_daemon_is_replaced() {
 }
 
 #[test]
+fn a_restart_keeps_the_line_and_every_job_completes() {
+    let mut m = Machine::start("keepline", ONE_THREAD);
+    let log = m.home.join("order.log");
+    let script = format!("echo $0 >> {}; sleep 0.3", log.display());
+    let mut holding = m
+        .command(&["run", "--label", "holding", "--", "sh", "-c", "sleep 3; echo holding >> $0", log.to_str().unwrap()])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    m.wait_for("holding running", |s| s.contains("\"usedThreads\":1"));
+    let mut waiting = Vec::new();
+    for label in ["w1", "w2", "w3", "w4"] {
+        waiting.push(
+            m.command(&["run", "--label", label, "--", "sh", "-c", &script, label])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        m.wait_for("queued", |s| s.contains(&format!("\"label\":\"{label}\"")));
+    }
+    // What `pressroom service restart` does once nothing runs, done here with work running.
+    m.restart();
+    for child in waiting {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("rejoining"), "{}", text(&out.stderr));
+    }
+    assert!(holding.wait().unwrap().success());
+    // The four kept their order across the restart; the running one was not disturbed.
+    let order = fs::read_to_string(&log).unwrap();
+    let waited: Vec<&str> = order.lines().filter(|l| l.starts_with('w')).collect();
+    assert_eq!(waited, ["w1", "w2", "w3", "w4"], "{order}");
+    assert!(order.lines().any(|l| l == "holding"), "{order}");
+}
+
+#[test]
 fn dot_dot_through_a_link_is_not_a_way_out() {
     let m = Machine::start("dotdot", WORKER);
     let home = fs::canonicalize(&m.home).unwrap();

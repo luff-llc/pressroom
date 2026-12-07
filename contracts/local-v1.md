@@ -144,9 +144,13 @@ manager (launchd's `works.luff.pressroom`, by `bootout` then `bootstrap`; or the
 unit `pressroom`), and only while nothing runs or waits; it refuses otherwise. A daemon started
 by hand or by an agent is not the machine's daemon (one per home).
 
-22. A daemon that stops forgets its line and what it admitted. Work that was waiting is
+22. A daemon that stops forgets what it admitted, and keeps its line in `line.json`
+    (each waiting `run`'s process and when it first queued). Work that was waiting is
     not failed by that: its `run` looks for a daemon for up to two minutes and joins the
-    new one's line, at the back of its class. Work that was running goes on undisturbed;
+    new one's line in the place it had, with its first queue time. For three minutes
+    after it starts, a daemon holds each such place while that `run` lives and has not
+    rejoined, so the line keeps its order; then the place lapses. `pressroom service
+    restart` waits only for running work to end. Work that was running goes on undisturbed;
     the new daemon did not admit it, so it counts as outside load (rule 2) until it ends,
     and its leases, which are files, still stand.
 
@@ -269,7 +273,9 @@ each, and for each version of it, long after the worktree is gone.
     files: the `.d` file names the sources relative to the workspace, and the compiled
     output names them with the workspace in front. A set built from a registry or git
     dependency, or whose origin cannot be read, or whose origin would be fewer than three
-    folders deep, has none, and is never pruned. Each `run` given a lane records in the
+    folders deep, has none. A registry or git dependency's unit is kept for the units of
+    its slot built on it (each unit's fingerprint names those of the units it was built
+    on); any other set with no origin is never pruned. Each `run` given a lane records in the
     slot's `pressroom-uses.json` the work tree it ran in and when. Pressroom's records in a
     slot (`pressroom-uses.json`, `pressroom-origins.json`, `pressroom-size`) are left alone
     when unchanged and rewritten in place, so keeping them never makes the slot look
@@ -279,6 +285,9 @@ each, and for each version of it, long after the worktree is gone.
       and so does an origin no folder of which, below the top level, exists: that is a
       misreading, not a worktree that went),
       or lies inside a folder given up with `prune --origin`, whatever the budget;
+    - every dependency unit no set that stays in its slot is built on ("unneeded"),
+      whatever the budget, again after each step below, so a dependency goes with the
+      last build that used it. One whose own fingerprint cannot be read is kept;
     - while the lane's slots together hold more than `lane_budget_gb`: first older builds,
       oldest first (a unit with the same origin, package, target, profile, features and
       flags as a newer one in any slot; an incremental folder older than another of the
@@ -291,7 +300,7 @@ each, and for each version of it, long after the worktree is gone.
     zero, and a free slot of it goes whole, records and all, then the slot folder, then
     the lane folder if it is empty: a copy has nothing a named lane does not rebuild. A
     lane named for a task keeps its own budget. Otherwise the slot itself, and sets with
-    no origin, stay.
+    no origin other than unneeded dependencies, stay.
 34. **A slot is pruned only while held**: by the job it was given, before its command
     starts (rule 35), or by `pressroom prune --apply`, which asks the daemon for a `prune`
     lease on one free slot at a time (`prune-begin`, under the lock admission gives slots
@@ -313,7 +322,7 @@ each, and for each version of it, long after the worktree is gone.
 it reads only, and needs no daemon, unless `--apply`. `--budget-gb` stands in for
 `lane_budget_gb`, to see what a budget would do. With `--json`, `[{"slot","lane","sizeGb",
 "heldBy","noOriginGb","wouldFreeGb" or "freedGb","error","picks":[{"why","origin","gb",
-"sets"}]}]`, `why` being `gone`, `older`, `unused` or `copy` (a whole slot of a lane
+"sets"}]}]`, `why` being `gone`, `older`, `unused`, `unneeded` or `copy` (a whole slot of a lane
 that copies another).
 
 **Disk admission and cleanup.**

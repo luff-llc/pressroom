@@ -50,8 +50,9 @@ pressroom: the gatekeeper for work on this machine
   pressroom version               this program's version (status --json gives the daemon's)
   pressroom service restart [--wait-minutes N]
       Restart the daemon through the system's service manager (launchd label
-      works.luff.pressroom, or the systemd user unit pressroom), once nothing runs or waits.
-      Refuses while work runs or waits, unless it becomes idle within N minutes.
+      works.luff.pressroom, or the systemd user unit pressroom), once nothing runs; waiting
+      work rejoins the new daemon's line in its place.
+      Refuses while work runs, unless it ends within N minutes.
   pressroom lanes [--json] [--no-size]   every lane folder, its size and budget, and which look like
       duplicates (pruned whole on need); --no-size skips measuring
   pressroom measure               this machine, measured now, as JSON
