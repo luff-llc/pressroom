@@ -798,7 +798,19 @@ fn run(
             .iter()
             .map(|w| (w.request.clone(), w.hold.filter(|_| w.held_back)))
             .collect();
-        let passing = admit::passable(&held, seq, fits, now());
+        // Only work that still does not fit now may be passed: once room comes, it goes first.
+        let said = state.said(now());
+        let passing: Vec<u64> = admit::passable(&held, seq, fits, now())
+            .into_iter()
+            .filter(|ahead_seq| {
+                state.waiting.iter().find(|w| w.request.seq == *ahead_seq).is_some_and(|w| {
+                    !matches!(
+                        admit::decide(&limits, &state.measured, said, in_use, &w.request, 0),
+                        Decision::Admit { .. }
+                    ) || state.measured.disk_free < limits.disk_floor.saturating_add(w.disk)
+                })
+            })
+            .collect();
         // Work inside a running job, and work that waits only for a device slot, holds up
         // no one behind it (rules 26 and 27).
         let requests: Vec<Request> = state
