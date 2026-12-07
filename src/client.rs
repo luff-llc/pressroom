@@ -1430,7 +1430,9 @@ pub fn service_restart(layout: &Layout, wait_minutes: f64) -> i32 {
             // No daemon answers: nothing can be running through it.
             Err(_) => break None,
         };
-        let busy: Vec<String> = ["running", "waiting"]
+        // Only running work holds a restart: waiting work rejoins the new daemon's line in
+        // its place (rule 22).
+        let busy: Vec<String> = ["running"]
             .iter()
             .flat_map(|key| reply.arr(key).iter().map(move |j| {
                 format!("{key}: {} ({})", j.str("label").unwrap_or("?"), j.str("holder").unwrap_or("?"))
@@ -1442,7 +1444,7 @@ pub fn service_restart(layout: &Layout, wait_minutes: f64) -> i32 {
                 .and_then(|t| t.trim().parse::<u32>().ok());
         }
         if std::time::Instant::now() >= deadline {
-            eprintln!("pressroom: not restarted: work runs or waits. Try again later or pass --wait-minutes.");
+            eprintln!("pressroom: not restarted: work runs. Try again later or pass --wait-minutes.");
             for line in busy {
                 eprintln!("  {line}");
             }
