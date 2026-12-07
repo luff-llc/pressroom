@@ -41,7 +41,7 @@ enum SimCommand {
              to the command first). Giving it back terminates the apps that started in it during
              the run and releases the lease. A SIGKILL cannot be caught: the lease then lapses at
              --ttl and reap frees it. Exits with the command's status, or 128 + the signal.
-             The device type defaults to the newest iPhone N Pro the newest iOS runtime supports;
+             The device type defaults to the newest iPhone N Pro of the newest iOS runtime that has one;
              the owner to $DEVDISK_OWNER, $CLAUDE_CODE_SESSION_ID or $CODEX_THREAD_ID.
              Agents run it as `devdisk sim run`; press refuses it because it runs any command.
     reap     releases leases whose simulator has been idle (see below), shuts down unleased

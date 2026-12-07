@@ -1761,6 +1761,9 @@ fn person_says(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
 }
 
 fn status(shared: &Arc<Shared>) -> Value {
+    // Read the lease files before taking the lock: on a busy disk that read takes seconds,
+    // and every lease and run would wait behind it.
+    let (leases, unreadable) = shared.store.all();
     let state = shared.lock();
     let at = now();
     let said = state.said(at);
@@ -1823,7 +1826,6 @@ fn status(shared: &Arc<Shared>) -> Value {
             ])
         })
         .collect();
-    let (leases, unreadable) = shared.store.all();
     let leases = leases
         .iter()
         .filter(|l| l.live(at, &lease::pid_alive))
@@ -1962,6 +1964,9 @@ fn clip(text: &str, max: usize) -> Value {
 /// The report (contracts/report-v1.md): what `status` measures, in whole numbers, without
 /// process ids, lane folders or managed folders.
 fn report(shared: &Arc<Shared>, max_leases: usize) -> Value {
+    // Read the lease files before taking the lock: on a busy disk that read takes seconds,
+    // and every lease and run would wait behind it.
+    let (leases, unreadable) = shared.store.all();
     let state = shared.lock();
     let at = now();
     let budget = admit::budget(&state.config.limits, &state.measured, state.said(at));
@@ -1998,7 +2003,6 @@ fn report(shared: &Arc<Shared>, max_leases: usize) -> Value {
             ])
         })
         .collect();
-    let (leases, unreadable) = shared.store.all();
     let leases = leases
         .iter()
         .filter(|l| l.live(at, &lease::pid_alive))

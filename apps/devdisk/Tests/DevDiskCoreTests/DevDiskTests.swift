@@ -2125,6 +2125,15 @@ final class DevDiskTests: XCTestCase {
         ], "apps of that device only, extensions left out")
         XCTAssertEqual(SimPlanner.newestIPhonePro(["iPhone 16 Pro", "iPhone 17 Pro Max", "iPhone 17 Pro", "iPhone 17e", "iPad Pro 13"]),
                        "iPhone 17 Pro")
+        func runtime(_ id: String, _ version: String, _ types: [String]) -> [String: Any] {
+            ["identifier": id, "version": version, "platform": "iOS", "isAvailable": true,
+             "supportedDeviceTypes": types.map { ["name": $0] }]
+        }
+        XCTAssertEqual(SimPlanner.defaultDeviceType([
+            runtime("iOS-27-2-iPhone19-4", "27.2", ["iPhone Duo"]),
+            runtime("iOS-27-2", "27.2", ["iPhone 18 Pro", "iPhone 18", "iPad Pro 13"]),
+            runtime("iOS-27-1", "27.1", ["iPhone 17 Pro"]),
+        ]), "iPhone 18 Pro", "a Duo-only runtime of the newest version is passed over")
 
         let out = base.appendingPathComponent("env.txt").path
         var running: Set<String> = ["already.there"]

@@ -129,6 +129,19 @@ extension SimPlanner {
         return apps
     }
 
+    /// The newest `iPhone N Pro` of the newest installed iOS runtime that has one, from
+    /// `simctl list runtimes -j`. A runtime that supports no iPhone Pro (one made for a single
+    /// device, such as an iPhone Duo runtime of the same version) is passed over.
+    public static func defaultDeviceType(_ runtimes: [[String: Any]]) -> String? {
+        func version(_ r: [String: Any]) -> [Int] { (r["version"] as? String ?? "").split(separator: ".").map { Int($0) ?? 0 } }
+        return runtimes
+            .filter { $0["isAvailable"] as? Bool == true && ($0["platform"] as? String ?? $0["name"] as? String ?? "").hasPrefix("iOS") }
+            .sorted { version($1).lexicographicallyPrecedes(version($0)) }
+            .lazy
+            .compactMap { newestIPhonePro(($0["supportedDeviceTypes"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }) }
+            .first
+    }
+
     /// The newest `iPhone N Pro` among device type names, the default for `sim run`.
     public static func newestIPhonePro(_ names: [String]) -> String? {
         names.compactMap { name -> (Int, String)? in
@@ -147,16 +160,11 @@ extension SimHost {
         })
     }
 
-    /// The newest `iPhone N Pro` the newest installed iOS runtime supports.
+    /// The default device type for `sim run` (see `SimPlanner.defaultDeviceType`).
     static func defaultDeviceType() -> String? {
         guard let data = Shell.run("xcrun", ["simctl", "list", "runtimes", "-j"], timeout: 60).output.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let runtimes = root["runtimes"] as? [[String: Any]] else { return nil }
-        func version(_ r: [String: Any]) -> [Int] { (r["version"] as? String ?? "").split(separator: ".").map { Int($0) ?? 0 } }
-        let newest = runtimes
-            .filter { $0["isAvailable"] as? Bool == true && ($0["platform"] as? String ?? $0["name"] as? String ?? "").hasPrefix("iOS") }
-            .max { version($0).lexicographicallyPrecedes(version($1)) }
-        let names = (newest?["supportedDeviceTypes"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        return SimPlanner.newestIPhonePro(names)
+        return SimPlanner.defaultDeviceType(runtimes)
     }
 }
