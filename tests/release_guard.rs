@@ -121,7 +121,7 @@ fn a_second_concurrent_release_is_refused() {
     wait_for(|| started(&kit));
     let second = finish(release(&kit, "9.9.1", false));
     assert_eq!(second.status.code(), Some(75), "{}", String::from_utf8_lossy(&second.stderr));
-    assert!(String::from_utf8_lossy(&second.stderr).contains("pressroom:release"));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("hold pressroom:release was not taken"), "refused before building");
     fs::write(kit.root.join("go"), "").unwrap();
     let first = finish(first);
     assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
@@ -164,4 +164,20 @@ fn a_release_over_an_existing_tag_or_off_main_is_refused() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not origin/main"));
     assert!(gh_log(&kit).is_empty());
     assert!(!kit.root.join("hold").exists());
+}
+
+#[test]
+fn a_release_whose_hold_lapsed_during_the_build_publishes_nothing() {
+    let kit = kit("lapsed");
+    let child = release(&kit, "9.9.6", true);
+    wait_for(|| started(&kit));
+    // The hold lapses and another release takes it.
+    fs::write(kit.root.join("hold/by"), "another-release\n").unwrap();
+    fs::write(kit.root.join("go"), "").unwrap();
+    let out = finish(child);
+    assert_eq!(out.status.code(), Some(75), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no longer this run's"));
+    assert!(gh_log(&kit).is_empty());
+    assert!(!origin_tags(&kit).contains("v9.9.6"));
+    assert_eq!(fs::read_to_string(kit.root.join("hold/by")).unwrap(), "another-release\n", "the other release keeps its hold");
 }

@@ -27,9 +27,15 @@ release_tag_exists() {
     [ -n "$remote" ]
 }
 
+# origin's main as origin says it now (ls-remote: nothing else in the checkout can change the answer).
 release_main() {
-    git -C "$release_root" fetch -q origin main || release_refuse "cannot fetch origin main"
-    git -C "$release_root" rev-parse FETCH_HEAD
+    tip=$(git -C "$release_root" ls-remote origin refs/heads/main | cut -f1) || release_refuse "cannot read origin main"
+    [ -n "$tip" ] || release_refuse "origin has no main"
+    echo "$tip"
+}
+
+release_take_hold() {
+    GALLEY_SESSION=$release_session "$galley_cmd" hold "$release_hold" --hours 6 --why "release $1" 2>&1
 }
 
 # release_start ROOT VERSION: take the hold and check where the build starts. Sets release_commit.
@@ -37,16 +43,19 @@ release_start() {
     release_root=$1
     galley_cmd=${GALLEY:-galley}
     command -v "$galley_cmd" >/dev/null 2>&1 || release_refuse "galley is not on PATH (set GALLEY): a release needs the floor hold"
-    release_session="release-$(hostname | cut -d. -f1)-$$-$(date +%s)"
+    release_session="release-$(hostname | cut -d. -f1)-$$-$(date +%s)-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
     trap release_end EXIT
     trap 'exit 130' INT TERM HUP
+    # Set before asking, so a signal between the floor recording the hold and the answer still frees
+    # it; freeing a hold this session does not have only fails.
+    release_holding=1
     held=0
-    out=$(GALLEY_SESSION=$release_session "$galley_cmd" hold "$release_hold" --hours 6 --why "release $2" 2>&1) || held=$?
+    out=$(release_take_hold "$2") || held=$?
     if [ "$held" -ne 0 ]; then
+        release_holding=0
         echo "$out" >&2
         release_refuse "the floor hold $release_hold was not taken (another release runs, or the floor cannot be reached)"
     fi
-    release_holding=1
     [ -z "$(git -C "$release_root" status --porcelain --untracked-files=no)" ] || release_refuse "the checkout has uncommitted changes"
     release_commit=$(git -C "$release_root" rev-parse HEAD)
     main=$(release_main)
@@ -62,6 +71,9 @@ release_publish() {
     main=$(release_main)
     [ "$release_commit" = "$main" ] || release_refuse "origin/main moved to $main while $release_commit was built; release again from main"
     ! release_tag_exists "$version" || release_refuse "tag v$version appeared while it was built"
+    # Still ours? The hold lapses after its hours; one that lapsed during a long build may be
+    # another release's now. Asking again succeeds only for the session that holds it.
+    out=$(release_take_hold "$version") || { echo "$out" >&2; release_refuse "the floor hold $release_hold is no longer this run's"; }
     git -C "$release_root" push -q origin "$release_commit:refs/tags/v$version" || release_refuse "origin refused tag v$version"
     notes=${RELEASE_NOTES:-}
     if [ -n "$notes" ]; then
@@ -74,6 +86,7 @@ release_publish() {
 release_end() {
     if [ "${release_holding:-0}" = 1 ]; then
         release_holding=0
-        GALLEY_SESSION=$release_session "$galley_cmd" release "$release_hold" >/dev/null 2>&1 || echo "release.sh: could not free $release_hold; it lapses by itself" >&2
+        GALLEY_SESSION=$release_session "$galley_cmd" release "$release_hold" >/dev/null 2>&1 ||
+            { sleep 5; GALLEY_SESSION=$release_session "$galley_cmd" release "$release_hold" >/dev/null 2>&1; } || echo "release.sh: could not free $release_hold; it lapses by itself" >&2
     fi
 }
