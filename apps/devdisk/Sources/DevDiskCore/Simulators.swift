@@ -40,6 +40,9 @@ public struct SimLimits: Sendable {
     /// Shut-down temporary simulators are deleted after this long unused.
     public var tempAge: TimeInterval = 24 * 3600
     public var tempPattern = "(?i)(^|[-_ ])(te?mp)([-_ ]|$)"
+    /// How long an unleased simulator stays in use after it was last seen driven, and how long
+    /// leftover apps alone hold it (`$DEVDISK_SIM_GRACE`, default 15m).
+    public var strayGrace: TimeInterval = 15 * 60
     /// How long a boot may take to bring up SpringBoard (`$DEVDISK_SIM_BOOT_MINUTES`, default 5).
     public var bootTimeout: TimeInterval = 300
 
@@ -52,8 +55,15 @@ public struct SimLimits: Sendable {
         maxBooted = positive(conf) ?? positive(environment["DEVDISK_MAX_BOOTED"]) ?? max(1, Int(memoryBytes >> 30) / 32)
         leaseTTL = environment["DEVDISK_SIM_TTL"].flatMap(parseDuration).flatMap { $0 > 0 ? $0 : nil } ?? 3600
         leaseIdle = environment["DEVDISK_SIM_IDLE"].flatMap(parseDuration).flatMap { $0 > 0 ? $0 : nil } ?? 20 * 60
+        if let grace = environment["DEVDISK_SIM_GRACE"].flatMap(parseDuration), grace >= 0 { strayGrace = grace }
         if let minutes = environment["DEVDISK_SIM_BOOT_MINUTES"].flatMap(Double.init), minutes > 0 { bootTimeout = minutes * 60 }
     }
+}
+
+public struct SimUse: Equatable, Sendable {
+    public var driven: Set<String> = []
+    public var apps: Set<String> = []
+    public var all: Set<String> { driven.union(apps) }
 }
 
 public struct ReapAction: Codable, Equatable, Sendable {
@@ -188,13 +198,14 @@ public enum SimPlanner {
         }
     }
 
-    /// Simulators in use right now: an app that is not part of the runtime (anything installed
-    /// into the device, which includes a test runner) is running inside it, or a tool on the Mac
-    /// (`xcodebuild`, `xctest`, `xcrun`/`simctl`) names its UDID on the command line.
+    /// What uses each simulator right now. *Driven*: a test runner (`*-Runner.app`, XCTRunner, an
+    /// `.xctest`) runs inside it, or a tool on the Mac (`xcodebuild`, `xctest`, `xcrun`/`simctl`)
+    /// names its UDID or its name on the command line. *Apps*: an app installed into it runs, with
+    /// nothing driving it (a leftover of finished tests, or a person's app).
     /// Not use: an app extension (`.appex`, such as a widget) the system keeps alive after its app
     /// and tests are gone, and a `simctl spawn <udid> notifyutil` watcher, which only listens.
-    /// Input is the output of `ps -axo pid=,ppid=,rss=,etime=,command=`.
-    public static func activity(psOutput: String) -> Set<String> {
+    /// Input is the output of `ps -axo pid=,ppid=,rss=,etime=,command=`; `names` maps UDID to name.
+    public static func use(psOutput: String, names: [String: String] = [:]) -> SimUse {
         var parent: [Int: Int] = [:]
         var commands: [Int: Substring] = [:]
         var roots: [Int: String] = [:]
@@ -217,16 +228,31 @@ public enum SimPlanner {
             }
             return roots[current]
         }
+        /// Whether `command` names `name` as a whole word: `devdisk-iPhone-18-Pro-1` is not `…-10`.
+        func mentions(_ command: Substring, _ name: String) -> Bool {
+            var search = command.startIndex..<command.endIndex
+            while let found = command.range(of: name, range: search) {
+                let before = found.lowerBound == command.startIndex ? nil : command[command.index(before: found.lowerBound)]
+                let after = found.upperBound == command.endIndex ? nil : command[found.upperBound]
+                let edge = { (c: Character?) in c.map { !($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") } ?? true }
+                if edge(before) && edge(after) { return true }
+                search = found.upperBound..<command.endIndex
+            }
+            return false
+        }
         let tools: Set<String> = ["xcodebuild", "xctest", "xcrun", "simctl"]
-        var active: Set<String> = []
+        let known = Set(roots.values).union(names.keys)
+        var use = SimUse()
         for (pid, command) in commands where roots[pid] == nil {
             if let udid = simulator(of: pid) {
                 // Judge by the executable, not its arguments. A path with a space cuts this short,
                 // which only ever counts more as use.
                 let executable = command.split(separator: " ").first ?? ""
                 let installed = executable.contains("/data/Containers/Bundle/Application/") && !executable.contains(".appex/")
-                if installed || command.contains("XCTRunner") || command.contains(".xctest") {
-                    active.insert(udid)
+                if executable.contains("-Runner.app/") || command.contains("XCTRunner") || command.contains(".xctest") {
+                    use.driven.insert(udid)
+                } else if installed {
+                    use.apps.insert(udid)
                 }
             } else {
                 let tool = command.split(separator: " ").first.map { String($0.split(separator: "/").last ?? "") } ?? ""
@@ -235,10 +261,29 @@ public enum SimPlanner {
                 let words = command.split(separator: " ")
                 if let simctl = words.firstIndex(where: { $0.split(separator: "/").last == "simctl" }), words.count > simctl + 3,
                    words[simctl + 1] == "spawn", words[simctl + 3].split(separator: "/").last == "notifyutil" { continue }
-                for udid in Set(roots.values) where command.contains(udid) { active.insert(udid) }
+                for udid in known where command.contains(udid) || names[udid].map({ mentions(command, $0) }) == true {
+                    use.driven.insert(udid)
+                }
             }
         }
-        return active
+        return use
+    }
+
+    /// The one in-use verdict, for status, acquire, reap and the stray rule alike.
+    /// A driven device is in use. A leased device running its apps is in use (its lease covers
+    /// them). An unleased device stays in use for `grace` after it was last seen driven, so a test
+    /// queue between two runs keeps its device; leftover apps alone hold it only for that grace,
+    /// counted from when devdisk first saw them. `seen` remembers, per unleased device, when.
+    public static func inUse(_ use: SimUse, leased: Set<String>, seen: inout [String: Date], now: Date,
+                             grace: TimeInterval) -> Set<String> {
+        for udid in leased { seen[udid] = nil }
+        for udid in use.driven where !leased.contains(udid) { seen[udid] = now }
+        for udid in use.apps where !leased.contains(udid) && seen[udid] == nil { seen[udid] = now }
+        // A record past its grace goes once nothing of the device's is left running.
+        seen = seen.filter { udid, at in now.timeIntervalSince(at) < grace || use.apps.contains(udid) }
+        var inUse = use.driven.union(use.apps.intersection(leased))
+        for (udid, at) in seen where now.timeIntervalSince(at) < grace { inUse.insert(udid) }
+        return inUse
     }
 
     /// Marks the simulator leases whose device is in use now, and renews them: a lease is never
@@ -334,8 +379,29 @@ enum SimHost {
         SimPlanner.usage(psOutput: processes())
     }
 
-    static func activity() -> Set<String> {
-        SimPlanner.activity(psOutput: processes())
+    static func use(_ devices: [SimDevice]? = nil, psOutput: String? = nil) -> SimUse {
+        let names = Dictionary((devices ?? self.devices()).map { ($0.udid, $0.name) }, uniquingKeysWith: { a, _ in a })
+        return SimPlanner.use(psOutput: psOutput ?? processes(), names: names)
+    }
+
+    /// The in-use verdict now (`SimPlanner.inUse`), remembering unleased use in sim-seen.json.
+    static func inUse(store: LeaseStore, limits: SimLimits, devices: [SimDevice]? = nil, psOutput: String? = nil,
+                      now: Date = Date()) -> Set<String> {
+        let leased = Set(SimPlanner.active(store.read(), now: now).filter { $0.kind == .simulator }.map(\.id))
+        let url = store.url.deletingLastPathComponent().appendingPathComponent("sim-seen.json")
+        var seen = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: Date].self, from: $0) } ?? [:]
+        let verdict = SimPlanner.inUse(use(devices, psOutput: psOutput), leased: leased, seen: &seen, now: now, grace: limits.strayGrace)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(seen).write(to: url, options: .atomic)
+        return verdict
+    }
+
+    /// Forgets the unleased use seen on `udids` (their lease just ended: that use was the lease's).
+    static func forget(_ udids: [String], store: LeaseStore) {
+        let url = store.url.deletingLastPathComponent().appendingPathComponent("sim-seen.json")
+        guard var seen = (try? Data(contentsOf: url)).flatMap({ try? JSONDecoder().decode([String: Date].self, from: $0) }) else { return }
+        for udid in udids { seen[udid] = nil }
+        try? JSONEncoder().encode(seen).write(to: url, options: .atomic)
     }
 
     /// Percent of memory the kernel considers available, the figure Activity Monitor's pressure graph follows.
