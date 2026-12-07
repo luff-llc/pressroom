@@ -4,8 +4,12 @@
 # Usage: scripts/release.sh VERSION    (VERSION must equal Cargo.toml's)
 # Needs: LUFF LLC's Developer ID in the keychain, and `asc` signed in with an App Store
 # Connect API key of the LUFF LLC team (asc auth status). Start it through pressroom:
-#   pressroom run --threads 4 --memory-gb 6 --lane pressroom-release -- apps/menubar/scripts/release.sh 0.1.0
-# Writes dist/<VERSION>/Pressroom-<VERSION>-macOS-arm64.zip and prints its SHA-256.
+#   pressroom run --threads 4 --memory-gb 6 -- apps/menubar/scripts/release.sh 0.1.0
+# Run it from a clean checkout of origin/main. It takes the floor hold `pressroom:release` itself
+# (a pressroom lane is not a lock), writes dist/<VERSION>/Pressroom-<VERSION>-macOS-arm64.zip,
+# prints its SHA-256, then tags and publishes the GitHub release, refusing if main moved or the
+# tag appeared meanwhile (release-guard.sh). RELEASE_NOTES=FILE gives the notes. The tap's
+# formula is bumped after it.
 set -eu
 version=$1
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -13,6 +17,8 @@ root=$(cd "$here/../.." && pwd)
 cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
 [ "$cargo_version" = "$version" ] || { echo "release.sh: Cargo.toml says $cargo_version, not $version" >&2; exit 64; }
 [ "$(uname -m)" = "arm64" ] || { echo "release.sh: build on Apple silicon" >&2; exit 64; }
+. "$here/scripts/release-guard.sh"
+release_start "$root" "$version"
 out="$root/dist/$version"
 rm -rf "$out" && mkdir -p "$out"
 
@@ -45,4 +51,5 @@ spctl --assess --type execute --verbose "$app"
 # them out as `._` files inside the app and break its seal.
 ditto -c -k --norsrc --noextattr --keepParent "$app" "$zip"
 ! unzip -Z1 "$zip" | grep -q -e '__MACOSX/' -e '/\._' || { echo "release.sh: zip carries ._ entries" >&2; exit 1; }
-shasum -a 256 "$zip" | tee "$zip.sha256"
+(cd "$out" && shasum -a 256 "$(basename "$zip")") | tee "$zip.sha256"
+release_publish "$version" "$zip" "$zip.sha256"
