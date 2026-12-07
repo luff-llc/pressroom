@@ -37,6 +37,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `grace_hours` | `24` | A path changed more recently than this is not removable |
 | `managed` | | A further folder a cleanup tool may touch. Repeatable. |
 | `cap` | `hold` | `hold`: a running job is held to its grant by the best means here (rule 23). `stop`: held by stopping, even where a scope would work. `measure`: its use is measured and charged (rule 24), not held. |
+| `sim_max_booted` | RAM / 32 GB, at least 1 | Booted simulators allowed at once. Read by devdisk's simulator pool (`press sim`, `devdisk sim`); pressroom only checks it is a whole number above 0. `DEVDISK_MAX_BOOTED` counts only when this is unset. |
 | `lane_budget_gb` | 15 a slot, at most a tenth of the disk | The most one lane's slots may hold together. Over it, older builds and those of the least recently used work trees are pruned (rules 32 to 35). Above 0. Unset, each lane's budget is 15 GB for each of its slots, and never more than a tenth of the disk the home is on. |
 | `cap_memory` | `offer` | The memory a job may not pass where memory can be held (rule 23): `offer`, all the memory offered, so the reserve is never taken; or `grant`, what the job asked for. |
 | `device_slots` | `1` | How many jobs that run an emulator or simulator (`--device`, rule 27) may run at once. `0` refuses them. |

@@ -256,6 +256,13 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
                         * GB as f64) as u64,
                 )
             }
+            // The simulator pool's cap. devdisk reads it; checked here so a typing
+            // mistake stops the daemon instead of silently lifting the cap.
+            "sim_max_booted" => {
+                if !value.parse::<u32>().is_ok_and(|n| n > 0) {
+                    return Err(bad("sim_max_booted is a whole number above 0"));
+                }
+            }
             "cleaner" => {
                 let program = Path::new(value);
                 if !program.is_absolute() || program.parent().is_none() {
@@ -767,6 +774,12 @@ mod tests {
         .unwrap();
         let c = load_config(&layout, 64 * GB).unwrap();
         assert_eq!(c.name, "omarchy");
+        fs::write(layout.config(), "sim_max_booted = 3\n").unwrap();
+        assert!(load_config(&layout, GB).is_ok());
+        for bad in ["sim_max_booted = 0\n", "sim_max_booted = 2.5\n", "sim_max_booted = many\n"] {
+            fs::write(layout.config(), bad).unwrap();
+            assert!(load_config(&layout, GB).is_err(), "{bad}");
+        }
         assert_eq!(c.limits.kind, Kind::Worker);
         assert_eq!(c.limits.share_away, 1.0);
         assert_eq!(c.limits.memory_reserve, 4 * GB);

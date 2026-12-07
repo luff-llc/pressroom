@@ -53,7 +53,8 @@ enum SimCommand {
       so renew a lease you mean to keep through a long pause.
 
     LIMITS
-      --max-booted <n>   booted simulators allowed at once (default RAM/32GB, or $DEVDISK_MAX_BOOTED)
+      --max-booted <n>   booted simulators allowed at once (default `sim_max_booted` in
+                         ~/.pressroom/machine.conf, else $DEVDISK_MAX_BOOTED, else RAM/32GB)
       --pool-max <n>     pooled devices per device type and runtime (default 3)
 
     Leases are kept in ~/.local/state/devdisk/leases.json. The owner is any stable id for the

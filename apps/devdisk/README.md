@@ -140,8 +140,8 @@ devdisk sim reap            # dry run; add --apply
 - `release --lease` and `release --udid` end exactly one lease. `release --owner` ends the owner's
   only lease and refuses when it holds several, unless `--all` is given. A simulator another lease
   still holds is never shut down or erased.
-- `--boot` is refused when `--max-booted` simulators are already up (default RAM / 32 GB, or
-  `$DEVDISK_MAX_BOOTED`) or less than 20% of memory is available.
+- `--boot` is refused when `--max-booted` simulators are already up (`sim_max_booted` in
+  `~/.pressroom/machine.conf`, so press and devdisk agree; else `$DEVDISK_MAX_BOOTED`; else RAM / 32 GB) or less than 20% of memory is available.
 - Exit code 3 means no capacity. The output (and `--json`) lists the leases holding simulators
   and any booted without a lease, so a coordinator can ask the holder to release.
 - Leases last `--ttl`, or `$DEVDISK_SIM_TTL`, default 1h; `renew` extends one (`--lease`) or all of

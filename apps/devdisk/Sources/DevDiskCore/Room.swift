@@ -21,13 +21,7 @@ public struct RoomPlan: Codable, Sendable {
 
     /// Pressroom's floor from its `machine.conf`, or 20 GB.
     public static func floor(home: URL) -> Int64 {
-        let conf = PressroomLeases.folder(home: home).appendingPathComponent("machine.conf")
-        let text = (try? String(contentsOf: conf, encoding: .utf8)) ?? ""
-        for line in text.split(separator: "\n") {
-            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            if parts.count == 2, parts[0] == "disk_floor_gb", let gb = Double(parts[1]) { return Int64(gb * Double(1 << 30)) }
-        }
-        return 20 << 30
+        MachineConf.value("disk_floor_gb", home: home).flatMap(Double.init).map { Int64($0 * Double(1 << 30)) } ?? 20 << 30
     }
 
     public static func plan(need: Int64, floor: Int64, volume: VolumeStatus, scan: () -> ScanReport) -> RoomPlan {
@@ -43,5 +37,24 @@ public struct RoomPlan: Codable, Sendable {
         plan.coverable = plan.findingsBytes >= missing
         plan.command = ["devdisk", "clean", "--need", String(missing), "--apply"]
         return plan
+    }
+}
+
+/// Pressroom's `~/.pressroom/machine.conf` (or `$PRESSROOM_HOME/machine.conf`): `key = value`
+/// lines, `#` starts a comment. One file holds the machine's limits, so press, devdisk and the
+/// daemon read the same ones.
+public enum MachineConf {
+    public static func value(_ key: String, text: String) -> String? {
+        for line in text.split(separator: "\n") {
+            let content = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            let parts = content.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2, parts[0] == key { return parts[1] }
+        }
+        return nil
+    }
+
+    public static func value(_ key: String, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
+        let conf = PressroomLeases.folder(home: home).appendingPathComponent("machine.conf")
+        return (try? String(contentsOf: conf, encoding: .utf8)).flatMap { value(key, text: $0) }
     }
 }
