@@ -43,10 +43,13 @@ public struct SimLimits: Sendable {
     /// How long a boot may take to bring up SpringBoard (`$DEVDISK_SIM_BOOT_MINUTES`, default 5).
     public var bootTimeout: TimeInterval = 300
 
+    /// `maxBooted` is `sim_max_booted` from machine.conf, so press and devdisk always agree;
+    /// `$DEVDISK_MAX_BOOTED` only when the conf has none; else RAM / 32 GB.
     public init(memoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
-                environment: [String: String] = ProcessInfo.processInfo.environment) {
-        maxBooted = environment["DEVDISK_MAX_BOOTED"].flatMap(Int.init).flatMap { $0 > 0 ? $0 : nil }
-            ?? max(1, Int(memoryBytes >> 30) / 32)
+                environment: [String: String] = ProcessInfo.processInfo.environment,
+                conf: String? = MachineConf.value("sim_max_booted")) {
+        let positive = { (text: String?) in text.flatMap(Int.init).flatMap { $0 > 0 ? $0 : nil } }
+        maxBooted = positive(conf) ?? positive(environment["DEVDISK_MAX_BOOTED"]) ?? max(1, Int(memoryBytes >> 30) / 32)
         leaseTTL = environment["DEVDISK_SIM_TTL"].flatMap(parseDuration).flatMap { $0 > 0 ? $0 : nil } ?? 3600
         leaseIdle = environment["DEVDISK_SIM_IDLE"].flatMap(parseDuration).flatMap { $0 > 0 ? $0 : nil } ?? 20 * 60
         if let minutes = environment["DEVDISK_SIM_BOOT_MINUTES"].flatMap(Double.init), minutes > 0 { bootTimeout = minutes * 60 }

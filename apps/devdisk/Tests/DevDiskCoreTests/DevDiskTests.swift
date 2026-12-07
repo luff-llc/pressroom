@@ -162,7 +162,7 @@ final class DevDiskTests: XCTestCase {
     }
 
     func testPickReusesPoolBeforeCreating() {
-        var limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
+        var limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
         limits.poolMax = 2
         let now = Date()
         let pick = { (devices: [SimDevice], leases: [Lease]) in
@@ -187,7 +187,7 @@ final class DevDiskTests: XCTestCase {
     }
 
     func testBootRefusedOverLimits() {
-        var limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
+        var limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
         XCTAssertEqual(limits.maxBooted, 2)
         limits.minFreePercent = 20
         let booted = [device("a", "U1", state: "Booted"), device("b", "U2", state: "Booted")]
@@ -197,7 +197,7 @@ final class DevDiskTests: XCTestCase {
     }
 
     func testReapPlan() {
-        let limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
+        let limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
         let devices = [
             device("iPhone 18 Pro", "IDLE", state: "Booted"),
             device("devdisk-iPhone-18-Pro-1", "LEASED", state: "Booted"),
@@ -232,17 +232,28 @@ final class DevDiskTests: XCTestCase {
     }
 
     func testLeaseLengthsComeFromTheEnvironment() {
-        let plain = SimLimits(memoryBytes: 64 << 30, environment: [:])
+        let plain = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
         XCTAssertEqual(plain.leaseTTL, 3600, "a lease lasts an hour by default")
         XCTAssertEqual(plain.leaseIdle, 1200)
         let set = SimLimits(memoryBytes: 64 << 30,
-                            environment: ["DEVDISK_SIM_TTL": "45m", "DEVDISK_SIM_IDLE": "10m", "DEVDISK_MAX_BOOTED": "5"])
+                            environment: ["DEVDISK_SIM_TTL": "45m", "DEVDISK_SIM_IDLE": "10m", "DEVDISK_MAX_BOOTED": "5"], conf: nil)
         XCTAssertEqual(set.leaseTTL, 2700)
         XCTAssertEqual(set.leaseIdle, 600)
         XCTAssertEqual(set.maxBooted, 5)
-        let junk = SimLimits(memoryBytes: 64 << 30, environment: ["DEVDISK_SIM_TTL": "soon", "DEVDISK_MAX_BOOTED": "0"])
+        let junk = SimLimits(memoryBytes: 64 << 30, environment: ["DEVDISK_SIM_TTL": "soon", "DEVDISK_MAX_BOOTED": "0"], conf: nil)
         XCTAssertEqual(junk.leaseTTL, 3600, "an unreadable value falls back to the default")
         XCTAssertEqual(junk.maxBooted, 2)
+
+        // One cap for press and devdisk: machine.conf wins over the environment, which press strips.
+        let conf = "# limits\ndisk_floor_gb = 20\nsim_max_booted = 3   # swap filled at 5\n"
+        XCTAssertEqual(MachineConf.value("sim_max_booted", text: conf), "3")
+        XCTAssertEqual(MachineConf.value("disk_floor_gb", text: conf), "20")
+        XCTAssertNil(MachineConf.value("cleaner", text: conf))
+        XCTAssertEqual(SimLimits(memoryBytes: 64 << 30, environment: ["DEVDISK_MAX_BOOTED": "5"],
+                                 conf: MachineConf.value("sim_max_booted", text: conf)).maxBooted, 3)
+        XCTAssertEqual(SimLimits(memoryBytes: 64 << 30, environment: [:], conf: "3").maxBooted, 3, "the same with press's clean environment")
+        XCTAssertEqual(SimLimits(memoryBytes: 64 << 30, environment: ["DEVDISK_MAX_BOOTED": "5"], conf: "0").maxBooted, 5,
+                       "an unusable conf value falls back")
     }
 
     /// A boot counts only once SpringBoard runs inside that device; a device that crash-loops is
@@ -358,14 +369,14 @@ final class DevDiskTests: XCTestCase {
         // With nothing using it, a stray is still never taken while its lease is live.
         XCTAssertEqual(SimPlanner.strays(devices: devices, leases: leases, inUse: [], now: now).map(\.udid), [widget, watched])
 
-        let limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
+        let limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
         let usage = SimPlanner.usage(psOutput: ps)
         let reaped = SimPlanner.reap(devices: devices, usage: usage, leases: leases, limits: limits, now: now, inUse: inUse)
         XCTAssertEqual(reaped.map(\.udid), [widget, watched], "reap shuts pooled strays down after the lease idle time")
     }
 
     func testIdleLeasesCountFromLastUse() {
-        var limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
+        var limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
         limits.leaseIdle = 1200
         let now = Date()
         func sim(_ id: String, age: Double, lastActive: Double? = nil) -> Lease {
@@ -384,7 +395,7 @@ final class DevDiskTests: XCTestCase {
 
     func testADeviceInUseIsNeverHandedToAnotherRun() {
         // A test queue leased U1 an hour ago; its UI tests are still running when its lease ends.
-        let limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
+        let limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
         let now = Date()
         let one = device("devdisk-iPhone-18-Pro-1", "U1", state: "Booted")
         let two = device("devdisk-iPhone-18-Pro-2", "U2")
