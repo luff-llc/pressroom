@@ -83,10 +83,10 @@ struct Waiter {
     cleaned: Option<admit::Cleaned>,
     /// How much of the disk this request will write.
     disk: u64,
-    /// Whether disk alone held it at its last pass, and since when and how often later
-    /// work has passed it (rule 5).
-    on_disk: bool,
-    disk_hold: Option<admit::DiskHold>,
+    /// Whether only room (threads, memory or disk) held it at its last pass, and since when
+    /// and how often later work has passed it (rule 5).
+    held_back: bool,
+    hold: Option<admit::Hold>,
 }
 
 struct Cleaning {
@@ -258,11 +258,11 @@ impl Shared {
             return None;
         }
         let at = now();
-        let (cleaned, hold) = state
+        let cleaned = state
             .waiting
             .iter()
             .find(|w| w.request.seq == seq)
-            .map_or((None, None), |w| (w.cleaned, w.disk_hold));
+            .and_then(|w| w.cleaned);
         // Rule 39: once per change in free disk or ended job, at most every CLEAN_GAP.
         let next = admit::clean_next(cleaned.as_ref(), free, state.ended, at);
         if next.is_ok() {
@@ -292,19 +292,6 @@ impl Shared {
                     "; next check in {} (sooner after a job ends or free disk moves by 1 GB)",
                     ago(next.saturating_sub(at))
                 ));
-            }
-        }
-        if let Some(hold) = hold.filter(|h| h.passed > 0 || !h.may_be_passed(at)) {
-            if hold.may_be_passed(at) {
-                reason.push_str(&format!(
-                    "; {} later job{} started past it, it holds the queue after {} more or in {}",
-                    hold.passed,
-                    if hold.passed == 1 { "" } else { "s" },
-                    admit::PASS_LIMIT - hold.passed,
-                    ago((hold.since + admit::PASS_SECS).saturating_sub(at))
-                ));
-            } else {
-                reason.push_str("; it now holds the queue until it fits");
             }
         }
         Some(reason)
@@ -785,8 +772,8 @@ fn run(
             reason: String::new(),
             cleaned: None,
             disk,
-            on_disk: false,
-            disk_hold: None,
+            held_back: false,
+            hold: None,
         });
         seq
     };
@@ -801,14 +788,15 @@ fn run(
         let mut state = shared.lock();
         let in_use = state.in_use();
         let limits = state.config.limits.clone();
-        // Work held only by disk may be passed by work that fits on disk now, for a while
-        // (rule 5). Work inside a running job needs no disk of its own.
+        // Work held back only for room may be passed by work that fits now, for a while (rule
+        // 5): admission below still checks that this one's threads and memory fit, and here
+        // that its disk does. Work inside a running job needs no disk of its own.
         let fits = within.is_some()
             || state.measured.disk_free >= limits.disk_floor.saturating_add(disk);
-        let held: Vec<(Request, Option<admit::DiskHold>)> = state
+        let held: Vec<(Request, Option<admit::Hold>)> = state
             .waiting
             .iter()
-            .map(|w| (w.request.clone(), w.disk_hold.filter(|_| w.on_disk)))
+            .map(|w| (w.request.clone(), w.hold.filter(|_| w.held_back)))
             .collect();
         let passing = admit::passable(&held, seq, fits, now());
         // Work inside a running job, and work that waits only for a device slot, holds up
@@ -864,6 +852,13 @@ fn run(
                 ahead,
             ),
         };
+        // Held back only for threads or memory: first in line (after any it may pass), not
+        // waiting for a device slot, and not held by its person.
+        let mut held_back = outer.is_none()
+            && ahead == 0
+            && matches!(decision, Decision::Wait { .. })
+            && !admit::waits_for_device(&limits, in_use, &me)
+            && state.said(now()) != Said::Hold;
         if let Decision::Wait { reason } = &mut decision {
             if admit::waits_for_device(&limits, in_use, &me) {
                 if let Some(j) = state.running.iter().find(|j| j.device) {
@@ -903,11 +898,10 @@ fn run(
                 };
             }
         }
-        let mut on_disk = false;
         if outer.is_none() && matches!(decision, Decision::Admit { .. }) {
             if let Some(reason) = shared.disk_wait(&mut state, seq, disk) {
                 decision = Decision::Wait { reason };
-                on_disk = true;
+                held_back = true;
             }
         }
         match decision {
@@ -919,7 +913,7 @@ fn run(
                     .iter_mut()
                     .filter(|w| passing.contains(&w.request.seq))
                 {
-                    if let Some(hold) = &mut w.disk_hold {
+                    if let Some(hold) = &mut w.hold {
                         hold.passed += 1;
                     }
                 }
@@ -955,16 +949,19 @@ fn run(
                 shared.changed.notify_all();
                 return deny(stream, &holder, reason);
             }
-            Decision::Wait { reason } => {
+            Decision::Wait { mut reason } => {
                 if let Some(w) = state.waiting.iter_mut().find(|w| w.request.seq == seq) {
-                    w.reason = reason.clone();
-                    w.on_disk = on_disk;
-                    if on_disk && w.disk_hold.is_none() {
-                        w.disk_hold = Some(admit::DiskHold {
+                    w.held_back = held_back;
+                    if held_back && w.hold.is_none() {
+                        w.hold = Some(admit::Hold {
                             since: now(),
                             passed: 0,
                         });
                     }
+                    if let Some(hold) = w.hold.filter(|_| held_back) {
+                        reason.push_str(&passing_said(hold, now()));
+                    }
+                    w.reason = reason.clone();
                 }
                 drop(state);
                 let line = obj(vec![
@@ -1831,6 +1828,23 @@ fn status(shared: &Arc<Shared>) -> Value {
 
 /// Text cut to at most `max` bytes at a character boundary, never empty or blank, with
 /// control characters replaced, so Galley's checks never refuse a whole report for one label.
+/// How passing stands for work held back for room (rule 5), said for a person.
+fn passing_said(hold: admit::Hold, at: u64) -> String {
+    if !hold.may_be_passed(at) {
+        return "; it now holds the queue until it fits".into();
+    }
+    if hold.passed == 0 {
+        return String::new();
+    }
+    format!(
+        "; {} later job{} started past it, it holds the queue after {} more or in {}",
+        hold.passed,
+        if hold.passed == 1 { "" } else { "s" },
+        admit::PASS_LIMIT - hold.passed,
+        ago((hold.since + admit::PASS_SECS).saturating_sub(at))
+    )
+}
+
 /// A span of seconds, said for a person.
 fn ago(secs: u64) -> String {
     if secs < 90 {

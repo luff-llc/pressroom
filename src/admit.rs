@@ -343,29 +343,30 @@ pub fn ahead_of(waiting: &[Request], seq: u64) -> usize {
         .count()
 }
 
-/// Work held back only by disk may be passed by later work that fits on disk now (rule 5),
-/// until it has been passed this many times or has waited this long on disk. Then it holds
-/// new starts again, so it is never starved by small work slipping past.
+/// Work held back only for room (threads, memory or disk) may be passed by later work that
+/// fits now (rule 5), until it has been passed this many times or has waited this long. Then
+/// it holds new starts again, so it is never starved by small work slipping past.
 pub const PASS_LIMIT: u32 = 6;
 pub const PASS_SECS: u64 = 20 * 60;
 
-/// How long a wait on disk has gone on and how often later work has passed it.
+/// How long a wait for room has gone on and how often later work has passed it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct DiskHold {
+pub struct Hold {
     pub since: u64,
     pub passed: u32,
 }
 
-impl DiskHold {
+impl Hold {
     pub fn may_be_passed(&self, now: u64) -> bool {
         self.passed < PASS_LIMIT && now.saturating_sub(self.since) < PASS_SECS
     }
 }
 
-/// The waiting requests ahead of `seq` that it may pass: each is held only by disk and
-/// may still be passed, and `seq`'s own disk need fits under the floor now.
+/// The waiting requests ahead of `seq` that it may pass: each is held back only for room
+/// and may still be passed, and `seq`'s own disk need fits under the floor now (its threads
+/// and memory are checked by `decide`).
 pub fn passable(
-    waiting: &[(Request, Option<DiskHold>)],
+    waiting: &[(Request, Option<Hold>)],
     seq: u64,
     fits: bool,
     now: u64,
@@ -835,7 +836,7 @@ mod tests {
 
     #[test]
     fn work_held_only_by_disk_is_passed_by_work_that_fits_until_the_guard() {
-        let head = DiskHold { since: 1000, passed: 0 };
+        let head = Hold { since: 1000, passed: 0 };
         let waiting = vec![
             (req(1, Class::Waiting, 8, 1), Some(head)),
             (req(2, Class::Waiting, 2, 1), None),
@@ -852,9 +853,9 @@ mod tests {
         assert!(passable(&waiting, 1, true, 1060).is_empty());
 
         // The guard: passed PASS_LIMIT times, or waiting PASS_SECS, it holds new starts.
-        let passed = DiskHold { since: 1000, passed: PASS_LIMIT };
+        let passed = Hold { since: 1000, passed: PASS_LIMIT };
         assert!(!passed.may_be_passed(1060));
-        let long = DiskHold { since: 1000, passed: 0 };
+        let long = Hold { since: 1000, passed: 0 };
         assert!(long.may_be_passed(1000 + PASS_SECS - 1));
         assert!(!long.may_be_passed(1000 + PASS_SECS));
         let guarded = vec![(req(1, Class::Waiting, 8, 1), Some(passed)), (req(2, Class::Waiting, 2, 1), None)];
