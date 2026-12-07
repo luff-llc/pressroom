@@ -4,10 +4,14 @@
 #   1. takes the floor hold `pressroom:release` (one release at a time, whoever starts it);
 #   2. starts only from a clean checkout at origin/main, for a version whose tag does not exist;
 #   3. just before publishing, refuses if origin/main has moved past the commit it built or the
-#      tag has appeared, then pushes the tag (a push git refuses if the tag exists) and publishes
-#      the GitHub release on that tag;
-#   4. frees the hold however it ends.
-# Callers do not hold `pressroom:release` themselves: the script's own hold would then refuse.
+#      tag has appeared, then pushes the tag (a push origin refuses if the tag exists) and
+#      publishes the GitHub release on that tag. A commit that lands on main in the seconds
+#      between that last look and the tag push is simply after the release, as one a minute
+#      later would be: the release is main as it was when last checked, never an older build;
+#   4. frees the hold however it ends (a killed run's hold lapses after its hours).
+# Each run is its own floor session, so two runs started from one agent session still exclude
+# each other, and a failing run never frees another's hold. Callers do not hold
+# `pressroom:release` themselves: the script's own hold would then refuse.
 # Tools come from PATH, or from GALLEY and GH for a harness whose PATH lacks them.
 
 release_hold=pressroom:release
@@ -33,15 +37,16 @@ release_start() {
     release_root=$1
     galley_cmd=${GALLEY:-galley}
     command -v "$galley_cmd" >/dev/null 2>&1 || release_refuse "galley is not on PATH (set GALLEY): a release needs the floor hold"
+    release_session="release-$(hostname | cut -d. -f1)-$$-$(date +%s)"
+    trap release_end EXIT
+    trap 'exit 130' INT TERM HUP
     held=0
-    out=$("$galley_cmd" hold "$release_hold" --hours 6 "release $2" 2>&1) || held=$?
+    out=$(GALLEY_SESSION=$release_session "$galley_cmd" hold "$release_hold" --hours 6 --why "release $2" 2>&1) || held=$?
     if [ "$held" -ne 0 ]; then
         echo "$out" >&2
         release_refuse "the floor hold $release_hold was not taken (another release runs, or the floor cannot be reached)"
     fi
     release_holding=1
-    trap release_end EXIT
-    trap 'exit 130' INT TERM HUP
     [ -z "$(git -C "$release_root" status --porcelain --untracked-files=no)" ] || release_refuse "the checkout has uncommitted changes"
     release_commit=$(git -C "$release_root" rev-parse HEAD)
     main=$(release_main)
@@ -69,6 +74,6 @@ release_publish() {
 release_end() {
     if [ "${release_holding:-0}" = 1 ]; then
         release_holding=0
-        "$galley_cmd" release "$release_hold" >/dev/null 2>&1 || echo "release.sh: could not free $release_hold; it lapses by itself" >&2
+        GALLEY_SESSION=$release_session "$galley_cmd" release "$release_hold" >/dev/null 2>&1 || echo "release.sh: could not free $release_hold; it lapses by itself" >&2
     fi
 }

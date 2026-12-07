@@ -53,9 +53,14 @@ fn kit(name: &str) -> Kit {
     fs::create_dir_all(&bin).unwrap();
     script(
         &bin.join("galley"),
-        r#"case $1 in
-hold) mkdir "$STATE/hold" 2>/dev/null || { echo "$2 is held by someone else"; exit 1; } ;;
-release) rmdir "$STATE/hold" ;;
+        // As the real CLI: `hold NAME [--hours N] [--why TEXT]`, anything else refused; a session
+        // that already holds the name holds it again; `release` by another session fails.
+        r#"verb=$1 name=$2; shift 2
+while [ $# -gt 0 ]; do case $1 in --hours|--why) shift 2 ;; *) echo "Give one name: galley hold NAME"; exit 1 ;; esac; done
+case $verb in
+hold) if mkdir "$STATE/hold" 2>/dev/null; then echo "$GALLEY_SESSION" > "$STATE/hold/by"
+      elif [ "$(cat "$STATE/hold/by")" != "$GALLEY_SESSION" ]; then echo "$name is held by someone else"; exit 1; fi ;;
+release) [ "$(cat "$STATE/hold/by" 2>/dev/null)" = "$GALLEY_SESSION" ] || exit 1; rm -r "$STATE/hold" ;;
 esac"#,
     );
     script(&bin.join("gh"), r#"echo "$*" >> "$STATE/gh.log""#);
@@ -76,6 +81,8 @@ release_publish "$2" "$STATE/zip""#
         .env("STATE", &kit.root)
         .env("GALLEY", kit.root.join("bin/galley"))
         .env("GH", kit.root.join("bin/gh"))
+        // Both runs come from one agent session: the script must still tell them apart.
+        .env("GALLEY_SESSION", "one-agent-session")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
