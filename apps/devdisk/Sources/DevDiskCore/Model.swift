@@ -74,6 +74,9 @@ public struct Options: Sendable {
     public var minBytes: Int64 = 100 << 20
     public var tmpDays = 3
     public var artifactDays = 7
+    /// A clean worktree whose commits are merged or pushed, with no pin and no lease, is safe
+    /// once idle this long: a superseded pin checkout, say. Removal is `git worktree remove` (A17).
+    public var worktreeDays = 3
     public var simulatorDays = 30
     public var maxDepth = 7
     /// Paths and globs that are never offered for removal.
