@@ -193,7 +193,10 @@ public enum Claims {
     static func finish(owner: String, apply: Bool, options o: Options, store: ClaimStore,
                        selection: Selection, afterRemoval: (([String]) -> Void)? = nil) throws -> [FinishResult] {
         func finishClaims() -> [FinishResult] {
+            // One claim per folder: the owner's others on it end with it (a claim taken twice).
+            var folders: Set<String> = []
             let mine = live(store).filter { selection.takes($0, owner: owner) }
+                .filter { folders.insert(PressroomLeases.pathKey($0.paths[0])).inserted }
             let activity = o.activity ?? Activity.current(home: o.home)
             if let unreadable = activity.unreadable {
                 return mine.compactMap { claim in
@@ -218,7 +221,11 @@ public enum Claims {
                 guard FileManager.default.fileExists(atPath: path) else {
                     // Removed some other way: the claim protects nothing, so it ends here.
                     guard apply else { return result("gone", "already removed; the claim would end") }
-                    do { try store.release(claim.id); return result("gone", "already removed; the claim ended") }
+                    let ids = store.live().leases.filter { lease in
+                        claimKind(of: lease) != nil && baseHolder(lease.holder) == baseHolder(claim.holder)
+                            && PressroomLeases.pathKey(lease.paths[0]) == PressroomLeases.pathKey(path)
+                    }.map(\.id)
+                    do { for id in Set(ids + [claim.id]) { try store.release(id) }; return result("gone", "already removed; the claim ended") }
                     catch { return result("failed", error.localizedDescription) }
                 }
                 // An app builds against it: the claim ends, the folder stays.
@@ -229,11 +236,18 @@ public enum Claims {
                 }
                 let finding = Finding(category: .tmp, path: path, tier: .safe, reason: "", action: .delete)
                 if let why = Cleaner.refusal(finding, o) { return result("kept", why) }
-                if let pattern = Protection.exclusion(for: path, o) {
+                // The exclusion list keeps devdisk from choosing folders on its own. A worktree its owner
+                // claimed and now finishes leaves wherever it is, through git's own checks below.
+                if kind != .worktree, let pattern = Protection.exclusion(for: path, o) {
                     return result("kept", "protected by the exclusion list (\(pattern))")
                 }
                 let current = store.live()
-                if let why = Claims.blocker(path, except: claim.id, current, index) { return result("kept", why) }
+                // The owner's other claims on this same folder (a claim taken twice) do not keep it.
+                let same = Set(current.leases.filter { lease in
+                    claimKind(of: lease) != nil && baseHolder(lease.holder) == baseHolder(claim.holder)
+                        && PressroomLeases.pathKey(lease.paths[0]) == PressroomLeases.pathKey(path)
+                }.map(\.id)).union([claim.id])
+                if let why = Claims.blocker(path, except: same, current, index) { return result("kept", why) }
                 guard current.leases.contains(where: { $0.id == claim.id }) else {
                     return result("kept", "the claim ended")
                 }
@@ -289,17 +303,21 @@ public enum Claims {
                     }
                 }
 
-                if let why = Claims.blocker(path, except: nil, store.live(), index) { return restore("kept", why) }
+                if let why = Claims.blocker(path, except: same, store.live(), index) { return restore("kept", why) }
+                // Removed below: the owner's other claims on it end with it.
+                func endSame() { for id in same where id != claim.id { try? store.release(id) } }
                 if kind != .worktree, identity(path) != recordedIdentity(claim.holder) {
                     return restore("kept", "not the folder that was claimed (it was moved or replaced)")
                 }
                 if let repo {
                     let removed = Rules.removeWorktree(path, repo: repo)
+                    if removed.ok { endSame() }
                     return removed.ok ? result("removed", "git worktree remove; " + removed.detail)
                         : restore(removed.detail.hasPrefix("kept") ? "kept" : "failed", removed.detail)
                 }
                 do {
                     try FileManager.default.removeItem(atPath: path)
+                    endSame()
                     return result("removed", detail)
                 } catch {
                     return restore("failed", error.localizedDescription)
@@ -325,11 +343,11 @@ public enum Claims {
     /// finishes. Another owner's claim inside it does only while that claim is live: unexpired
     /// (the lease files hold only those) and in use, meaning a running process works in it or
     /// names it, or something in it changed within the last hour. Any other lease keeps it.
-    static func blocker(_ path: String, except own: String?, _ leases: PressroomLeases,
+    static func blocker(_ path: String, except own: Set<String>, _ leases: PressroomLeases,
                         _ index: Protection.InUseIndex, now: Date = Date()) -> String? {
         if let file = leases.unreadable.first { return "pressroom lease file \(file) cannot be read, and it might cover this" }
         let target = PressroomLeases.pathKey(path)
-        for lease in leases.leases where lease.id != own {
+        for lease in leases.leases where !own.contains(lease.id) {
             let claim = claimKind(of: lease) != nil
             for raw in lease.paths {
                 let leased = PressroomLeases.pathKey(raw)
@@ -521,13 +539,26 @@ enum ClaimCommand {
                 if let scope, scope.contains("#") { return fail("--scope cannot contain #") }
                 var holder = Claims.holder(owner, scope: scope)
                 if kind == .cache { holder += Claims.keepMarker + String(keepDays ?? Claims.defaultKeepDays) }
-                let added = try Claims.claim(paths, kind: kind, holder: holder, ttl: ttl, store: store)
-                if json { print(String(decoding: try encoder.encode(added), as: UTF8.self)) }
+                // A git worktree named as a build folder is claimed as what it is: a worktree, which
+                // finish removes only when clean and merged or pushed.
+                let worktrees = kind == .build ? paths.filter { Rules.linkedWorktreeRepository($0) != nil } : []
+                let others = paths.filter { !worktrees.contains($0) }
+                var added: [(ClaimKind, ClaimStore.Receipt)] = []
+                if !worktrees.isEmpty {
+                    added += try Claims.claim(worktrees, kind: .worktree, holder: holder, ttl: ttl, store: store).map { (.worktree, $0) }
+                }
+                if !others.isEmpty {
+                    added += try Claims.claim(others, kind: kind, holder: holder, ttl: ttl, store: store).map { (kind, $0) }
+                }
+                if json { print(String(decoding: try encoder.encode(added.map(\.1)), as: UTF8.self)) }
                 else {
+                    for path in worktrees {
+                        print("note: \(path) is a git worktree, so it is claimed as a worktree (finish removes it only when clean and merged or pushed)")
+                    }
                     let formatter = ISO8601DateFormatter()
-                    for lease in added {
+                    for (claimed, lease) in added {
                         let end = formatter.string(from: Date(timeIntervalSince1970: Double(lease.expires)))
-                        print("claimed \(kind.rawValue) lease \(lease.id) for \(holder) until \(end)")
+                        print("claimed \(claimed.rawValue) lease \(lease.id) for \(holder) until \(end)")
                     }
                 }
             case "claims":
