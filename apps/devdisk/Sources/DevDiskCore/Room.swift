@@ -24,7 +24,10 @@ public struct RoomPlan: Codable, Sendable {
         MachineConf.value("disk_floor_gb", home: home).flatMap(Double.init).map { Int64($0 * Double(1 << 30)) } ?? 20 << 30
     }
 
-    public static func plan(need: Int64, floor: Int64, volume: VolumeStatus, scan: () -> ScanReport) -> RoomPlan {
+    /// `scanOptions` are the scan's own options as given (`--root`, `--min-size`, `--exclude`...),
+    /// carried into the suggested command so its clean finds what this plan found.
+    public static func plan(need: Int64, floor: Int64, volume: VolumeStatus, scanOptions: [String] = [],
+                            scan: () -> ScanReport) -> RoomPlan {
         let (shortfall, overflow) = need.subtractingReportingOverflow(volume.freeBytes - floor)
         let missing = overflow ? Int64.max : max(0, shortfall)
         var plan = RoomPlan(freeBytes: volume.freeBytes, floorBytes: floor, needBytes: need, enough: missing == 0,
@@ -35,7 +38,7 @@ public struct RoomPlan: Codable, Sendable {
         plan.findings = Cleaner.select(scan().findings, request)
         plan.findingsBytes = plan.findings.reduce(0) { $0 + $1.bytes }
         plan.coverable = plan.findingsBytes >= missing
-        plan.command = ["devdisk", "clean", "--need", String(missing), "--apply"]
+        plan.command = ["devdisk", "clean", "--need", String(missing)] + scanOptions + ["--apply"]
         return plan
     }
 }

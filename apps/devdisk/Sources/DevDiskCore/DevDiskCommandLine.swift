@@ -73,6 +73,8 @@ public enum DevDiskCommandLine {
         var categories: Set<Category> = []
         var roots: [URL] = []
         var excludes: [String] = []
+        // Options that shape a scan, kept as given so a suggested clean scans the same way.
+        var scanOptions: [String] = []
 
         func fail(_ message: String) -> Int32 {
             FileHandle.standardError.write(Data("devdisk: \(message)\n".utf8))
@@ -90,22 +92,27 @@ public enum DevDiskCommandLine {
                 guard let raw = value(), let category = Category(rawValue: raw) else { return fail("unknown or missing category") }
                 categories.insert(category)
             case "--root":
+                if let given = args.first { scanOptions += ["--root", given] }
                 guard let raw = value() else { return fail("--root needs a directory") }
                 roots.append(URL(fileURLWithPath: expandTilde(raw, home: options.home)).standardizedFileURL)
             case "--path":
                 guard let raw = value() else { return fail("--path needs a path") }
                 request.paths.append(expandTilde(raw, home: options.home))
             case "--min-size":
+                if let given = args.first { scanOptions += ["--min-size", given] }
                 guard let bytes = value().flatMap(parseBytes) else { return fail("--min-size needs a size such as 500M") }
                 options.minBytes = bytes
                 minGiven = true
             case "--older-than":
+                if let given = args.first { scanOptions += ["--older-than", given] }
                 guard let days = value().flatMap(parseDays) else { return fail("--older-than needs days such as 7d") }
                 options.artifactDays = days
             case "--tmp-older-than":
+                if let given = args.first { scanOptions += ["--tmp-older-than", given] }
                 guard let days = value().flatMap(parseDays) else { return fail("--tmp-older-than needs days such as 3d") }
                 options.tmpDays = days
             case "--exclude":
+                if let given = args.first { scanOptions += ["--exclude", given] }
                 guard let raw = value() else { return fail("--exclude needs a path or glob") }
                 excludes.append(expandTilde(raw, home: options.home))
             case "--depth":
@@ -155,7 +162,8 @@ public enum DevDiskCommandLine {
                 if json { emit(status) } else { print(status.summary) }
                 return 0
             }
-            let plan = RoomPlan.plan(need: need, floor: floor ?? RoomPlan.floor(home: options.home), volume: status) {
+            let plan = RoomPlan.plan(need: need, floor: floor ?? RoomPlan.floor(home: options.home), volume: status,
+                                     scanOptions: scanOptions) {
                 Scanner.scan(options)
             }
             if json { emit(plan) } else { printRoom(plan, status) }

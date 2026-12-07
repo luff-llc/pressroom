@@ -12,9 +12,13 @@ public struct Activity: Sendable {
     /// Paths of files this user's processes hold open. nil: not read yet; read only when a
     /// discovered root needs it.
     public var openFiles: [String]?
+    /// Why running processes could not be listed, or nil. Without that list nothing can be
+    /// known to be unused, so nothing is removed.
+    public var unreadable: String?
 
     public init(commands: [String] = [], workingDirectories: [String] = [], scheduled: [String] = [],
-                openFiles: [String]? = nil) {
+                openFiles: [String]? = nil, unreadable: String? = nil) {
+        self.unreadable = unreadable
         self.commands = commands
         self.workingDirectories = workingDirectories
         self.scheduled = scheduled
@@ -45,10 +49,14 @@ public struct Activity: Sendable {
     }
 
     static func current(home: URL) -> Activity {
-        let listing = Shell.run("/bin/ps", ["-axo", "pid=,ppid=,command="], timeout: 30).output
-        let commands = othersCommands(psOutput: listing, pid: getpid())
-        return Activity(commands: commands, workingDirectories: Files.activeDirectories(),
-                        scheduled: scheduledPaths(home: home))
+        let listing = Shell.run("/bin/ps", ["-axo", "pid=,ppid=,command="], timeout: 30)
+        let commands = othersCommands(psOutput: listing.output, pid: getpid())
+        // devdisk itself is always running in its own folder, so an empty list is a failure too.
+        let directories = Files.activeDirectories()
+        let unreadable = listing.status != 0 || listing.output.isEmpty ? "the process list (ps) failed"
+            : directories.isEmpty ? "the working folders of running processes (lsof) could not be read" : nil
+        return Activity(commands: commands, workingDirectories: directories,
+                        scheduled: scheduledPaths(home: home), unreadable: unreadable)
     }
 
     /// Command lines from `ps -axo pid=,ppid=,command=`, leaving out this process and the
@@ -183,6 +191,11 @@ enum Protection {
         let guards = RootGuards(o, activity: activity, index: index, leases: leases)
         return findings.map { finding in
             var finding = finding
+            if let unreadable = activity.unreadable, finding.tier == .safe {
+                finding.tier = .review
+                finding.reason = "kept: \(unreadable), so nothing can be known to be unused"
+                return finding
+            }
             if let why = guards.installed(finding.path) {
                 finding.tier = .info
                 finding.action = .none

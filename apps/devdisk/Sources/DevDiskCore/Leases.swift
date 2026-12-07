@@ -57,16 +57,19 @@ public struct LeaseStore: Sendable {
     }
 
     /// Runs `body` with exclusive access to the leases and saves what it leaves behind.
+    /// Changes the leases under the lock. Throws when the lock cannot be taken or the change
+    /// cannot be saved, so no caller reports a lease it does not hold.
     @discardableResult
-    public func mutate<T>(_ body: (inout [Lease]) -> T) -> T {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    public func mutate<T>(_ body: (inout [Lease]) -> T) throws -> T {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let lock = open(url.path + ".lock", O_CREAT | O_RDWR, 0o644)
-        if lock >= 0 { flock(lock, LOCK_EX) }
+        guard lock >= 0, flock(lock, LOCK_EX) == 0 else {
+            if lock >= 0 { close(lock) }
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: url.path + ".lock"])
+        }
         defer {
-            if lock >= 0 {
-                flock(lock, LOCK_UN)
-                close(lock)
-            }
+            flock(lock, LOCK_UN)
+            close(lock)
         }
         var leases = read()
         let before = leases
@@ -75,7 +78,7 @@ public struct LeaseStore: Sendable {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try? encoder.encode(leases).write(to: url, options: .atomic)
+            try encoder.encode(leases).write(to: url, options: .atomic)
         }
         return result
     }
