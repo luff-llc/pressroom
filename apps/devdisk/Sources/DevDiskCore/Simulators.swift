@@ -381,18 +381,23 @@ enum SimHost {
         SimPlanner.usage(psOutput: processes() ?? "")
     }
 
-    static func use(_ devices: [SimDevice]? = nil, psOutput: String? = nil) -> SimUse {
+    /// What uses each simulator, or nil when the process list cannot be read: then nothing can be
+    /// known to be unused, and callers keep every simulator as it is.
+    static func use(_ devices: [SimDevice]? = nil, psOutput: String? = nil) -> SimUse? {
+        guard let ps = psOutput ?? processes() else { return nil }
         let names = Dictionary((devices ?? self.devices()).map { ($0.udid, $0.name) }, uniquingKeysWith: { a, _ in a })
-        return SimPlanner.use(psOutput: psOutput ?? processes() ?? "", names: names)
+        return SimPlanner.use(psOutput: ps, names: names)
     }
 
-    /// The in-use verdict now (`SimPlanner.inUse`), remembering unleased use in sim-seen.json.
+    /// The in-use verdict now (`SimPlanner.inUse`), remembering unleased use in sim-seen.json; nil
+    /// when the process list cannot be read.
     static func inUse(store: LeaseStore, limits: SimLimits, devices: [SimDevice]? = nil, psOutput: String? = nil,
-                      now: Date = Date()) -> Set<String> {
+                      now: Date = Date()) -> Set<String>? {
+        guard let use = use(devices, psOutput: psOutput) else { return nil }
         let leased = Set(SimPlanner.active(store.read(), now: now).filter { $0.kind == .simulator }.map(\.id))
         let url = store.url.deletingLastPathComponent().appendingPathComponent("sim-seen.json")
         var seen = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: Date].self, from: $0) } ?? [:]
-        let verdict = SimPlanner.inUse(use(devices, psOutput: psOutput), leased: leased, seen: &seen, now: now, grace: limits.strayGrace)
+        let verdict = SimPlanner.inUse(use, leased: leased, seen: &seen, now: now, grace: limits.strayGrace)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? JSONEncoder().encode(seen).write(to: url, options: .atomic)
         return verdict

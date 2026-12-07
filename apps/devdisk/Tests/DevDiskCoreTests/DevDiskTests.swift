@@ -569,6 +569,12 @@ final class DevDiskTests: XCTestCase {
         XCTAssertTrue(store.read().isEmpty)
     }
 
+    func testAToolKilledByASignalDoesNotLookLikeExitOne() {
+        // lsof exit 1 is an ordinary run; SIGHUP (signal 1) must not pass for it.
+        XCTAssertEqual(Shell.run("/bin/sh", ["-c", "echo partial; kill -HUP $$"]).status, 129)
+        XCTAssertEqual(Shell.run("/bin/sh", ["-c", "exit 1"]).status, 1)
+    }
+
     func testNothingIsRemovedWhenRunningProcessesCannotBeListed() throws {
         var o = try options([.tmp])
         o.activity = Activity(unreadable: "the process list (ps) failed")

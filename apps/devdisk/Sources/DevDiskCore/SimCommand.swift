@@ -183,9 +183,9 @@ enum SimCommand {
             switch verb {
             case "status":
                 let devices = SimHost.devices()
-                let processes = SimHost.processes() ?? ""
-                let usage = SimPlanner.usage(psOutput: processes)
-                let inUse = SimHost.inUse(store: store, limits: limits, devices: devices, psOutput: processes, now: now)
+                let processes = SimHost.processes()
+                let usage = SimPlanner.usage(psOutput: processes ?? "")
+                let inUse = processes.flatMap { SimHost.inUse(store: store, limits: limits, devices: devices, psOutput: $0, now: now) } ?? []
                 // Status is also an observation: record which leased simulators are in use now.
                 let leases: [Lease] = try store.mutate { leases in
                     SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
@@ -211,7 +211,11 @@ enum SimCommand {
                 }
                 func attempt() throws -> Result<Acquired, Refusal> {
                 let now = Date()
-                let inUse = SimHost.inUse(store: store, limits: limits, now: now)
+                // Without the process list a free-looking simulator may be driven by a test: hand out nothing.
+                guard let inUse = SimHost.inUse(store: store, limits: limits, now: now) else {
+                    return .failure(Refusal(error: "ps-failed", message: "the process list (ps) failed, so no simulator can be known to be free",
+                                            holders: [], unownedBooted: []))
+                }
                 // Selection and the lease write happen under one lock so two agents cannot take the same device.
                 return try store.mutate { leases in
                     SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
@@ -268,7 +272,10 @@ enum SimCommand {
                         if reason != nil {
                             // Pooled simulators left booted with no lease and nothing using them make room first.
                             // Use is read again here: a test may have started while this acquire waited for the lock.
-                            let strays = SimPlanner.strays(devices: devices, leases: leases, inUse: inUse.union(SimHost.inUse(store: store, limits: limits)), now: now)
+                            // A failed second look shuts nothing down.
+                            let strays = SimHost.inUse(store: store, limits: limits).map {
+                                SimPlanner.strays(devices: devices, leases: leases, inUse: inUse.union($0), now: now)
+                            } ?? []
                             for stray in strays { SimHost.simctl("shutdown", stray.udid) }
                             if !strays.isEmpty {
                                 shutStrays = strays.map(\.name)
@@ -460,11 +467,16 @@ enum SimCommand {
                         // A simulator another lease still holds is left running and untouched.
                         let held = Set(SimPlanner.active(leases, now: now).map(\.id))
                         // Only a driver counts here: apps the leaseholder left behind go with the shutdown.
-                        let inUse = SimHost.use().driven
+                        // Without the process list a driver cannot be ruled out: every simulator is left as it is.
+                        let inUse = SimHost.use()?.driven
                         var lines: [String] = []
                         for lease in released {
                             if held.contains(lease.id) {
                                 lines.append("released \(lease.leaseID) (\(lease.owner)); \(lease.id) is still leased, so it was left running")
+                                continue
+                            }
+                            guard let inUse else {
+                                lines.append("released \(lease.leaseID) (\(lease.owner)); the process list (ps) failed, so \(lease.id) was left as it is")
                                 continue
                             }
                             if inUse.contains(lease.id) {
@@ -488,7 +500,9 @@ enum SimCommand {
                 // Without the process list no simulator can be known to be idle.
                 guard let processes = SimHost.processes() else { return fail("the process list (ps) failed; nothing reaped") }
                 let devices = SimHost.devices()
-                let inUse = SimHost.inUse(store: store, limits: limits, devices: devices, psOutput: processes, now: now)
+                guard let inUse = SimHost.inUse(store: store, limits: limits, devices: devices, psOutput: processes, now: now) else {
+                    return fail("the process list (ps) failed; nothing reaped")
+                }
                 let (leases, idle): ([Lease], [Lease]) = try store.mutate { leases in
                     SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
                     let idle = SimPlanner.idleLeases(leases, inUse: inUse, limits: limits, now: now)
@@ -512,7 +526,7 @@ enum SimCommand {
                     let liveNow = SimPlanner.active(current, now: Date())
                     // A failed second look leaves every simulator alone.
                     let psNow = SimHost.processes()
-                    let usedNow = psNow.map { SimHost.inUse(store: store, limits: limits, psOutput: $0) } ?? []
+                    let usedNow = psNow.flatMap { SimHost.inUse(store: store, limits: limits, psOutput: $0) } ?? []
                     for i in deviceActions.indices {
                         if psNow == nil || liveNow.contains(where: { $0.id == deviceActions[i].udid }) || usedNow.contains(deviceActions[i].udid) {
                             deviceActions[i].outcome = "skipped"

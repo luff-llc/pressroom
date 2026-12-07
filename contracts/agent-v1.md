@@ -146,9 +146,11 @@ A17. devdisk deletes nothing git can see, except a clean linked worktree through
      never hashes working files, and finds tracked files a clean deleted with
      `git ls-files --deleted`, which compares by name alone. When the process list (`ps`) or
      the working folders of running processes (`lsof`) cannot be read, nothing is safe:
-     `clean` offers nothing (not even for review), `finish` keeps every claim and `sim reap`
-     stops, also when its second look just before acting fails. lsof exiting 1 (some process
-     unreadable) is an ordinary run; a timeout or no output is the failure. A simulator
+     `clean` offers nothing (not even for review), `finish` keeps every claim, `sim reap`
+     stops, also when its second look just before acting fails, `sim release` leaves its
+     simulators running and unerased, and `sim acquire` hands out nothing and shuts no stray
+     down. lsof exiting 1 (some process unreadable) is an ordinary run; a timeout, a signal
+     or no output is the failure. A simulator
      lease that cannot be saved is an error, never a success, and `sim run` fails when its
      command passed but a renewal or release did not. A pool device erased because it would
      not boot stays erased even when the lease then cannot be saved: pool data is disposable. Under press, devdisk runs only the `pressroom` beside it,
@@ -158,8 +160,10 @@ A17. devdisk deletes nothing git can see, except a clean linked worktree through
      would cost: a git object directory laid out without `pack` and `info`; a checkout set up
      only through `GIT_DIR` or `core.worktree`, with no `.git` marker; something moved into a
      claimed or found folder between the last check and its removal; a repository inside a
-     pool simulator's data (pool simulators are disposable); and a simulator acquired between
-     a scan and its erase by `clean`. The daemon's own lane prune is outside press.
+     pool simulator's data (pool simulators are disposable); a simulator acquired between
+     a scan and its erase by `clean`; and a process working in a scratch folder that lsof
+     could not read on a run that still exited 1 with other folders listed (lsof's exit 1
+     cannot tell that apart from an ordinary run). The daemon's own lane prune is outside press.
 
 **The rule a harness writes.**
 
