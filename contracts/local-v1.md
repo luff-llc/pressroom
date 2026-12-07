@@ -358,8 +358,10 @@ that copies another).
     cleaner, it prunes the same way with every lane's budget lowered in turn (10, 5, 2,
     then 0 GB) until the rest is free, and records `lanes_pruned_below_budget`. The cleaner
     runs with `PRESSROOM_CLEANER=1` so it does not ask for lanes itself; run on its own,
-    `devdisk clean --need N --apply` asks `pressroom prune --need-gb` for whatever its
-    safe findings leave short.
+    `devdisk clean --need N --apply` asks for whatever its safe findings leave short with
+    `pressroom prune --need-gb N --apply`, which sends the daemon `room` with `needBytes`:
+    the daemon prunes as above and records `lanes_pruned_for_room`. Lanes are pruned only by
+    the daemon; a dry run reads only.
 41. **Trim on release.** When a job with a lane ends and the lane's slots together hold
     more than its budget (each at its last measured size), the daemon puts a `prune`
     lease (holder `pressroom:trim`) on the job's slot before the job's own lease on it

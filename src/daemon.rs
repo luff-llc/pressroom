@@ -591,6 +591,10 @@ fn handle(shared: &Arc<Shared>, stream: UnixStream) -> Result<(), String> {
             };
             reply_to(&mut stream, reply)
         }
+        Some("room") => {
+            let reply = room(shared, &request);
+            reply_to(&mut stream, reply)
+        }
         Some("release") => {
             let reply = release(shared, &request);
             reply_to(&mut stream, reply)
@@ -1469,6 +1473,36 @@ fn release(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
         ("ok", Value::Bool(true)),
         ("existed", Value::Bool(existed)),
     ]))
+}
+
+/// Room asked for by the machine's cleaner (`devdisk clean --need --apply`, through `prune
+/// --need-gb --apply`): the daemon prunes its own free lane slots for it, as it does when work
+/// waits for disk (rule 40), so lanes are only ever pruned by the daemon.
+fn room(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
+    let need = request.u64("needBytes").filter(|n| *n > 0).ok_or("needBytes must be a number above 0")?;
+    let budget = shared.lock().config.lane_budget;
+    let started = Instant::now();
+    let freed = crate::client::prune_for_need(
+        &shared.layout,
+        None,
+        need,
+        budget,
+        true,
+        false,
+        true,
+        "pressroom:room",
+        &|r| match r.str("op") {
+            Some("prune-begin") => prune_begin(shared, r),
+            _ => release(shared, r),
+        },
+    );
+    shared.event(vec![
+        ("event", s("lanes_pruned_for_room")),
+        ("needBytes", n64(need)),
+        ("freedBytes", n64(freed)),
+        ("secs", n64(started.elapsed().as_secs())),
+    ]);
+    Ok(obj(vec![("ok", Value::Bool(true)), ("freedBytes", n64(freed))]))
 }
 
 fn delete_begin(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {

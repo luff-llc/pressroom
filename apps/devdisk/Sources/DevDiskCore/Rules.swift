@@ -504,7 +504,7 @@ enum Rules {
         let age = Files.ageDays(path, now: o.now)
         var problems: [String] = []
         let note = "clean worktree whose commits are merged or pushed"
-        if (age ?? 0) < o.artifactDays { problems.append("activity within \(o.artifactDays) days") }
+        if (age ?? 0) < o.worktreeDays { problems.append("activity within \(o.worktreeDays) days") }
         else {
             let state = worktreeState(worktree: path, repo: repo)
             if case .unsaved(let why) = state { problems.append(why) }

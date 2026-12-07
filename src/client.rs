@@ -521,7 +521,18 @@ pub fn prune(
     match need_gb {
         Some(need) => {
             let need = (need * GB as f64) as u64;
-            let freed = prune_for_need(layout, only, need, budget, apply, as_json, false, holder, &ask_daemon);
+            // Applied, the daemon prunes (agent contract A17): this only asks it for the room.
+            let freed = if apply && only.is_none() {
+                match ask(layout, &obj(vec![("op", s("room")), ("needBytes", n64(need))])) {
+                    Ok(reply) => reply.u64("freedBytes").unwrap_or(0),
+                    Err(why) => {
+                        eprintln!("pressroom: room: {why}");
+                        return 1;
+                    }
+                }
+            } else {
+                prune_for_need(layout, only, need, budget, apply, as_json, false, holder, &ask_daemon)
+            };
             if as_json {
                 println!("{}", json::write(&obj(vec![("needBytes", n64(need)), ("freedBytes", n64(freed)), ("applied", Value::Bool(apply))])));
             } else {
