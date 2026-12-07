@@ -102,6 +102,16 @@ impl Drop for Machine {
     }
 }
 
+/// Kills the processes listed in a file when dropped, whatever the file holds by then.
+struct SpinnersIn(PathBuf);
+
+impl Drop for SpinnersIn {
+    fn drop(&mut self) {
+        let listed = fs::read_to_string(&self.0).unwrap_or_default();
+        drop(Spinners(listed.split_whitespace().map(str::to_string).collect()));
+    }
+}
+
 /// Kills the listed processes when dropped, so a failed assertion leaves no spinner behind.
 struct Spinners(Vec<String>);
 
@@ -1442,9 +1452,12 @@ fn a_killed_run_leaves_nothing_stopped() {
     let script = format!(
         // They ignore the hang-up the system sends a stopped group left without its parent,
         // so they must be found running, not stopped.
-        "trap '' HUP; i=0; while [ $i -lt 4 ]; do (while :; do :; done) & echo $! >> {}; i=$((i+1)); done; wait",
+        "trap '' HUP; echo $$ >> {0}; i=0; while [ $i -lt 4 ]; do (while :; do :; done) & echo $! >> {0}; i=$((i+1)); done; wait",
         pids.display()
     );
+    // Armed before anything can fail: a panic (a slow machine missing "the job held") drops the
+    // machine, which removes its home and this file, and would leave the spinners running.
+    let _guard = SpinnersIn(pids.clone());
     let mut run = m
         .command(&["run", "--threads", "1", "--", "sh", "-c", &script])
         .stderr(Stdio::piped())
@@ -1456,7 +1469,6 @@ fn a_killed_run_leaves_nothing_stopped() {
     std::thread::sleep(Duration::from_millis(500));
     let spinners = fs::read_to_string(&pids).unwrap();
     let pids: Vec<&str> = spinners.split_whitespace().collect();
-    let _guard = Spinners(pids.iter().map(|p| p.to_string()).collect());
     // Look a few times: none is left stopped (rule 28).
     for _ in 0..5 {
         let out = Command::new("ps")
