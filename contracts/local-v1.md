@@ -319,7 +319,9 @@ that copies another).
 **Disk admission and cleanup.**
 
 37. Work is admitted only when free disk less `disk_floor_gb` covers `--disk-gb`, the
-    amount the work will write. It defaults to zero. Work inside an admitted job counts
+    amount the work will write. It defaults to zero. On macOS free disk counts purgeable
+    data, which macOS evicts as soon as a write needs the space: the larger of `df` and
+    `devdisk free` from the devdisk beside `pressroom`. Work inside an admitted job counts
     as part of that job (rule 26). A disk wait reports the free space,
     floor and amount the work needs.
 38. When configured, the daemon runs `CLEANER clean --need BYTES --budget 300s --apply --json` directly,

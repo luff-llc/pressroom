@@ -3,6 +3,8 @@ import Foundation
 /// Answers "can a job that writes `need` bytes start without dropping below the floor?" and,
 /// when it cannot, names the safe findings that would make room.
 public struct RoomPlan: Codable, Sendable {
+    /// Free counting what macOS evicts on demand when something writes (purgeable data:
+    /// snapshots, iCloud copies, caches it manages): the volume's capacity for important use.
     public var freeBytes: Int64
     /// The level nothing new should start below: pressroom's `disk_floor_gb`, else 20 GB.
     public var floorBytes: Int64
@@ -28,9 +30,10 @@ public struct RoomPlan: Codable, Sendable {
     /// carried into the suggested command so its clean finds what this plan found.
     public static func plan(need: Int64, floor: Int64, volume: VolumeStatus, scanOptions: [String] = [],
                             scan: () -> ScanReport) -> RoomPlan {
-        let (shortfall, overflow) = need.subtractingReportingOverflow(volume.freeBytes - floor)
+        let free = volume.roomBytes
+        let (shortfall, overflow) = need.subtractingReportingOverflow(free - floor)
         let missing = overflow ? Int64.max : max(0, shortfall)
-        var plan = RoomPlan(freeBytes: volume.freeBytes, floorBytes: floor, needBytes: need, enough: missing == 0,
+        var plan = RoomPlan(freeBytes: free, floorBytes: floor, needBytes: need, enough: missing == 0,
                             shortfallBytes: missing, findings: [], findingsBytes: 0, coverable: missing == 0, command: [])
         guard missing > 0 else { return plan }
         var request = CleanRequest()
