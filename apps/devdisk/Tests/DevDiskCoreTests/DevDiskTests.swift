@@ -1835,6 +1835,33 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(more.map(\.outcome), ["kept", "kept"], more.map(\.detail).joined(separator: "; "))
     }
 
+    func testAnOwnersWorktreeLeavesFromAnExcludedRootEvenClaimedTwiceOrAsBuild() throws {
+        var o = try options([.tmp])
+        o.activity = Activity()
+        let store = try claimStore(o)
+        let repo = try make("tmp/wt-origin", file: "a.txt")
+        git("init", "-q", "-b", "main", in: repo)
+        git("add", "a.txt", in: repo)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init", in: repo)
+        let root = try make("tmp/excluded-wt-root")
+        o.excludes = [root]
+        let wt = root + "/sdk-check"
+        git("worktree", "add", "-q", "--detach", wt, in: repo)
+
+        // Named as a build folder, a worktree is claimed as a worktree.
+        XCTAssertEqual(ClaimCommand.run("claim", [wt, "--kind", "build", "--owner", "w"], store: store), 0)
+        XCTAssertEqual(Claims.live(store).map { Claims.claimKind(of: $0) }, [.worktree])
+        // The same owner holding a second claim on it does not keep it.
+        _ = try store.add(wt, kind: .worktree, holder: "devdisk:w", ttl: 3600)
+        XCTAssertEqual(Claims.live(store).count, 2)
+        // Another owner's exclusion-list folder stays out of reach: only a claimed worktree leaves.
+        let results = try Claims.finish(owner: "w", apply: true, options: o, store: store, selection: .paths([wt]))
+        XCTAssertEqual(Set(results.map(\.outcome)), ["removed"], results.map(\.detail).joined(separator: "; "))
+        XCTAssertFalse(fm.fileExists(atPath: wt), "clean and merged, it left through git from under the excluded root")
+        XCTAssertTrue(Claims.live(store).isEmpty, "both claims ended")
+        XCTAssertTrue(fm.fileExists(atPath: root), "the excluded root itself stays")
+    }
+
     func testABuildOrScratchClaimHoldingAnyRepositoryIsKept() throws {
         var o = try options([.tmp])
         o.activity = Activity()

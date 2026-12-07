@@ -53,6 +53,9 @@ enum Guide {
     When the task is done:
     - Remove each worktree as soon as it is merged: `press disk finish <path> --apply`. Mid-session is fine.
       `press disk release <path>` only drops your claim and never removes files.
+    - Removing one yourself (`git worktree remove`, `rm`)? Run `press disk finish <path> --apply` on it
+      right after, so its claim ends; otherwise the claim stays, protects nothing, and `devdisk status`
+      lists it as stale. A worktree claimed as build is recorded as worktree.
     - At the end of the session itself, run `press disk finish --all --apply` (a subagent: `--scope`).
       It removes what you claimed: build and scratch folders, and worktrees that are clean and
       merged or pushed (others are kept and listed). You know they are finished; no later tool can
