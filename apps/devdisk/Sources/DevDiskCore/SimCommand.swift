@@ -183,7 +183,7 @@ enum SimCommand {
             switch verb {
             case "status":
                 let devices = SimHost.devices()
-                let processes = SimHost.processes()
+                let processes = SimHost.processes() ?? ""
                 let usage = SimPlanner.usage(psOutput: processes)
                 let inUse = SimHost.inUse(store: store, limits: limits, devices: devices, psOutput: processes, now: now)
                 // Status is also an observation: record which leased simulators are in use now.
@@ -365,13 +365,19 @@ enum SimCommand {
                 case .success(let acquired):
                     if verb == "run" {
                         FileHandle.standardError.write(Data("devdisk: running on \(acquired.name) (\(acquired.udid)), lease \(acquired.lease)\n".utf8))
+                        // A renewal or release that fails turns a passing run into a failing one.
+                        var leaseTrouble: [String] = []
                         var runner = SimRun(
                             udid: acquired.udid, lease: acquired.lease,
                             runningApps: { SimHost.runningApps(acquired.udid) },
                             terminate: { SimHost.simctl("terminate", acquired.udid, $0) },
-                            release: { quietly { _ = run(["release", "--lease", acquired.lease], store: store) } })
-                        runner.renew = { quietly { _ = run(["renew", "--lease", acquired.lease, "--ttl", "\(Int(limits.leaseTTL))s"], store: store) } }
-                        return runner.run(command)
+                            release: { quietly { if run(["release", "--lease", acquired.lease], store: store) != 0 { leaseTrouble.append("release") } } })
+                        runner.renew = { quietly { if run(["renew", "--lease", acquired.lease, "--ttl", "\(Int(limits.leaseTTL))s"], store: store) != 0 { leaseTrouble.append("renew") } } }
+                        let code = runner.run(command)
+                        if code == 0, !leaseTrouble.isEmpty {
+                            return fail("the command passed, but the lease \(Set(leaseTrouble).sorted().joined(separator: " and ")) failed")
+                        }
+                        return code
                     }
                     if json { emit(acquired) } else {
                         print(acquired.udid)
@@ -479,9 +485,8 @@ enum SimCommand {
                 }
 
             case "reap":
-                let processes = SimHost.processes()
                 // Without the process list no simulator can be known to be idle.
-                guard !processes.isEmpty else { return fail("the process list (ps) failed; nothing reaped") }
+                guard let processes = SimHost.processes() else { return fail("the process list (ps) failed; nothing reaped") }
                 let devices = SimHost.devices()
                 let inUse = SimHost.inUse(store: store, limits: limits, devices: devices, psOutput: processes, now: now)
                 let (leases, idle): ([Lease], [Lease]) = try store.mutate { leases in
@@ -505,9 +510,11 @@ enum SimCommand {
                     // leased a device, or a test started on one, since the plan was made.
                     try store.mutate { current in
                     let liveNow = SimPlanner.active(current, now: Date())
-                    let usedNow = SimHost.inUse(store: store, limits: limits)
+                    // A failed second look leaves every simulator alone.
+                    let psNow = SimHost.processes()
+                    let usedNow = psNow.map { SimHost.inUse(store: store, limits: limits, psOutput: $0) } ?? []
                     for i in deviceActions.indices {
-                        if liveNow.contains(where: { $0.id == deviceActions[i].udid }) || usedNow.contains(deviceActions[i].udid) {
+                        if psNow == nil || liveNow.contains(where: { $0.id == deviceActions[i].udid }) || usedNow.contains(deviceActions[i].udid) {
                             deviceActions[i].outcome = "skipped"
                             continue
                         }

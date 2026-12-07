@@ -371,17 +371,19 @@ enum SimHost {
         }.sorted { ($0.isBooted ? 0 : 1, $0.name) < ($1.isBooted ? 0 : 1, $1.name) }
     }
 
-    static func processes() -> String {
-        Shell.run("/bin/ps", ["-axo", "pid=,ppid=,rss=,etime=,command="]).output
+    /// The process list, or nil when ps failed, timed out or listed nothing.
+    static func processes() -> String? {
+        let run = Shell.run("/bin/ps", ["-axo", "pid=,ppid=,rss=,etime=,command="], timeout: 30)
+        return run.status == 0 && !run.output.isEmpty ? run.output : nil
     }
 
     static func usage() -> [String: SimUsage] {
-        SimPlanner.usage(psOutput: processes())
+        SimPlanner.usage(psOutput: processes() ?? "")
     }
 
     static func use(_ devices: [SimDevice]? = nil, psOutput: String? = nil) -> SimUse {
         let names = Dictionary((devices ?? self.devices()).map { ($0.udid, $0.name) }, uniquingKeysWith: { a, _ in a })
-        return SimPlanner.use(psOutput: psOutput ?? processes(), names: names)
+        return SimPlanner.use(psOutput: psOutput ?? processes() ?? "", names: names)
     }
 
     /// The in-use verdict now (`SimPlanner.inUse`), remembering unleased use in sim-seen.json.
@@ -448,7 +450,7 @@ enum SimHost {
         guard status.status == 0 else { return false }
         guard device.runtime.contains("iOS") else { return true }
         while true {
-            if SimPlanner.springBoardRunning(udid: device.udid, psOutput: processes()) { return true }
+            if SimPlanner.springBoardRunning(udid: device.udid, psOutput: processes() ?? "") { return true }
             if Date() >= deadline { return false }
             Thread.sleep(forTimeInterval: 3)
         }

@@ -207,11 +207,16 @@ enum Files {
     }
 
     /// Working directories of this user's running processes.
-    static func activeDirectories() -> [String] {
-        Shell.run("/usr/sbin/lsof", ["-a", "-d", "cwd", "-Fn"]).output
-            .split(separator: "\n")
-            .filter { $0.hasPrefix("n/") }
-            .map { String($0.dropFirst()) }
+    static func activeDirectories() -> [String] { readActiveDirectories() ?? [] }
+
+    /// Working folders of running processes, or nil when lsof timed out or gave none (devdisk's
+    /// own is always there). lsof exits 1 on an ordinary run when some process cannot be read,
+    /// so only a timeout or a crash counts as failure.
+    static func readActiveDirectories() -> [String]? {
+        let run = Shell.run("/usr/sbin/lsof", ["-a", "-d", "cwd", "-Fn"], timeout: 60)
+        guard run.status == 0 || run.status == 1 else { return nil }
+        let found = run.output.split(separator: "\n").filter { $0.hasPrefix("n/") }.map { String($0.dropFirst()) }
+        return found.isEmpty ? nil : found
     }
 
     static func contains(_ parent: String, _ child: String) -> Bool {

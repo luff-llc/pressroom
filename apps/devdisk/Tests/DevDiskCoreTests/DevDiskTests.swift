@@ -574,7 +574,8 @@ final class DevDiskTests: XCTestCase {
         o.activity = Activity(unreadable: "the process list (ps) failed")
         let old = try make("tmp/old-scratch", daysOld: 30)
         let finding = Scanner.scan(o).findings.first { $0.path == old }
-        XCTAssertEqual(finding?.tier, .review, finding?.reason ?? "")
+        XCTAssertEqual(finding?.tier, .info, finding?.reason ?? "")
+        XCTAssertEqual(finding?.action, Action.none, "not even --allow-review can take it")
         let store = try claimStore(o)
         let fresh = try make("tmp/fresh-build")
         _ = try Claims.claim([fresh], kind: .build, holder: "devdisk:ps", ttl: 3600, store: store)
@@ -1019,6 +1020,9 @@ final class DevDiskTests: XCTestCase {
                                    scanOptions: ["--root", "~/work", "--min-size", "1G", "--exclude", "~/keep"]) { report }
         XCTAssertEqual(scoped.command, ["devdisk", "clean", "--need", String(4 * gb), "--root", "~/work", "--min-size", "1G",
                                         "--exclude", "~/keep", "--apply"], "the suggested clean scans as the plan did")
+        XCTAssertEqual(shellQuoted("--need"), "--need")
+        XCTAssertEqual(shellQuoted("/tmp/$(touch x)"), "'/tmp/$(touch x)'")
+        XCTAssertEqual(shellQuoted("it's"), "'it'\\''s'")
 
         var request = CleanRequest()
         request.needBytes = 5 * gb

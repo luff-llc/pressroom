@@ -51,11 +51,10 @@ public struct Activity: Sendable {
     static func current(home: URL) -> Activity {
         let listing = Shell.run("/bin/ps", ["-axo", "pid=,ppid=,command="], timeout: 30)
         let commands = othersCommands(psOutput: listing.output, pid: getpid())
-        // devdisk itself is always running in its own folder, so an empty list is a failure too.
-        let directories = Files.activeDirectories()
+        let directories = Files.readActiveDirectories()
         let unreadable = listing.status != 0 || listing.output.isEmpty ? "the process list (ps) failed"
-            : directories.isEmpty ? "the working folders of running processes (lsof) could not be read" : nil
-        return Activity(commands: commands, workingDirectories: directories,
+            : directories == nil ? "the working folders of running processes (lsof) could not be read" : nil
+        return Activity(commands: commands, workingDirectories: directories ?? [],
                         scheduled: scheduledPaths(home: home), unreadable: unreadable)
     }
 
@@ -189,13 +188,8 @@ enum Protection {
         let leases = o.pressroom ?? PressroomLeases.load(from: PressroomLeases.folder(home: o.home), now: o.now)
         let pins = o.pins ?? Pins.load(o)
         let guards = RootGuards(o, activity: activity, index: index, leases: leases)
-        return findings.map { finding in
+        let protected = findings.map { finding -> Finding in
             var finding = finding
-            if let unreadable = activity.unreadable, finding.tier == .safe {
-                finding.tier = .review
-                finding.reason = "kept: \(unreadable), so nothing can be known to be unused"
-                return finding
-            }
             if let why = guards.installed(finding.path) {
                 finding.tier = .info
                 finding.action = .none
@@ -238,6 +232,17 @@ enum Protection {
                 finding.tier = .review
                 finding.reason = reason
             }
+            return finding
+        }
+        // Without the process list nothing can be known to be unused: nothing safe is left, and
+        // every protection above (exclusions, pins, leases) has already had its say.
+        guard let unreadable = activity.unreadable else { return protected }
+        return protected.map { finding in
+            guard finding.tier != .info else { return finding }
+            var finding = finding
+            finding.tier = .info
+            finding.action = .none
+            finding.reason = "kept: \(unreadable), so nothing can be known to be unused"
             return finding
         }
     }

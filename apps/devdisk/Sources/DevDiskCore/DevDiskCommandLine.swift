@@ -125,11 +125,15 @@ public enum DevDiskCommandLine {
                 guard let bytes = value().flatMap(parseBytes) else { return fail("--floor needs a size such as 20G") }
                 floor = bytes
             case "--budget":
+                if let given = args.first { scanOptions += ["--budget", given] }
                 guard let t = value().flatMap(parseDuration) else { return fail("--budget needs a duration such as 60s (0 for none)") }
                 budget = t
             case "--growth": growth = true
-            case "--no-cache": useCache = false
+            case "--no-cache":
+                useCache = false
+                scanOptions.append("--no-cache")
             case "--cache-ttl":
+                if let given = args.first { scanOptions += ["--cache-ttl", given] }
                 guard let ttl = value().flatMap(parseDuration) else { return fail("--cache-ttl needs a duration such as 1h") }
                 options.sizeCacheTTL = ttl
             case "--top":
@@ -324,7 +328,7 @@ public enum DevDiskCommandLine {
         for finding in plan.findings {
             print("  \(formatBytes(finding.bytes).padding(toLength: 7, withPad: " ", startingAt: 0)) \(finding.path)")
         }
-        print("Remove them with:\n  " + plan.command.map { $0.contains(" ") ? "'\($0)'" : $0 }.joined(separator: " "))
+        print("Remove them with:\n  " + plan.command.map(shellQuoted).joined(separator: " "))
     }
 
     private static func printClean(_ results: [CleanResult], apply: Bool, before: VolumeStatus) {
@@ -349,4 +353,12 @@ public enum DevDiskCommandLine {
             print("\nDry run: would remove \(formatBytes(bytes)) in \(results.count) items. Re-run with --apply to remove.")
         }
     }
+}
+
+/// One word as a POSIX shell reads it back unchanged: plain when it holds only safe
+/// characters, otherwise single-quoted with each `'` written as `'\''`.
+func shellQuoted(_ word: String) -> String {
+    let safe = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./=:,+@%")
+    if !word.isEmpty && word.allSatisfy({ safe.contains($0) }) { return word }
+    return "'" + word.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }

@@ -146,8 +146,12 @@ A17. devdisk deletes nothing git can see, except a clean linked worktree through
      never hashes working files, and finds tracked files a clean deleted with
      `git ls-files --deleted`, which compares by name alone. When the process list (`ps`) or
      the working folders of running processes (`lsof`) cannot be read, nothing is safe:
-     `clean` offers nothing, `finish` keeps every claim and `sim reap` stops. A simulator
-     lease that cannot be saved is an error, never a success. Under press, devdisk runs only the `pressroom` beside it,
+     `clean` offers nothing (not even for review), `finish` keeps every claim and `sim reap`
+     stops, also when its second look just before acting fails. lsof exiting 1 (some process
+     unreadable) is an ordinary run; a timeout or no output is the failure. A simulator
+     lease that cannot be saved is an error, never a success, and `sim run` fails when its
+     command passed but a renewal or release did not. A pool device erased because it would
+     not boot stays erased even when the lease then cannot be saved: pool data is disposable. Under press, devdisk runs only the `pressroom` beside it,
      and fails rather than search when that one is missing its execute bit.
      Accepted, on Mike's word (6 December 2026: "I think you understand what's ok to delete,
      so let's have you use your best judgement for that"), as rarer than the cleanup they
