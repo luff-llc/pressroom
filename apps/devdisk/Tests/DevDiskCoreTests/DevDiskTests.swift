@@ -279,6 +279,36 @@ final class DevDiskTests: XCTestCase {
 
     /// The empty skeleton a deleted simulator leaves is safe after a day; anything else in the
     /// device set is not this rule's.
+    /// The mini listed 8 "Unusable" devices left on a removed runtime, about 17.5 MB each.
+    func testUnusableSimulatorsAreSafeAndListedWhateverTheirSize() throws {
+        let gone: [String: Any] = ["udid": "AAAA", "isAvailable": false, "state": "Shutdown",
+                                   "availabilityError": "runtime profile not found"]
+        XCTAssertTrue(Rules.unusableDevice(gone, leased: []))
+        XCTAssertFalse(Rules.unusableDevice(gone, leased: ["AAAA"]), "a lease keeps it")
+        var booted = gone
+        booted["state"] = "Booted"
+        XCTAssertFalse(Rules.unusableDevice(booted, leased: []), "a booted one is in use")
+        var fine = gone
+        fine["isAvailable"] = true
+        XCTAssertFalse(Rules.unusableDevice(fine, leased: []))
+
+        let folder = try make("home/Library/Developer/CoreSimulator/Devices/AAAA")
+        let finding = Finding(category: .simulators, path: folder, bytes: 17_500_000, tier: .safe,
+                              reason: "simulator iPhone 15 (iOS-17-5) " + Rules.unusableDeviceReason,
+                              action: .command(["xcrun", "simctl", "delete", "AAAA"]))
+        XCTAssertTrue(Rules.listedWhateverSize(finding), "17.5 MB is under the size minimum, but simctl shows them all")
+        var other = finding
+        other.reason = "simulator iPhone 15 (iOS-17-5) unused for 40 days"
+        XCTAssertFalse(Rules.listedWhateverSize(other))
+        if case .command(let argv) = finding.action { XCTAssertEqual(argv, ["xcrun", "simctl", "delete", "AAAA"], "that device only") }
+
+        var o = try options([.simulators])
+        o.pins = Pins.load(o, environment: ["SIM_CHECKOUT": folder])
+        XCTAssertNotEqual(Protection.apply([finding], o, activity: Activity()).first?.tier, .safe, "a pin naming it keeps it")
+        o.pins = Pins.load(o, environment: [:])
+        XCTAssertEqual(Protection.apply([finding], o, activity: Activity()).first?.tier, .safe)
+    }
+
     func testOrphanDeviceFolderOnlyWhenEmptyUnknownAndOld() throws {
         let devices = base.appendingPathComponent("Devices").path
         let old = Date().addingTimeInterval(-3 * 86400)
