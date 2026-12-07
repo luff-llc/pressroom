@@ -908,6 +908,23 @@ final class DevDiskTests: XCTestCase {
         XCTAssertTrue(Claims.live(store).isEmpty, "the claim is gone")
     }
 
+    func testAClaimWhoseFolderIsGoneIsReportedStale() throws {
+        let o = try options([.tmp])
+        let store = try claimStore(o)
+        let kept = try make("tmp/kept", file: "a")
+        let removed = try make("tmp/removed-by-a-session", file: "a")
+        _ = try Claims.claim([kept, removed], kind: .worktree, holder: "devdisk:sess#id=1", ttl: 3600, store: store)
+        XCTAssertTrue(Claims.gone(store).isEmpty)
+        try fm.removeItem(atPath: removed)
+        XCTAssertEqual(Claims.gone(store).flatMap(\.paths), [removed], "only the claim whose folder went")
+        XCTAssertEqual(Claims.goneLines(store).count, 2)
+        XCTAssertTrue(Claims.goneLines(store)[1].hasSuffix("claimed by sess"), Claims.goneLines(store)[1])
+        // finish ends a claim whose folder is gone, and leaves the other.
+        _ = ClaimCommand.run("finish", [removed, "--owner", "sess", "--apply"], store: store)
+        XCTAssertTrue(Claims.gone(store).isEmpty, "the stale claim ended")
+        XCTAssertEqual(Claims.live(store).flatMap(\.paths), [kept])
+    }
+
     func testFinishRemovesOnlyTheFolderThatWasClaimed() throws {
         var o = try options([.tmp])
         o.activity = Activity()

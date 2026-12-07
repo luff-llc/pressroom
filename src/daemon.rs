@@ -218,22 +218,13 @@ impl Shared {
         }
         let shared = self.clone();
         std::thread::spawn(move || {
+            let ask = |request: &Value| match request.str("op") {
+                Some("prune-begin") => prune_begin(&shared, request),
+                _ => release(&shared, request),
+            };
             // Rule 40: the lanes are pressroom's own, so free slots are pruned first.
             let pruned = crate::client::prune_with(
-                &shared.layout,
-                None,
-                &[],
-                budget,
-                true,
-                false,
-                true,
-                true,
-                true,
-                "pressroom:disk",
-                &|request| match request.str("op") {
-                    Some("prune-begin") => prune_begin(&shared, request),
-                    _ => release(&shared, request),
-                },
+                &shared.layout, None, &[], budget, true, false, true, true, true, "pressroom:disk", &ask,
             );
             shared.event(vec![
                 ("event", s("lanes_pruned")),
@@ -251,6 +242,21 @@ impl Shared {
                     ("needBytes", n64(still)),
                     ("freedBytes", n64(cleaned)),
                     ("exit", n(exit)),
+                    ("secs", n64(started.elapsed().as_secs())),
+                ]);
+            }
+            // Still short after the cleaner: lower the lane budgets in turn for the rest. Builds
+            // are rebuilt; work waiting for disk would otherwise wait for a person.
+            let rest = need.saturating_sub(freed);
+            if rest > 0 {
+                let deeper = crate::client::prune_for_need(
+                    &shared.layout, None, rest, budget, true, false, true, "pressroom:disk", &ask,
+                );
+                freed += deeper;
+                shared.event(vec![
+                    ("event", s("lanes_pruned_below_budget")),
+                    ("needBytes", n64(rest)),
+                    ("freedBytes", n64(deeper)),
                     ("secs", n64(started.elapsed().as_secs())),
                 ]);
             }

@@ -62,6 +62,8 @@ fn run_inner(program: &Path, home: &Path, need: u64) -> std::io::Result<(u64, i3
         // default 60 s leaves whole categories unread on a busy machine.
         .args(["clean", "--need", &need.to_string(), "--budget", "300s", "--apply", "--json"])
         .env("PRESSROOM_HOME", home)
+        // The daemon has pruned its lanes for this need already; devdisk need not ask again.
+        .env("PRESSROOM_CLEANER", "1")
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
         .process_group(0)

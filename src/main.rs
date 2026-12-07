@@ -56,11 +56,13 @@ pressroom: the gatekeeper for work on this machine
   pressroom lanes [--json] [--no-size]   every lane folder, its size and budget, and which look like
       duplicates (pruned whole on need); --no-size skips measuring
   pressroom measure               this machine, measured now, as JSON
-  pressroom prune [--lane REPO[/TOOLCHAIN]] [--origin PATH]... [--budget-gb N] [--apply] [--json]
+  pressroom prune [--lane REPO[/TOOLCHAIN]] [--origin PATH]... [--budget-gb N] [--need-gb N] [--apply] [--json]
       Remove builds a lane no longer needs (rules 32 to 35): those of work trees that are
       gone or given up with --origin; and, over the budget (lane_budget_gb, or --budget-gb),
       older builds, then the builds of the least recently used work trees. Only free slots,
       each held while it is pruned. A dry run, reading only, unless --apply.
+      With --need-gb N: prune until N GB come free, lowering every lane's budget in turn
+      (10, 5, 2, then 0 GB) once the configured one frees too little; free slots only.
 
   pressroom lease add [--kind K] [--mode in-use|warm] [--ttl-hours N] [--pid P]
                       [--holder WHO] [--json] PATH...
@@ -327,13 +329,14 @@ fn main() {
             let (options, extra) = split(
                 rest,
                 &["--apply", "--json"],
-                &["--lane", "--origin", "--budget-gb", "--holder"],
+                &["--lane", "--origin", "--budget-gb", "--need-gb", "--holder"],
             );
             if !extra.is_empty() {
                 usage("prune takes only options");
             }
             let (mut only, mut origins, mut budget, mut apply, mut as_json) =
                 (None, Vec::new(), None, false, false);
+            let mut need = None;
             let mut holder = client::default_holder();
             for (name, value) in options {
                 match name.as_str() {
@@ -345,6 +348,7 @@ fn main() {
                         &std::env::current_dir().unwrap_or_else(|_| "/".into()),
                     )),
                     "--budget-gb" => budget = Some(number(&name, &value)),
+                    "--need-gb" => need = Some(number(&name, &value)),
                     _ => holder = value,
                 }
             }
@@ -353,6 +357,7 @@ fn main() {
                 only.as_deref(),
                 &origins,
                 budget,
+                need,
                 apply,
                 as_json,
                 &holder,

@@ -354,7 +354,12 @@ that copies another).
     budget; whole worktrees' builds go only over the lane's budget (rule 33). It records
     `lanes_pruned` with `needBytes`, `freedBytes` and `secs`, then runs the cleaner for
     what is still short, if anything. This happens with no cleaner configured too. Slots
-    that jobs hold are trimmed around their work trees (rule 42).
+    that jobs hold are trimmed around their work trees (rule 42). Still short after the
+    cleaner, it prunes the same way with every lane's budget lowered in turn (10, 5, 2,
+    then 0 GB) until the rest is free, and records `lanes_pruned_below_budget`. The cleaner
+    runs with `PRESSROOM_CLEANER=1` so it does not ask for lanes itself; run on its own,
+    `devdisk clean --need N --apply` asks `pressroom prune --need-gb` for whatever its
+    safe findings leave short.
 41. **Trim on release.** When a job with a lane ends and the lane's slots together hold
     more than its budget (each at its last measured size), the daemon puts a `prune`
     lease (holder `pressroom:trim`) on the job's slot before the job's own lease on it
