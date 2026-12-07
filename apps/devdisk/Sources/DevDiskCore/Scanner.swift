@@ -122,9 +122,8 @@ public enum Scanner {
         findings = findings.compactMap { finding in
             var finding = finding
             if finding.bytes == 0 { finding.bytes = sizes[finding.path] ?? 0 }
-            // A deleted simulator's empty folder weighs nothing, but CoreDevice polls for it while it exists.
             if finding.bytes < o.minBytes, !rootChildren.contains((finding.path as NSString).deletingLastPathComponent),
-               !finding.reason.hasPrefix(Rules.orphanDeviceReason) {
+               !Rules.listedWhateverSize(finding) {
                 small[finding.category.rawValue, default: 0] += finding.bytes
                 return nil
             }

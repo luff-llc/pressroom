@@ -606,9 +606,9 @@ enum Rules {
                         bytes: (device["dataPathSize"] as? NSNumber)?.int64Value ?? 0, ageDays: used,
                         tier: .info, reason: "simulator \(name) (\(runtimeName)), recently used",
                         action: .command(["xcrun", "simctl", "delete", udid]))
-                    if device["isAvailable"] as? Bool == false {
+                    if unusableDevice(device, leased: leased) {
                         finding.tier = .safe
-                        finding.reason = "simulator \(name) (\(runtimeName)) has no installed runtime and cannot boot"
+                        finding.reason = "simulator \(name) (\(runtimeName)) " + unusableDeviceReason
                     } else if device["state"] as? String == "Booted" {
                         finding.reason = "simulator \(name) (\(runtimeName)) is booted"
                         finding.action = .none
@@ -702,6 +702,21 @@ enum Rules {
     /// its folders. CoreDevice's DeviceFS keeps asking CoreSimulator for such a device, twice a
     /// second, for as long as the folder exists.
     static let orphanDeviceReason = "empty folder of a deleted simulator"
+    static let unusableDeviceReason = "is unusable: its runtime is no longer installed, so it cannot boot"
+
+    /// A device `simctl list` marks unavailable (its runtime is gone), not booted and not leased:
+    /// safe, removed with `simctl delete` for that device alone. A pin naming its folder still
+    /// keeps it (Protection).
+    static func unusableDevice(_ device: [String: Any], leased: Set<String>) -> Bool {
+        guard let udid = device["udid"] as? String else { return false }
+        return device["isAvailable"] as? Bool == false && device["state"] as? String != "Booted" && !leased.contains(udid)
+    }
+
+    /// Findings listed whatever their size: a deleted simulator's empty folder (CoreDevice polls
+    /// for it) and a device whose runtime is gone (a few MB each, but `simctl list` shows them all).
+    static func listedWhateverSize(_ finding: Finding) -> Bool {
+        finding.reason.hasPrefix(orphanDeviceReason) || (finding.category == .simulators && finding.reason.hasSuffix(unusableDeviceReason))
+    }
 
     static func orphanDeviceFolder(_ path: String, known: Set<String>, now: Date) -> Finding? {
         let name = (path as NSString).lastPathComponent
