@@ -1429,6 +1429,43 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(finding(fresh)?.tier, .info)
     }
 
+    /// Tawny's round 6: four clean worktrees were kept "pinned by r6-*/pins.toml", by their own
+    /// pins. A folder is never kept by a pins.toml inside it; pins from elsewhere still count.
+    func testAWorktreesOwnPinsNeverPinIt() throws {
+        let o = try options([.tmp])
+        let app = try make("home/projects/tawny")
+        try "".write(toFile: app + "/pins.toml", atomically: true, encoding: .utf8)
+        git("init", "-q", "-b", "main", in: app)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "c", in: app)
+        let ask = base.appendingPathComponent("home/projects/tawny-wt/r6-ask").path
+        let listen = base.appendingPathComponent("home/projects/tawny-wt/r6-listen").path
+        git("worktree", "add", "-q", "-b", "r6-ask", ask, in: app)
+        git("worktree", "add", "-q", "-b", "r6-listen", listen, in: app)
+        for wt in [ask, listen] {
+            try fm.createDirectory(atPath: wt + "/spec/tawny", withIntermediateDirectories: true)
+            try fm.createDirectory(atPath: wt + "/packages", withIntermediateDirectories: true)
+            try fm.createSymbolicLink(atPath: wt + "/packages/Spec", withDestinationPath: wt + "/spec")
+        }
+        let own = """
+        [self]
+        checkout = "~/projects/tawny-wt/r6-ask"
+        link = "packages/Spec"
+        [concordance]
+        catalog = "spec/tawny"
+        """
+        try own.write(toFile: ask + "/pins.toml", atomically: true, encoding: .utf8)
+        // The main checkout pins r6-listen as the checkout it builds against.
+        try "[suite]\ncheckout = \"~/projects/tawny-wt/r6-listen\"\n".write(toFile: app + "/pins.toml", atomically: true, encoding: .utf8)
+
+        let pins = Pins.load(o, environment: [:])
+        XCTAssertNil(pins.pinnedBy(ask), "its own pins.toml does not keep it")
+        XCTAssertNil(pins.insideCheckout(ask + "/build"), "nor makes what is inside it a pinned checkout's")
+        XCTAssertEqual(pins.pinnedBy(ask + "/spec/tawny"), "r6-ask/pins.toml", "inside it, its pins still protect what they name")
+        XCTAssertEqual(pins.pinnedBy(listen), "tawny/pins.toml", "a pin from another checkout still counts")
+        XCTAssertEqual(pins.pinnedBy(base.appendingPathComponent("home/projects/tawny-wt").path), "tawny/pins.toml",
+                       "a folder holding another checkout's pin is kept by it")
+    }
+
     func testCheckoutsAnAppPinsAreNeverRemoved() throws {
         var o = try options([.tmp])
         let store = try claimStore(o)

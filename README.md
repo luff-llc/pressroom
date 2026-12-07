@@ -46,6 +46,15 @@ Open Pressroom once. It starts the daemon at login unless one is already running
 the `pressroom` and `press` commands. devdisk comes inside it and is the daemon's cleaner
 unless `machine.conf` names another. On Linux, build from source (below) and use `deploy/pressroom.service`.
 
+Upgrade with `brew upgrade luff-llc/tap/pressroom`, not `reinstall`. Homebrew unlinks the old
+version before linking the new one, so `press`, `pressroom` and `devdisk` are missing for a
+moment. The daemon waits up to 30 s for its cleaner to come back. A script or CI step that runs
+unattended should do the same, rather than fail:
+
+```sh
+for _ in $(seq 30); do command -v devdisk >/dev/null && break; sleep 1; done
+```
+
 ## Use
 
 ```sh

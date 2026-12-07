@@ -32,6 +32,19 @@ pub fn run(program: &Path, home: &Path, need: u64) -> (u64, i32) {
     }
 }
 
+/// A Homebrew upgrade unlinks the old keg before it links the new one, so for a moment the
+/// cleaner's path is missing. Wait out that gap instead of failing the run.
+fn wait_for(program: &Path, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while !program.exists() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    true
+}
+
 fn run_inner(program: &Path, home: &Path, need: u64) -> std::io::Result<(u64, i32)> {
     // A file avoids a full pipe blocking the cleaner or an inherited pipe blocking the
     // daemon after a timeout. Unlink it so it goes away even if the daemon is killed.
@@ -43,6 +56,7 @@ fn run_inner(program: &Path, home: &Path, need: u64) -> std::io::Result<(u64, i3
         .mode(0o600)
         .open(&path)?;
     fs::remove_file(&path)?;
+    wait_for(program, Duration::from_secs(30));
     let mut child = Command::new(program)
         .args(["clean", "--need", &need.to_string(), "--apply", "--json"])
         .env("PRESSROOM_HOME", home)
