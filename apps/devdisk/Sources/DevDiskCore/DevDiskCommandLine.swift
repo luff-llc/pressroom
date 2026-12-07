@@ -1,7 +1,7 @@
 import Foundation
 
 public enum DevDiskCommandLine {
-    public static let version = "0.11.10"
+    public static let version = "0.11.11"
 
     static let usage = """
     devdisk \(version): explain and reclaim disk space used by local development
@@ -168,15 +168,23 @@ public enum DevDiskCommandLine {
             return 0
         case "status":
             let status = VolumeStatus.read()
+            let stale = json ? [] : Claims.goneLines(ClaimStore(folder: PressroomLeases.folder(home: options.home), tool: nil))
             guard let need else {
-                if json { emit(status) } else { print(status.summary) }
+                if json { emit(status) } else { print(([status.summary] + stale).joined(separator: "\n")) }
                 return 0
             }
             let plan = RoomPlan.plan(need: need, floor: floor ?? RoomPlan.floor(home: options.home), volume: status,
                                      scanOptions: scanOptions) {
                 Scanner.scan(options)
             }
-            if json { emit(plan) } else { printRoom(plan, status) }
+            if json { emit(plan) } else {
+                printRoom(plan, status)
+                if !plan.enough, let lanes = Rules.pruneLanes(need: plan.shortfallBytes, apply: false), lanes.bytes > 0 {
+                    print("Pressroom's free lane slots could give \(formatBytes(lanes.bytes)) more; "
+                          + "`devdisk clean --need \(formatBytes(plan.shortfallBytes)) --apply` prunes them after the safe findings.")
+                }
+                stale.forEach { print($0) }
+            }
             return plan.enough ? 0 : 3
         case "where":
             let root = request.paths.first ?? args.first ?? options.home.path
@@ -243,7 +251,13 @@ public enum DevDiskCommandLine {
             if !report.unfinished.isEmpty {
                 FileHandle.standardError.write(Data("devdisk: the \(Int(options.budget ?? 0))s scan budget ran out; left out: \(report.unfinished.joined(separator: ", ")) (sizes are lower bounds)\n".utf8))
             }
-            let results = Cleaner.clean(report.findings, request, options: options)
+            var results = Cleaner.clean(report.findings, request, options: options)
+            // Still short: Pressroom's lanes are rebuildable, so ask it to prune free slots for the
+            // rest (unless Pressroom is the one asking: it pruned them before it ran devdisk).
+            if let need = request.needBytes, ProcessInfo.processInfo.environment["PRESSROOM_CLEANER"] == nil,
+               let lanes = Rules.pruneLanes(need: need - Cleaner.freed(results, apply: request.apply), apply: request.apply) {
+                results.append(lanes)
+            }
             if json {
                 if request.needBytes != nil { emit(CleanReport(results: results, unfinished: report.unfinished)) }
                 else { emit(results) }

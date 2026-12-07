@@ -502,6 +502,7 @@ pub fn prune(
     only: Option<&str>,
     given_up: &[PathBuf],
     budget_gb: Option<f64>,
+    need_gb: Option<f64>,
     apply: bool,
     as_json: bool,
     holder: &str,
@@ -516,10 +517,56 @@ pub fn prune(
     let budget = budget_gb
         .map(|g| (g * GB as f64) as u64)
         .or(config.lane_budget);
-    prune_with(layout, only, given_up, budget, apply, as_json, false, false, false, holder, &|request| {
-        ask(layout, request)
-    });
+    let ask_daemon = |request: &Value| ask(layout, request);
+    match need_gb {
+        Some(need) => {
+            let need = (need * GB as f64) as u64;
+            let freed = prune_for_need(layout, only, need, budget, apply, as_json, false, holder, &ask_daemon);
+            if as_json {
+                println!("{}", json::write(&obj(vec![("needBytes", n64(need)), ("freedBytes", n64(freed)), ("applied", Value::Bool(apply))])));
+            } else {
+                let verb = if apply { "freed" } else { "would free" };
+                println!("for a need of {}: {verb} {}", crate::admit::bytes(need), crate::admit::bytes(freed));
+            }
+        }
+        None => {
+            prune_with(layout, only, given_up, budget, apply, as_json, false, false, false, holder, &ask_daemon);
+        }
+    }
     0
+}
+
+/// Lane budgets tried, in turn, when disk is short and the configured one frees too little:
+/// each lane down to this many GB, the least recently used builds first (rules 33 and 40).
+const NEED_STEPS_GB: [u64; 4] = [10, 5, 2, 0];
+
+/// Prune free lane slots until `need` bytes come free, or every slot not in use is pruned:
+/// the configured budget first, then lower budgets in turn. Leased and running slots are
+/// never touched (each slot is held while it is pruned). A dry run reports the first step
+/// that would free enough, or the last. Returns the bytes freed (or that would be).
+#[allow(clippy::too_many_arguments)]
+pub fn prune_for_need(
+    layout: &Layout,
+    only: Option<&str>,
+    need: u64,
+    configured: Option<u64>,
+    apply: bool,
+    as_json: bool,
+    inside: bool,
+    holder: &str,
+    ask_daemon: &dyn Fn(&Value) -> Result<Value, String>,
+) -> u64 {
+    let steps = std::iter::once(configured).chain(NEED_STEPS_GB.iter().map(|gb| Some(gb * GB)));
+    let mut freed = 0;
+    for budget in steps {
+        let this = prune_with(layout, only, &[], budget, apply, as_json, true, true, inside, holder, ask_daemon);
+        // Applied, the steps add up; dry, each is measured from the same lanes.
+        freed = if apply { freed + this } else { freed.max(this) };
+        if freed >= need {
+            break;
+        }
+    }
+    freed
 }
 
 /// Prune lane slots (rules 33 and 34), asking for each slot's `prune` lease through

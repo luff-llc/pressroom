@@ -61,6 +61,26 @@ public enum Claims {
         store.live().leases.filter { claimKind(of: $0) != nil }
     }
 
+    /// Live claims whose folder is gone: removed by something other than `devdisk finish` (a
+    /// session's own `git worktree remove`, say). They protect nothing; their owner drops them.
+    static func gone(_ store: ClaimStore) -> [PressroomLeases.Lease] {
+        live(store).filter { claim in
+            var info = stat()
+            return lstat(claim.paths[0], &info) != 0 && errno == ENOENT
+        }
+    }
+
+    /// What `status` says about claims whose folder is gone: a count and the newest few, each
+    /// with its owner, so whoever removed a claimed folder outside devdisk is found.
+    static func goneLines(_ store: ClaimStore, shown: Int = 3) -> [String] {
+        let gone = gone(store).sorted { $0.created > $1.created }
+        guard !gone.isEmpty else { return [] }
+        let owner = { (c: PressroomLeases.Lease) in String(c.holder.dropFirst(prefix.count).prefix { $0 != "#" }) }
+        return ["\(gone.count) stale claim(s): the folder is gone but still claimed, so the claim protects nothing "
+                + "(`devdisk claims` marks them; `devdisk finish` ends its owner's). Newest:"]
+            + gone.prefix(shown).map { "  \($0.paths[0])  claimed by \(owner($0))" }
+    }
+
     static func claimKind(of lease: PressroomLeases.Lease) -> ClaimKind? {
         guard lease.holder.hasPrefix(prefix), lease.paths.count == 1, lease.pid == nil,
               lease.mode == "in-use" else { return nil }
@@ -195,7 +215,12 @@ public enum Claims {
                     do { try store.release(claim.id); return result("released", "cache folder stays; the claim ended") }
                     catch { return result("failed", error.localizedDescription) }
                 }
-                guard FileManager.default.fileExists(atPath: path) else { return result("gone", "already removed") }
+                guard FileManager.default.fileExists(atPath: path) else {
+                    // Removed some other way: the claim protects nothing, so it ends here.
+                    guard apply else { return result("gone", "already removed; the claim would end") }
+                    do { try store.release(claim.id); return result("gone", "already removed; the claim ended") }
+                    catch { return result("failed", error.localizedDescription) }
+                }
                 // An app builds against it: the claim ends, the folder stays.
                 if let by = pins.pinnedBy(path) {
                     guard apply else { return result("kept", "pinned by \(by); the claim would end") }
@@ -513,9 +538,11 @@ enum ClaimCommand {
                 if json { print(String(decoding: try encoder.encode(shown), as: UTF8.self)) }
                 else if shown.isEmpty { print("no live claims") }
                 else {
+                    let gone = Set(Claims.gone(store).map(\.id))
                     for claim in shown {
                         let remaining = Double(claim.expires) - Date().timeIntervalSince1970
-                        print("\(claim.kind)\t\(claim.holder)\t\(formatDuration(remaining)) left\t\(claim.paths[0])")
+                        print("\(claim.kind)\t\(claim.holder)\t\(formatDuration(remaining)) left\t\(claim.paths[0])"
+                              + (gone.contains(claim.id) ? "\t(gone)" : ""))
                     }
                 }
             case "unclaim", "release":

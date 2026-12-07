@@ -2366,8 +2366,10 @@ printf '{"freedBytes":1048576,"results":[]}\n'
 
 #[test]
 fn short_of_disk_the_daemon_prunes_free_lane_slots_before_the_cleaner() {
+    // The cleaner notes which builds it found, and frees nothing.
     let m = disk_machine("prune-first", 25, Some(r#"#!/bin/sh
 printf '%s\n' "$@" > "$PRESSROOM_HOME/cleaner-args"
+ls "$PRESSROOM_HOME"/lanes/forme/default/0/target/debug/deps > "$PRESSROOM_HOME/cleaner-saw" 2>&1
 printf '{"freedBytes":0,"results":[]}\n'
 "#));
     let slot = m.home.join("lanes/forme/default/0");
@@ -2376,14 +2378,18 @@ printf '{"freedBytes":0,"results":[]}\n'
     cargo_unit(&slot, &gone, "00000000000000a1");
     cargo_unit(&slot, &here, "00000000000000b1");
     let job = raw(&m, r#"{"op":"run","label":"needs-room","diskGb":6,"memoryGb":0}"#);
-    m.wait_for("the cleaner ran after the prune", |_| {
-        fs::read_to_string(m.home.join("events.log")).unwrap_or_default().contains("\"cleaner_ran\"")
-    });
-    assert!(!slot.join("target/debug/deps/libforme-00000000000000a1.rlib").exists());
-    assert!(slot.join("target/debug/deps/libforme-00000000000000b1.rlib").exists());
-    let events = fs::read_to_string(m.home.join("events.log")).unwrap();
-    let (pruned, cleaned) = (events.find("\"lanes_pruned\""), events.find("\"cleaner_ran\""));
-    assert!(pruned.is_some() && cleaned.is_some() && pruned < cleaned, "{events}");
+    let events = wait_event(&m, "lanes_pruned_below_budget");
+    // In order: the gone work tree's build within budget, then the cleaner, and only then,
+    // still short, the builds of work trees that are still here.
+    let saw = fs::read_to_string(m.home.join("cleaner-saw")).unwrap();
+    assert!(!saw.contains("00000000000000a1") && saw.contains("00000000000000b1"), "{saw}");
+    assert!(!slot.join("target/debug/deps/libforme-00000000000000b1.rlib").exists());
+    let (pruned, cleaned, below) = (
+        events.find("\"lanes_pruned\""),
+        events.find("\"cleaner_ran\""),
+        events.find("\"lanes_pruned_below_budget\""),
+    );
+    assert!(pruned.is_some() && pruned < cleaned && cleaned < below, "{events}");
     assert!(text(&m.cmd(&["leases", "--json"]).stdout) == "[]", "the prune lease ended");
     drop(job);
 }

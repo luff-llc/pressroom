@@ -62,6 +62,11 @@ public enum Cleaner {
         })
     }
 
+    /// Bytes the results freed (or would).
+    static func freed(_ results: [CleanResult], apply: Bool) -> Int64 {
+        results.filter { $0.outcome == (apply ? "removed" : "would-remove") }.reduce(0) { $0 + $1.bytes }
+    }
+
     public static func clean(_ findings: [Finding], _ request: CleanRequest, options: Options) -> [CleanResult] {
         let pressroomFolder = PressroomLeases.folder(home: options.home)
         return select(findings, request).map { finding in

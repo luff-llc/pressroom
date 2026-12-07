@@ -10,7 +10,7 @@ public struct PressroomLeases: Sendable {
         public let kind: String
         let mode: String
         public let paths: [String]
-        let created: UInt64
+        public let created: UInt64
         public let expires: UInt64
         let pid: Int32?
     }
@@ -133,6 +133,26 @@ public struct PressroomLeases: Sendable {
 
 /// Pressroom's own folders: warm build lanes, checkouts, scratch and results.
 extension Rules {
+    /// Ask Pressroom to prune its free lane slots until `need` bytes come free (`pressroom prune
+    /// --need-gb`): leased and running slots are never touched. Nil when nothing is needed or
+    /// there is no Pressroom.
+    static func pruneLanes(need: Int64, apply: Bool) -> CleanResult? {
+        guard need > 0, let tool = pressroomTool() else { return nil }
+        let gb = String(format: "%.3f", Double(need) / Double(1 << 30))
+        let result = Shell.run(tool, ["prune", "--need-gb", gb, "--json"] + (apply ? ["--apply"] : []),
+                               timeout: 900, includeStderr: false)
+        guard result.status == 0,
+              let line = result.output.split(separator: "\n").last(where: { $0.hasPrefix("{") }),
+              let reply = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+              let freed = (reply["freedBytes"] as? NSNumber)?.int64Value else {
+            return CleanResult(path: "pressroom lanes", bytes: 0, tier: .safe, outcome: "skipped",
+                               detail: "pressroom prune --need-gb \(gb) failed (status \(result.status))")
+        }
+        return CleanResult(path: "pressroom lanes", bytes: freed, tier: .safe,
+                           outcome: apply ? "removed" : "would-remove",
+                           detail: "free lane slots pruned for the rest of the need (pressroom prune --need-gb \(gb))")
+    }
+
     /// A lane untouched this long is cold enough to give back when space is short.
     static let pressroomLaneDays = 7
 
