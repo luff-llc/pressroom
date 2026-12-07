@@ -8,7 +8,8 @@ struct ShellResult {
 enum Shell {
     /// Runs a tool and returns its stdout. Never throws: a missing tool yields status 127.
     @discardableResult
-    /// A tool that outlives `timeout` seconds is terminated and reported with status -1.
+    /// A tool that outlives `timeout` seconds is terminated and reported with status -1; one killed by a
+    /// signal is reported as 128 + the signal.
     static func run(_ executable: String, _ arguments: [String], cwd: String? = nil, timeout: Double = 900,
                     environment: [String: String]? = nil, includeStderr: Bool = false,
                     input: Data? = nil) -> ShellResult {
@@ -62,7 +63,11 @@ enum Shell {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         if Date().timeIntervalSince(started) > 2 { trace("slow: \(executable) \(arguments.joined(separator: " "))", since: started) }
-        return ShellResult(status: timedOut.isSet ? -1 : process.terminationStatus, output: String(decoding: data, as: UTF8.self))
+        // A tool killed by a signal reports the signal number as its status, so SIGHUP would look like
+        // exit 1: report it the way a shell does, 128 + the signal.
+        let status = timedOut.isSet ? -1
+            : process.terminationReason == .uncaughtSignal ? 128 + process.terminationStatus : process.terminationStatus
+        return ShellResult(status: status, output: String(decoding: data, as: UTF8.self))
     }
 }
 
@@ -207,11 +212,16 @@ enum Files {
     }
 
     /// Working directories of this user's running processes.
-    static func activeDirectories() -> [String] {
-        Shell.run("/usr/sbin/lsof", ["-a", "-d", "cwd", "-Fn"]).output
-            .split(separator: "\n")
-            .filter { $0.hasPrefix("n/") }
-            .map { String($0.dropFirst()) }
+    static func activeDirectories() -> [String] { readActiveDirectories() ?? [] }
+
+    /// Working folders of running processes, or nil when lsof timed out or gave none (devdisk's
+    /// own is always there). lsof exits 1 on an ordinary run when some process cannot be read,
+    /// so only a timeout or a crash counts as failure.
+    static func readActiveDirectories() -> [String]? {
+        let run = Shell.run("/usr/sbin/lsof", ["-a", "-d", "cwd", "-Fn"], timeout: 60)
+        guard run.status == 0 || run.status == 1 else { return nil }
+        let found = run.output.split(separator: "\n").filter { $0.hasPrefix("n/") }.map { String($0.dropFirst()) }
+        return found.isEmpty ? nil : found
     }
 
     static func contains(_ parent: String, _ child: String) -> Bool {

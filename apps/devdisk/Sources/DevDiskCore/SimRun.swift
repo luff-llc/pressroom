@@ -142,7 +142,7 @@ extension SimPlanner {
 extension SimHost {
     /// Bundle ids of the apps running in the simulator `udid`.
     static func runningApps(_ udid: String) -> Set<String> {
-        Set(SimPlanner.apps(in: udid, psOutput: processes()).values.compactMap { app in
+        Set(SimPlanner.apps(in: udid, psOutput: processes() ?? "").values.compactMap { app in
             NSDictionary(contentsOfFile: app + "/Info.plist")?["CFBundleIdentifier"] as? String
         })
     }

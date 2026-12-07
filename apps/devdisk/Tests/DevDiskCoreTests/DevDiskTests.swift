@@ -538,7 +538,7 @@ final class DevDiskTests: XCTestCase {
     func testReleaseByLeaseLeavesTheOwnersOtherLease() throws {
         let store = LeaseStore(url: base.appendingPathComponent("state/leases.json"))
         let now = Date()
-        store.mutate { leases in
+        try store.mutate { leases in
             leases.append(Lease(owner: "fawn", kind: .simulator, id: "U1", createdAt: now, expiresAt: now.addingTimeInterval(3600), lease: "sim-a"))
             leases.append(Lease(owner: "fawn", kind: .simulator, id: "U2", createdAt: now, expiresAt: now.addingTimeInterval(3600), lease: "sim-b"))
         }
@@ -559,12 +559,43 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(SimCommand.run(["renew", "--lease", "sim-a"], store: store), 1, "renewing an ended lease fails")
     }
 
+    func testALeaseThatCannotBeSavedIsAnError() throws {
+        let folder = base.appendingPathComponent("state-readonly")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let store = LeaseStore(url: folder.appendingPathComponent("leases.json"))
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        XCTAssertThrowsError(try store.mutate { $0.append(self.lease("me", "U1")) })
+        XCTAssertTrue(store.read().isEmpty)
+    }
+
+    func testAToolKilledByASignalDoesNotLookLikeExitOne() {
+        // lsof exit 1 is an ordinary run; SIGHUP (signal 1) must not pass for it.
+        XCTAssertEqual(Shell.run("/bin/sh", ["-c", "echo partial; kill -HUP $$"]).status, 129)
+        XCTAssertEqual(Shell.run("/bin/sh", ["-c", "exit 1"]).status, 1)
+    }
+
+    func testNothingIsRemovedWhenRunningProcessesCannotBeListed() throws {
+        var o = try options([.tmp])
+        o.activity = Activity(unreadable: "the process list (ps) failed")
+        let old = try make("tmp/old-scratch", daysOld: 30)
+        let finding = Scanner.scan(o).findings.first { $0.path == old }
+        XCTAssertEqual(finding?.tier, .info, finding?.reason ?? "")
+        XCTAssertEqual(finding?.action, Action.none, "not even --allow-review can take it")
+        let store = try claimStore(o)
+        let fresh = try make("tmp/fresh-build")
+        _ = try Claims.claim([fresh], kind: .build, holder: "devdisk:ps", ttl: 3600, store: store)
+        let results = try Claims.finish(owner: "ps", apply: true, options: o, store: store, selection: .all)
+        XCTAssertEqual(results.map(\.outcome), ["kept"])
+        XCTAssertTrue(fm.fileExists(atPath: fresh))
+    }
+
     func testLeaseStoreRoundTrip() throws {
         let store = LeaseStore(url: base.appendingPathComponent("state/leases.json"))
         XCTAssertTrue(store.read().isEmpty)
-        store.mutate { $0.append(self.lease("me", "U1")) }
+        try store.mutate { $0.append(self.lease("me", "U1")) }
         XCTAssertEqual(store.read().map(\.owner), ["me"])
-        store.mutate { $0.removeAll() }
+        try store.mutate { $0.removeAll() }
         XCTAssertTrue(store.read().isEmpty)
         XCTAssertEqual(parseDuration("30m"), 1800)
         XCTAssertEqual(parseDuration("1d"), 86400)
@@ -991,6 +1022,13 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(plan.shortfallBytes, 4 * gb)
         XCTAssertEqual(plan.findings.map(\.path), ["/old", "/newer"])
         XCTAssertTrue(plan.coverable)
+        let scoped = RoomPlan.plan(need: 6 * gb, floor: 20 * gb, volume: volume,
+                                   scanOptions: ["--root", "~/work", "--min-size", "1G", "--exclude", "~/keep"]) { report }
+        XCTAssertEqual(scoped.command, ["devdisk", "clean", "--need", String(4 * gb), "--root", "~/work", "--min-size", "1G",
+                                        "--exclude", "~/keep", "--apply"], "the suggested clean scans as the plan did")
+        XCTAssertEqual(shellQuoted("--need"), "--need")
+        XCTAssertEqual(shellQuoted("/tmp/$(touch x)"), "'/tmp/$(touch x)'")
+        XCTAssertEqual(shellQuoted("it's"), "'it'\\''s'")
 
         var request = CleanRequest()
         request.needBytes = 5 * gb

@@ -179,351 +179,385 @@ enum SimCommand {
             deviceType = type
         }
 
-        switch verb {
-        case "status":
-            let devices = SimHost.devices()
-            let processes = SimHost.processes()
-            let usage = SimPlanner.usage(psOutput: processes)
-            let inUse = SimHost.inUse(store: store, limits: limits, devices: devices, psOutput: processes, now: now)
-            // Status is also an observation: record which leased simulators are in use now.
-            let leases: [Lease] = store.mutate { leases in
-                SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
-                return SimPlanner.active(leases, now: now)
-            }
-            let rows = devices.map { d -> StatusRow in
-                let lease = leases.first { $0.id == d.udid }
-                return StatusRow(device: d, usage: usage[d.udid], owner: lease?.owner, lease: lease?.leaseID,
-                                 leaseExpiresAt: lease?.expiresAt, lastActiveAt: lease?.lastActiveAt,
-                                 inUse: inUse.contains(d.udid))
-            }
-            let status = Status(booted: devices.filter(\.isBooted).count, maxBooted: limits.maxBooted,
-                                memoryAvailablePercent: SimHost.memoryLevel(),
-                                residentBytes: usage.values.reduce(0) { $0 + $1.residentBytes }, devices: rows)
-            if json { emit(status) } else { printStatus(status, now: now) }
-            return 0
+        do {
+            switch verb {
+            case "status":
+                let devices = SimHost.devices()
+                let processes = SimHost.processes()
+                let usage = SimPlanner.usage(psOutput: processes ?? "")
+                let inUse = processes.flatMap { SimHost.inUse(store: store, limits: limits, devices: devices, psOutput: $0, now: now) } ?? []
+                // Status is also an observation: record which leased simulators are in use now.
+                let leases: [Lease] = try store.mutate { leases in
+                    SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
+                    return SimPlanner.active(leases, now: now)
+                }
+                let rows = devices.map { d -> StatusRow in
+                    let lease = leases.first { $0.id == d.udid }
+                    return StatusRow(device: d, usage: usage[d.udid], owner: lease?.owner, lease: lease?.leaseID,
+                                     leaseExpiresAt: lease?.expiresAt, lastActiveAt: lease?.lastActiveAt,
+                                     inUse: inUse.contains(d.udid))
+                }
+                let status = Status(booted: devices.filter(\.isBooted).count, maxBooted: limits.maxBooted,
+                                    memoryAvailablePercent: SimHost.memoryLevel(),
+                                    residentBytes: usage.values.reduce(0) { $0 + $1.residentBytes }, devices: rows)
+                if json { emit(status) } else { printStatus(status, now: now) }
+                return 0
 
-        case "acquire", "run":
-            guard let owner, !owner.isEmpty else { return fail("acquire needs --owner") }
-            guard let deviceType else { return fail("acquire needs --device-type, for example \"iPhone 18 Pro\"") }
-            guard let resolved = SimHost.resolve(deviceType: deviceType, runtime: runtime) else {
-                return fail("no installed runtime supports device type \(deviceType)\(runtime.map { " on \($0)" } ?? "")")
-            }
-            func attempt() -> Result<Acquired, Refusal> {
-            let now = Date()
-            let inUse = SimHost.inUse(store: store, limits: limits, now: now)
-            // Selection and the lease write happen under one lock so two agents cannot take the same device.
-            return store.mutate { leases in
-                SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
-                leases.removeAll { $0.expiresAt <= now }
-                var released: [Lease] = []
-                /// Ends idle leases once, the first time capacity runs out. Their simulators stay booted
-                /// and free, so the pick that follows can reuse one warm.
-                func releaseIdle() -> Bool {
-                    guard released.isEmpty else { return false }
-                    released = SimPlanner.idleLeases(leases, inUse: inUse, limits: limits, now: now)
-                    leases.removeAll { lease in released.contains(lease) }
-                    return !released.isEmpty
+            case "acquire", "run":
+                guard let owner, !owner.isEmpty else { return fail("acquire needs --owner") }
+                guard let deviceType else { return fail("acquire needs --device-type, for example \"iPhone 18 Pro\"") }
+                guard let resolved = SimHost.resolve(deviceType: deviceType, runtime: runtime) else {
+                    return fail("no installed runtime supports device type \(deviceType)\(runtime.map { " on \($0)" } ?? "")")
                 }
-                var devices = SimHost.devices()
-                var created = false
-                var shutStrays: [String] = []
-                var device: SimDevice
-                func choose() -> Result<SimDevice?, Refusal> {
-                    switch SimPlanner.pick(devices: devices, leases: leases, owner: owner, deviceType: resolved.type,
-                                           runtime: resolved.runtime, limits: limits, now: now, inUse: inUse) {
-                    case .reuse(let d):
-                        return .success(d)
-                    case .create(let name):
-                        let made = SimHost.simctl("create", name, resolved.type, resolved.runtime)
-                        let newID = made.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard made.status == 0, !newID.isEmpty else {
-                            return .failure(Refusal(error: "create-failed", message: "simctl could not create \(name)", holders: [], unownedBooted: []))
-                        }
-                        devices = SimHost.devices()
-                        guard let d = devices.first(where: { $0.udid == newID }) else {
-                            return .failure(Refusal(error: "create-failed", message: "created \(name) but simctl does not list it", holders: [], unownedBooted: []))
-                        }
-                        created = true
-                        return .success(d)
-                    case .full(let holders):
-                        if releaseIdle() { return .success(nil) }
-                        return .failure(Refusal(error: "pool-full",
-                                                message: "all \(limits.poolMax) pooled \(deviceType) simulators are leased",
-                                                holders: holders, unownedBooted: []))
+                func attempt() throws -> Result<Acquired, Refusal> {
+                let now = Date()
+                // Without the process list a free-looking simulator may be driven by a test: hand out nothing.
+                guard let inUse = SimHost.inUse(store: store, limits: limits, now: now) else {
+                    return .failure(Refusal(error: "ps-failed", message: "the process list (ps) failed, so no simulator can be known to be free",
+                                            holders: [], unownedBooted: []))
+                }
+                // Selection and the lease write happen under one lock so two agents cannot take the same device.
+                return try store.mutate { leases in
+                    SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
+                    leases.removeAll { $0.expiresAt <= now }
+                    var released: [Lease] = []
+                    // Use as last seen; the boot path below looks again before shutting anything down.
+                    var seenInUse = inUse
+                    /// Ends idle leases once, the first time capacity runs out. Their simulators stay booted
+                    /// and free, so the pick that follows can reuse one warm.
+                    func releaseIdle() -> Bool {
+                        guard released.isEmpty else { return false }
+                        released = SimPlanner.idleLeases(leases, inUse: seenInUse, limits: limits, now: now)
+                        leases.removeAll { lease in released.contains(lease) }
+                        return !released.isEmpty
                     }
-                }
-                switch choose() {
-                case .failure(let refusal): return .failure(refusal)
-                case .success(let d?): device = d
-                case .success(nil):
+                    var devices = SimHost.devices()
+                    var created = false
+                    var shutStrays: [String] = []
+                    var device: SimDevice
+                    func choose() -> Result<SimDevice?, Refusal> {
+                        switch SimPlanner.pick(devices: devices, leases: leases, owner: owner, deviceType: resolved.type,
+                                               runtime: resolved.runtime, limits: limits, now: now, inUse: inUse) {
+                        case .reuse(let d):
+                            return .success(d)
+                        case .create(let name):
+                            let made = SimHost.simctl("create", name, resolved.type, resolved.runtime)
+                            let newID = made.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard made.status == 0, !newID.isEmpty else {
+                                return .failure(Refusal(error: "create-failed", message: "simctl could not create \(name)", holders: [], unownedBooted: []))
+                            }
+                            devices = SimHost.devices()
+                            guard let d = devices.first(where: { $0.udid == newID }) else {
+                                return .failure(Refusal(error: "create-failed", message: "created \(name) but simctl does not list it", holders: [], unownedBooted: []))
+                            }
+                            created = true
+                            return .success(d)
+                        case .full(let holders):
+                            if releaseIdle() { return .success(nil) }
+                            return .failure(Refusal(error: "pool-full",
+                                                    message: "all \(limits.poolMax) pooled \(deviceType) simulators are leased",
+                                                    holders: holders, unownedBooted: []))
+                        }
+                    }
                     switch choose() {
                     case .failure(let refusal): return .failure(refusal)
                     case .success(let d?): device = d
-                    case .success(nil): return .failure(Refusal(error: "pool-full", message: "no pooled \(deviceType) simulator is free", holders: [], unownedBooted: []))
-                    }
-                }
-                if boot, !device.isBooted {
-                    var reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
-                    if reason != nil {
-                        // Pooled simulators left booted with no lease and nothing using them make room first.
-                        // Use is read again here: a test may have started while this acquire waited for the lock.
-                        let strays = SimPlanner.strays(devices: devices, leases: leases, inUse: inUse.union(SimHost.inUse(store: store, limits: limits)), now: now)
-                        for stray in strays { SimHost.simctl("shutdown", stray.udid) }
-                        if !strays.isEmpty {
-                            shutStrays = strays.map(\.name)
-                            devices = SimHost.devices()
-                            reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
+                    case .success(nil):
+                        switch choose() {
+                        case .failure(let refusal): return .failure(refusal)
+                        case .success(let d?): device = d
+                        case .success(nil): return .failure(Refusal(error: "pool-full", message: "no pooled \(deviceType) simulator is free", holders: [], unownedBooted: []))
                         }
                     }
-                    if reason != nil, releaseIdle() {
-                        // An idle lease's simulator is already booted: take it instead of booting another.
-                        if let warm = devices.first(where: { d in d.isBooted && d.isPooled && d.isAvailable
-                                && d.deviceType == resolved.type && d.runtime == resolved.runtime
-                                && !SimPlanner.active(leases, now: now).contains { $0.id == d.udid } }) {
-                            device = warm
-                            reason = nil
-                        } else {
-                            // Shut the released simulators down so the boot below fits.
-                            for lease in released { SimHost.simctl("shutdown", lease.id) }
-                            devices = SimHost.devices()
-                            reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
+                    if boot, !device.isBooted {
+                        var reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
+                        var secondLookFailed = false
+                        if reason != nil {
+                            // Pooled simulators left booted with no lease and nothing using them make room first.
+                            // Use is read again here: a test may have started while this acquire waited for the lock.
+                            // A failed second look shuts nothing down and releases no idle lease.
+                            var strays: [SimDevice] = []
+                            if let usedNow = SimHost.inUse(store: store, limits: limits) {
+                                seenInUse.formUnion(usedNow)
+                                strays = SimPlanner.strays(devices: devices, leases: leases, inUse: seenInUse, now: now)
+                            } else {
+                                secondLookFailed = true
+                            }
+                            for stray in strays { SimHost.simctl("shutdown", stray.udid) }
+                            if !strays.isEmpty {
+                                shutStrays = strays.map(\.name)
+                                devices = SimHost.devices()
+                                reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
+                            }
                         }
-                    }
-                    if let reason {
-                        let live = SimPlanner.active(leases, now: now)
-                        let booted = devices.filter(\.isBooted)
-                        return .failure(Refusal(
-                            error: "boot-refused", message: reason,
-                            holders: live.filter { lease in booted.contains { $0.udid == lease.id } },
-                            unownedBooted: booted.filter { d in !live.contains { $0.id == d.udid } }.map(\.name)))
-                    }
-                    if !device.isBooted {
-                        // Not leased yet: a device that will not boot is reset and never handed out.
-                        let booting = device
-                        let booted = SimPlanner.bootWithRetry(
-                            boot: { SimHost.bootAndWait(booting, timeout: limits.bootTimeout) },
-                            reset: { SimHost.simctl("shutdown", booting.udid); SimHost.simctl("erase", booting.udid) })
-                        guard booted else {
-                            let runtime = device.runtime.split(separator: ".").last.map(String.init) ?? device.runtime
-                            let type = device.deviceType.split(separator: ".").last.map(String.init) ?? device.deviceType
+                        if reason != nil, !secondLookFailed, releaseIdle() {
+                            // An idle lease's simulator is already booted: take it instead of booting another.
+                            if let warm = devices.first(where: { d in d.isBooted && d.isPooled && d.isAvailable
+                                    && d.deviceType == resolved.type && d.runtime == resolved.runtime
+                                    && !SimPlanner.active(leases, now: now).contains { $0.id == d.udid } }) {
+                                device = warm
+                                reason = nil
+                            } else {
+                                // Shut the released simulators down so the boot below fits.
+                                for lease in released { SimHost.simctl("shutdown", lease.id) }
+                                devices = SimHost.devices()
+                                reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
+                            }
+                        }
+                        if let reason {
+                            let live = SimPlanner.active(leases, now: now)
+                            let booted = devices.filter(\.isBooted)
                             return .failure(Refusal(
-                                error: "boot-failed",
-                                message: "device crash-looped at boot (runtime \(runtime), device type \(type)): \(device.name) did not bring up SpringBoard within \(formatDuration(limits.bootTimeout)), twice, the second time freshly erased; it is shut down and erased",
-                                holders: [], unownedBooted: []))
+                                error: "boot-refused", message: reason,
+                                holders: live.filter { lease in booted.contains { $0.udid == lease.id } },
+                                unownedBooted: booted.filter { d in !live.contains { $0.id == d.udid } }.map(\.name)))
                         }
-                        device.state = "Booted"
+                        if !device.isBooted {
+                            // Not leased yet: a device that will not boot is reset and never handed out.
+                            let booting = device
+                            let booted = SimPlanner.bootWithRetry(
+                                boot: { SimHost.bootAndWait(booting, timeout: limits.bootTimeout) },
+                                reset: { SimHost.simctl("shutdown", booting.udid); SimHost.simctl("erase", booting.udid) })
+                            guard booted else {
+                                let runtime = device.runtime.split(separator: ".").last.map(String.init) ?? device.runtime
+                                let type = device.deviceType.split(separator: ".").last.map(String.init) ?? device.deviceType
+                                return .failure(Refusal(
+                                    error: "boot-failed",
+                                    message: "device crash-looped at boot (runtime \(runtime), device type \(type)): \(device.name) did not bring up SpringBoard within \(formatDuration(limits.bootTimeout)), twice, the second time freshly erased; it is shut down and erased",
+                                    holders: [], unownedBooted: []))
+                            }
+                            device.state = "Booted"
+                        }
                     }
+                    // A free device may still run apps from finished tests past their grace: end them,
+                    // so the new holder starts clean.
+                    if device.isBooted, !created {
+                        for app in SimHost.runningApps(device.udid).sorted() { SimHost.simctl("terminate", device.udid, app) }
+                    }
+                    let expires = now.addingTimeInterval(limits.leaseTTL)
+                    let id = Lease.newSimulatorID()
+                    leases.removeAll { $0.kind == .simulator && $0.id == device.udid }
+                    leases.append(Lease(owner: owner, kind: .simulator, id: device.udid, createdAt: now, expiresAt: expires,
+                                        lease: id, lastActiveAt: now))
+                    return .success(Acquired(lease: id, udid: device.udid, name: device.name, owner: owner, booted: device.isBooted,
+                                             created: created, expiresAt: expires, releasedIdle: released,
+                                             shutStrays: shutStrays))
                 }
-                // A free device may still run apps from finished tests past their grace: end them,
-                // so the new holder starts clean.
-                if device.isBooted, !created {
-                    for app in SimHost.runningApps(device.udid).sorted() { SimHost.simctl("terminate", device.udid, app) }
                 }
-                let expires = now.addingTimeInterval(limits.leaseTTL)
-                let id = Lease.newSimulatorID()
-                leases.removeAll { $0.kind == .simulator && $0.id == device.udid }
-                leases.append(Lease(owner: owner, kind: .simulator, id: device.udid, createdAt: now, expiresAt: expires,
-                                    lease: id, lastActiveAt: now))
-                return .success(Acquired(lease: id, udid: device.udid, name: device.name, owner: owner, booted: device.isBooted,
-                                         created: created, expiresAt: expires, releasedIdle: released,
-                                         shutStrays: shutStrays))
-            }
-            }
-            let queue = SimQueue(url: store.url.deletingLastPathComponent().appendingPathComponent("sim-queue.json"))
-            let line = resolved.type + " " + resolved.runtime
-            var outcome: Result<Acquired, Refusal>
-            if let wait {
-                // Callers wait in line, first come first served, instead of polling.
-                let ticket = queue.join(line: line, owner: owner)
-                let deadline = Date().addingTimeInterval(wait)
-                var told = false
-                while true {
-                    let ahead = queue.ahead(of: ticket)
-                    if ahead.isEmpty {
-                        outcome = attempt()
-                        if case .failure(let refusal) = outcome, ["pool-full", "boot-refused"].contains(refusal.error), Date() < deadline {
-                        } else { break }
+                let queue = SimQueue(url: store.url.deletingLastPathComponent().appendingPathComponent("sim-queue.json"))
+                let line = resolved.type + " " + resolved.runtime
+                var outcome: Result<Acquired, Refusal>
+                if let wait {
+                    // Callers wait in line, first come first served, instead of polling.
+                    let ticket = queue.join(line: line, owner: owner)
+                    defer { queue.leave(ticket) }
+                    let deadline = Date().addingTimeInterval(wait)
+                    var told = false
+                    while true {
+                        let ahead = queue.ahead(of: ticket)
+                        if ahead.isEmpty {
+                            outcome = try attempt()
+                            if case .failure(let refusal) = outcome, ["pool-full", "boot-refused"].contains(refusal.error), Date() < deadline {
+                            } else { break }
+                        }
+                        if Date() >= deadline {
+                            outcome = .failure(Refusal(error: "wait-timeout", message: "waited \(formatDuration(wait)) for a \(deviceType) simulator; \(ahead.count) still ahead", holders: [], unownedBooted: []))
+                            break
+                        }
+                        if !told && !json {
+                            FileHandle.standardError.write(Data("devdisk: waiting for a \(deviceType) simulator (\(ahead.count) ahead)\n".utf8))
+                            told = true
+                        }
+                        Thread.sleep(forTimeInterval: SimQueue.pollSeconds)
                     }
-                    if Date() >= deadline {
-                        outcome = .failure(Refusal(error: "wait-timeout", message: "waited \(formatDuration(wait)) for a \(deviceType) simulator; \(ahead.count) still ahead", holders: [], unownedBooted: []))
-                        break
-                    }
-                    if !told && !json {
-                        FileHandle.standardError.write(Data("devdisk: waiting for a \(deviceType) simulator (\(ahead.count) ahead)\n".utf8))
-                        told = true
-                    }
-                    Thread.sleep(forTimeInterval: SimQueue.pollSeconds)
-                }
-                queue.leave(ticket)
-            } else if let first = queue.ahead(of: nil, line: line).first {
-                outcome = .failure(Refusal(error: "pool-full", message: "\(first.owner) and others are waiting in line for a \(deviceType) simulator; use --wait to join them", holders: [], unownedBooted: []))
-            } else {
-                outcome = attempt()
-            }
-            switch outcome {
-            case .success(let acquired):
-                if verb == "run" {
-                    FileHandle.standardError.write(Data("devdisk: running on \(acquired.name) (\(acquired.udid)), lease \(acquired.lease)\n".utf8))
-                    var runner = SimRun(
-                        udid: acquired.udid, lease: acquired.lease,
-                        runningApps: { SimHost.runningApps(acquired.udid) },
-                        terminate: { SimHost.simctl("terminate", acquired.udid, $0) },
-                        release: { quietly { _ = run(["release", "--lease", acquired.lease], store: store) } })
-                    runner.renew = { quietly { _ = run(["renew", "--lease", acquired.lease, "--ttl", "\(Int(limits.leaseTTL))s"], store: store) } }
-                    return runner.run(command)
-                }
-                if json { emit(acquired) } else {
-                    print(acquired.udid)
-                    var note = "devdisk: lease \(acquired.lease) on \(acquired.name) for \(formatDuration(limits.leaseTTL)); "
-                        + "end it with `press sim release --lease \(acquired.lease)`"
-                    for name in acquired.shutStrays {
-                        note += "\ndevdisk: shut down \(name), booted with no lease and unused, to make room"
-                    }
-                    for lease in acquired.releasedIdle {
-                        note += "\ndevdisk: released idle lease \(lease.leaseID) (\(lease.owner)) to make room"
-                    }
-                    FileHandle.standardError.write(Data((note + "\n").utf8))
-                }
-                return 0
-            case .failure(let refusal):
-                if json { emit(refusal) } else {
-                    var lines = ["devdisk: no simulator available: \(refusal.message)"]
-                    for lease in refusal.holders {
-                        lines.append("  held by \(lease.owner) (lease \(lease.leaseID)) for another \(formatDuration(lease.expiresAt.timeIntervalSince(now))); ask them to run `press sim release --lease \(lease.leaseID)`")
-                    }
-                    if !refusal.unownedBooted.isEmpty {
-                        lines.append("  booted with no lease: \(refusal.unownedBooted.joined(separator: ", ")); `press sim reap` can shut idle ones down")
-                    }
-                    FileHandle.standardError.write(Data((lines.joined(separator: "\n") + "\n").utf8))
-                }
-                return 3
-            }
-
-        case "renew":
-            guard leaseID != nil || owner != nil else { return fail("renew needs --lease or --owner") }
-            let count: Int = store.mutate { leases in
-                var n = 0
-                for i in leases.indices where leases[i].expiresAt > now
-                    && (leaseID.map { leases[i].kind == .simulator && leases[i].leaseID == $0 } ?? (leases[i].owner == owner)) {
-                    leases[i].expiresAt = now.addingTimeInterval(limits.leaseTTL)
-                    if leases[i].kind == .simulator { leases[i].lastActiveAt = now }
-                    n += 1
-                }
-                return n
-            }
-            print("renewed \(count) lease\(count == 1 ? "" : "s") for \(formatDuration(limits.leaseTTL))")
-            return count > 0 ? 0 : 1
-
-        case "release":
-            guard leaseID != nil || udid != nil || owner != nil else { return fail("release needs --lease, --udid or --owner") }
-            let outcome: Result<[Lease], Refusal> = store.mutate { leases in
-                let sims = leases.filter { $0.kind == .simulator }
-                let match: [Lease]
-                if let leaseID {
-                    match = sims.filter { $0.leaseID == leaseID }
-                } else if let udid {
-                    match = sims.filter { $0.id == udid }
+                } else if let first = queue.ahead(of: nil, line: line).first {
+                    outcome = .failure(Refusal(error: "pool-full", message: "\(first.owner) and others are waiting in line for a \(deviceType) simulator; use --wait to join them", holders: [], unownedBooted: []))
                 } else {
-                    match = sims.filter { $0.owner == owner }
-                    let live = SimPlanner.active(match, now: now)
-                    if live.count > 1, !all {
-                        return .failure(Refusal(
-                            error: "several-leases",
-                            message: "\(owner ?? "") holds \(live.count) simulator leases; release one with --lease, or all of them with --all",
-                            holders: live, unownedBooted: []))
-                    }
+                    outcome = try attempt()
                 }
-                leases.removeAll { match.contains($0) }
-                return .success(match)
-            }
-            switch outcome {
-            case .failure(let refusal):
-                if json { emit(refusal) } else {
-                    var lines = ["devdisk: \(refusal.message)"]
-                    for lease in refusal.holders {
-                        lines.append("  lease \(lease.leaseID) on \(lease.id), \(formatDuration(lease.expiresAt.timeIntervalSince(now))) left")
-                    }
-                    FileHandle.standardError.write(Data((lines.joined(separator: "\n") + "\n").utf8))
-                }
-                return 2
-            case .success(let released):
-                // Shut down and erase under the lease lock, so no acquire can take a simulator
-                // between the check that nothing holds it and the erase.
-                let lines: [String] = store.mutate { leases in
-                    // A simulator another lease still holds is left running and untouched.
-                    let held = Set(SimPlanner.active(leases, now: now).map(\.id))
-                    // Only a driver counts here: apps the leaseholder left behind go with the shutdown.
-                    let inUse = SimHost.use().driven
-                    var lines: [String] = []
-                    for lease in released {
-                        if held.contains(lease.id) {
-                            lines.append("released \(lease.leaseID) (\(lease.owner)); \(lease.id) is still leased, so it was left running")
-                            continue
+                switch outcome {
+                case .success(let acquired):
+                    if verb == "run" {
+                        FileHandle.standardError.write(Data("devdisk: running on \(acquired.name) (\(acquired.udid)), lease \(acquired.lease)\n".utf8))
+                        // A renewal or release that fails turns a passing run into a failing one.
+                        var leaseTrouble: [String] = []
+                        var runner = SimRun(
+                            udid: acquired.udid, lease: acquired.lease,
+                            runningApps: { SimHost.runningApps(acquired.udid) },
+                            terminate: { SimHost.simctl("terminate", acquired.udid, $0) },
+                            release: { quietly { if run(["release", "--lease", acquired.lease], store: store) != 0 { leaseTrouble.append("release") } } })
+                        runner.renew = { quietly { if run(["renew", "--lease", acquired.lease, "--ttl", "\(Int(limits.leaseTTL))s"], store: store) != 0 { leaseTrouble.append("renew") } } }
+                        let code = runner.run(command)
+                        if code == 0, !leaseTrouble.isEmpty {
+                            return fail("the command passed, but the lease \(Set(leaseTrouble).sorted().joined(separator: " and ")) failed")
                         }
-                        if inUse.contains(lease.id) {
-                            lines.append("released \(lease.leaseID) (\(lease.owner)); another process is still using \(lease.id), so it was left running and is not handed out until that ends")
-                            continue
-                        }
-                        if !keepBooted || erase { SimHost.simctl("shutdown", lease.id) }
-                        if erase { SimHost.simctl("erase", lease.id) }
-                        lines.append("released \(lease.leaseID) (\(lease.owner)) on \(lease.id)\(keepBooted && !erase ? "" : ", shut down")\(erase ? ", erased" : "")")
+                        return code
                     }
-                    return lines
+                    if json { emit(acquired) } else {
+                        print(acquired.udid)
+                        var note = "devdisk: lease \(acquired.lease) on \(acquired.name) for \(formatDuration(limits.leaseTTL)); "
+                            + "end it with `press sim release --lease \(acquired.lease)`"
+                        for name in acquired.shutStrays {
+                            note += "\ndevdisk: shut down \(name), booted with no lease and unused, to make room"
+                        }
+                        for lease in acquired.releasedIdle {
+                            note += "\ndevdisk: released idle lease \(lease.leaseID) (\(lease.owner)) to make room"
+                        }
+                        FileHandle.standardError.write(Data((note + "\n").utf8))
+                    }
+                    return 0
+                case .failure(let refusal):
+                    if json { emit(refusal) } else {
+                        var lines = ["devdisk: no simulator available: \(refusal.message)"]
+                        for lease in refusal.holders {
+                            lines.append("  held by \(lease.owner) (lease \(lease.leaseID)) for another \(formatDuration(lease.expiresAt.timeIntervalSince(now))); ask them to run `press sim release --lease \(lease.leaseID)`")
+                        }
+                        if !refusal.unownedBooted.isEmpty {
+                            lines.append("  booted with no lease: \(refusal.unownedBooted.joined(separator: ", ")); `press sim reap` can shut idle ones down")
+                        }
+                        FileHandle.standardError.write(Data((lines.joined(separator: "\n") + "\n").utf8))
+                    }
+                    return 3
                 }
-                // The use seen on these devices was the lease's; it does not hold them now.
-                SimHost.forget(released.map(\.id), store: store)
-                lines.forEach { print($0) }
-                if released.isEmpty { print("no matching lease") }
-                return 0
-            }
 
-        case "reap":
-            let processes = SimHost.processes()
-            let devices = SimHost.devices()
-            let inUse = SimHost.inUse(store: store, limits: limits, devices: devices, psOutput: processes, now: now)
-            let (leases, idle): ([Lease], [Lease]) = store.mutate { leases in
-                SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
-                let idle = SimPlanner.idleLeases(leases, inUse: inUse, limits: limits, now: now)
-                if apply {
-                    leases.removeAll { $0.expiresAt <= now }
-                    leases.removeAll { idle.contains($0) }
-                }
-                return (leases.filter { !idle.contains($0) }, idle)
-            }
-            var actions = idle.map { lease in
-                ReapAction(udid: lease.id, name: devices.first { $0.udid == lease.id }?.name ?? lease.id, action: "release",
-                           reason: "lease \(lease.leaseID) (\(lease.owner)) idle for \(formatDuration(now.timeIntervalSince(max(lease.createdAt, lease.lastActiveAt ?? lease.createdAt))))",
-                           bytes: 0, residentBytes: 0, outcome: apply ? "done" : "planned")
-            }
-            var deviceActions = SimPlanner.reap(devices: devices, usage: SimPlanner.usage(psOutput: processes),
-                                                leases: leases, limits: limits, now: now, inUse: inUse)
-            if apply {
-                // Act under the lease lock, against leases and use as they are now: an acquire may have
-                // leased a device, or a test started on one, since the plan was made.
-                store.mutate { current in
-                let liveNow = SimPlanner.active(current, now: Date())
-                let usedNow = SimHost.inUse(store: store, limits: limits)
-                for i in deviceActions.indices {
-                    if liveNow.contains(where: { $0.id == deviceActions[i].udid }) || usedNow.contains(deviceActions[i].udid) {
-                        deviceActions[i].outcome = "skipped"
-                        continue
+            case "renew":
+                guard leaseID != nil || owner != nil else { return fail("renew needs --lease or --owner") }
+                let count: Int = try store.mutate { leases in
+                    var n = 0
+                    for i in leases.indices where leases[i].expiresAt > now
+                        && (leaseID.map { leases[i].kind == .simulator && leases[i].leaseID == $0 } ?? (leases[i].owner == owner)) {
+                        leases[i].expiresAt = now.addingTimeInterval(limits.leaseTTL)
+                        if leases[i].kind == .simulator { leases[i].lastActiveAt = now }
+                        n += 1
                     }
-                    let ok: Bool
-                    if deviceActions[i].action == "shutdown" {
-                        ok = SimHost.simctl("shutdown", deviceActions[i].udid).status == 0
+                    return n
+                }
+                print("renewed \(count) lease\(count == 1 ? "" : "s") for \(formatDuration(limits.leaseTTL))")
+                return count > 0 ? 0 : 1
+
+            case "release":
+                guard leaseID != nil || udid != nil || owner != nil else { return fail("release needs --lease, --udid or --owner") }
+                let outcome: Result<[Lease], Refusal> = try store.mutate { leases in
+                    let sims = leases.filter { $0.kind == .simulator }
+                    let match: [Lease]
+                    if let leaseID {
+                        match = sims.filter { $0.leaseID == leaseID }
+                    } else if let udid {
+                        match = sims.filter { $0.id == udid }
                     } else {
-                        ok = SimHost.simctl("delete", deviceActions[i].udid).status == 0
+                        match = sims.filter { $0.owner == owner }
+                        let live = SimPlanner.active(match, now: now)
+                        if live.count > 1, !all {
+                            return .failure(Refusal(
+                                error: "several-leases",
+                                message: "\(owner ?? "") holds \(live.count) simulator leases; release one with --lease, or all of them with --all",
+                                holders: live, unownedBooted: []))
+                        }
                     }
-                    deviceActions[i].outcome = ok ? "done" : "failed"
+                    leases.removeAll { match.contains($0) }
+                    return .success(match)
                 }
+                switch outcome {
+                case .failure(let refusal):
+                    if json { emit(refusal) } else {
+                        var lines = ["devdisk: \(refusal.message)"]
+                        for lease in refusal.holders {
+                            lines.append("  lease \(lease.leaseID) on \(lease.id), \(formatDuration(lease.expiresAt.timeIntervalSince(now))) left")
+                        }
+                        FileHandle.standardError.write(Data((lines.joined(separator: "\n") + "\n").utf8))
+                    }
+                    return 2
+                case .success(let released):
+                    // Shut down and erase under the lease lock, so no acquire can take a simulator
+                    // between the check that nothing holds it and the erase.
+                    let lines: [String] = try store.mutate { leases in
+                        // A simulator another lease still holds is left running and untouched.
+                        let held = Set(SimPlanner.active(leases, now: now).map(\.id))
+                        // Only a driver counts here: apps the leaseholder left behind go with the shutdown.
+                        // Without the process list a driver cannot be ruled out: every simulator is left as it is.
+                        let inUse = SimHost.use()?.driven
+                        var lines: [String] = []
+                        for lease in released {
+                            if held.contains(lease.id) {
+                                lines.append("released \(lease.leaseID) (\(lease.owner)); \(lease.id) is still leased, so it was left running")
+                                continue
+                            }
+                            guard let inUse else {
+                                lines.append("released \(lease.leaseID) (\(lease.owner)); the process list (ps) failed, so \(lease.id) was left as it is")
+                                continue
+                            }
+                            if inUse.contains(lease.id) {
+                                lines.append("released \(lease.leaseID) (\(lease.owner)); another process is still using \(lease.id), so it was left running and is not handed out until that ends")
+                                continue
+                            }
+                            if !keepBooted || erase { SimHost.simctl("shutdown", lease.id) }
+                            if erase { SimHost.simctl("erase", lease.id) }
+                            lines.append("released \(lease.leaseID) (\(lease.owner)) on \(lease.id)\(keepBooted && !erase ? "" : ", shut down")\(erase ? ", erased" : "")")
+                        }
+                        return lines
+                    }
+                    // The use seen on these devices was the lease's; it does not hold them now.
+                    SimHost.forget(released.map(\.id), store: store)
+                    lines.forEach { print($0) }
+                    if released.isEmpty { print("no matching lease") }
+                    return 0
                 }
-            }
-            actions += deviceActions
-            if json { emit(actions) } else { printReap(actions, apply: apply) }
-            return actions.contains { $0.outcome == "failed" } ? 1 : 0
 
-        default:
-            return fail("unknown sim command \(verb); run `press sim help`")
+            case "reap":
+                // Without the process list no simulator can be known to be idle.
+                guard let processes = SimHost.processes() else { return fail("the process list (ps) failed; nothing reaped") }
+                let devices = SimHost.devices()
+                guard let inUse = SimHost.inUse(store: store, limits: limits, devices: devices, psOutput: processes, now: now) else {
+                    return fail("the process list (ps) failed; nothing reaped")
+                }
+                let (leases, idle): ([Lease], [Lease]) = try store.mutate { leases in
+                    SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
+                    let idle = SimPlanner.idleLeases(leases, inUse: inUse, limits: limits, now: now)
+                    if apply {
+                        leases.removeAll { $0.expiresAt <= now }
+                        leases.removeAll { idle.contains($0) }
+                    }
+                    return (leases.filter { !idle.contains($0) }, idle)
+                }
+                var actions = idle.map { lease in
+                    ReapAction(udid: lease.id, name: devices.first { $0.udid == lease.id }?.name ?? lease.id, action: "release",
+                               reason: "lease \(lease.leaseID) (\(lease.owner)) idle for \(formatDuration(now.timeIntervalSince(max(lease.createdAt, lease.lastActiveAt ?? lease.createdAt))))",
+                               bytes: 0, residentBytes: 0, outcome: apply ? "done" : "planned")
+                }
+                var deviceActions = SimPlanner.reap(devices: devices, usage: SimPlanner.usage(psOutput: processes),
+                                                    leases: leases, limits: limits, now: now, inUse: inUse)
+                if apply {
+                    // Act under the lease lock, against leases and use as they are now: an acquire may have
+                    // leased a device, or a test started on one, since the plan was made.
+                    try store.mutate { current in
+                    let liveNow = SimPlanner.active(current, now: Date())
+                    // A failed second look leaves every simulator alone.
+                    let psNow = SimHost.processes()
+                    let usedNow = psNow.flatMap { SimHost.inUse(store: store, limits: limits, psOutput: $0) } ?? []
+                    for i in deviceActions.indices {
+                        if psNow == nil || liveNow.contains(where: { $0.id == deviceActions[i].udid }) || usedNow.contains(deviceActions[i].udid) {
+                            deviceActions[i].outcome = "skipped"
+                            continue
+                        }
+                        let ok: Bool
+                        if deviceActions[i].action == "shutdown" {
+                            ok = SimHost.simctl("shutdown", deviceActions[i].udid).status == 0
+                        } else {
+                            ok = SimHost.simctl("delete", deviceActions[i].udid).status == 0
+                        }
+                        deviceActions[i].outcome = ok ? "done" : "failed"
+                    }
+                    }
+                }
+                actions += deviceActions
+                if json { emit(actions) } else { printReap(actions, apply: apply) }
+                return actions.contains { $0.outcome == "failed" } ? 1 : 0
+
+            default:
+                return fail("unknown sim command \(verb); run `press sim help`")
+            }
+        } catch {
+            return fail("cannot save simulator leases: \(error.localizedDescription)")
         }
     }
 

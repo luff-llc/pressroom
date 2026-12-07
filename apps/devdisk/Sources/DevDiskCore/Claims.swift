@@ -175,6 +175,12 @@ public enum Claims {
         func finishClaims() -> [FinishResult] {
             let mine = live(store).filter { selection.takes($0, owner: owner) }
             let activity = o.activity ?? Activity.current(home: o.home)
+            if let unreadable = activity.unreadable {
+                return mine.compactMap { claim in
+                    claimKind(of: claim).map { FinishResult(path: claim.paths[0], kind: $0, outcome: "kept",
+                                                            detail: "\(unreadable), so nothing can be known to be unused") }
+                }
+            }
             let index = Protection.InUseIndex(activity)
             let pins = o.pins ?? Pins.load(o)
             // Innermost first, with current leases checked separately for each path.
