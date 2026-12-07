@@ -360,7 +360,7 @@ final class DevDiskTests: XCTestCase {
           601     1  4096    00:03:00 /opt/homebrew/bin/devdisk sim release --udid \(quiet)
           602     1  4096    00:03:00 /bin/zsh -c echo \(quiet)
         """
-        XCTAssertEqual(SimPlanner.activity(psOutput: ps), [busy, runner, named],
+        XCTAssertEqual(SimPlanner.use(psOutput: ps).all, [busy, runner, named],
                        "stock apps, devdisk itself and a shell that merely mentions a UDID are not use")
     }
 
@@ -377,14 +377,14 @@ final class DevDiskTests: XCTestCase {
           300     1  2048    02:43:51 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(leased)/data/var/run/launchd_bootstrap.plist
           301   300  1024       57:20 /Users/x/Library/Developer/CoreSimulator/Devices/\(leased)/data/Containers/Bundle/Application/CF3/Taupe.app/Taupe
         """
-        let inUse = SimPlanner.activity(psOutput: ps)
+        let inUse = SimPlanner.use(psOutput: ps).all
         XCTAssertEqual(inUse, [leased], "a leftover widget extension and a notifyutil watcher are not use")
         let tricky = ps + """
 
           400     1  4096       03:00 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -scheme spawn -testPlan notifyutil -destination id=\(watched)
           102   100  1024       01:00 /Users/x/Library/Developer/CoreSimulator/Devices/\(widget)/data/Containers/Bundle/Application/7D5/Taupe.app/Taupe --fixture /tmp/W.appex/Info.plist
         """
-        XCTAssertEqual(SimPlanner.activity(psOutput: tricky), [leased, watched, widget],
+        XCTAssertEqual(SimPlanner.use(psOutput: tricky).all, [leased, watched, widget],
                        "an xcodebuild whose arguments look like a watcher, and an app whose arguments name an .appex, are use")
 
         let now = Date()
@@ -432,7 +432,7 @@ final class DevDiskTests: XCTestCase {
         let xcodebuild = "1 1 100 01:00:00 launchd_sim /Users/me/Library/Developer/CoreSimulator/Devices/U1-000000000000000000000000000000000/data/var/run/launchd_bootstrap.plist\n"
             + "2 99 100 59:00 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -destination id=U1-000000000000000000000000000000000\n"
         let udid = "U1-000000000000000000000000000000000"
-        let inUse = SimPlanner.activity(psOutput: xcodebuild)
+        let inUse = SimPlanner.use(psOutput: xcodebuild).all
         XCTAssertEqual(inUse, [udid])
         var leases = [Lease(owner: "taupe-queue", kind: .simulator, id: udid, createdAt: now.addingTimeInterval(-3700),
                             expiresAt: now.addingTimeInterval(-100), lease: "sim-q")]
@@ -449,6 +449,69 @@ final class DevDiskTests: XCTestCase {
         let usage = [udid: SimUsage(residentBytes: 1, processes: 1, bootedSeconds: 700_000)]
         XCTAssertTrue(SimPlanner.reap(devices: [busy], usage: usage, leases: [], limits: limits, now: now, inUse: inUse).isEmpty,
                       "a device in use is never shut down")
+    }
+
+    /// 7 Dec: Taupe's queue ran UI tests on pool devices with no lease, one short xcodebuild per
+    /// test, and `sim run` handed one of them to Tawny between two runs. Then the queue stopped,
+    /// leaving Taupe.app running in three devices with nothing driving them.
+    func testUnleasedUseHoldsADeviceThroughGapsAndLeftoversOnlyForTheGrace() {
+        let byName = "AAAAAAAA-0000-0000-0000-000000000001", gap = "AAAAAAAA-0000-0000-0000-000000000003"
+        let names = [byName: "devdisk-iPhone-18-Pro-1", gap: "devdisk-iPhone-18-Pro-3",
+                     "AAAAAAAA-0000-0000-0000-000000000010": "devdisk-iPhone-18-Pro-10"]
+        let launchd = { (pid: Int, udid: String) in
+            "\(pid) 1 2048 01:00:00 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(udid)/data/var/run/launchd_bootstrap.plist\n" }
+        let app = { (pid: Int, ppid: Int, udid: String, bundle: String) in
+            "\(pid) \(ppid) 1024 02:00 /Users/x/Library/Developer/CoreSimulator/Devices/\(udid)/data/Containers/Bundle/Application/F/\(bundle)\n" }
+        let running = launchd(100, byName) + launchd(300, gap)
+            + "900 1 4096 00:11 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test-without-building -destination platform=iOS Simulator,name=devdisk-iPhone-18-Pro-1\n"
+            + app(301, 300, gap, "TaupeUITests-Runner.app/TaupeUITests-Runner") + app(302, 300, gap, "Taupe.app/Taupe --uitesting")
+        var use = SimPlanner.use(psOutput: running, names: names)
+        XCTAssertEqual(use.driven, [byName, gap], "named by its name on the Mac, or a runner inside it")
+        XCTAssertFalse(SimPlanner.use(psOutput: running.replacingOccurrences(of: "Pro-1\n", with: "Pro-10\n"), names: names)
+                        .driven.contains(byName), "devdisk-iPhone-18-Pro-10 is not devdisk-iPhone-18-Pro-1")
+
+        let limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
+        let t0 = Date()
+        var seen: [String: Date] = [:]
+        XCTAssertEqual(SimPlanner.inUse(use, leased: [], seen: &seen, now: t0, grace: limits.strayGrace), [byName, gap])
+
+        // Between two queue runs nothing names or runs in either device.
+        let between = launchd(100, byName) + launchd(300, gap)
+        use = SimPlanner.use(psOutput: between, names: names)
+        XCTAssertTrue(use.all.isEmpty)
+        let inGap = SimPlanner.inUse(use, leased: [], seen: &seen, now: t0.addingTimeInterval(20), grace: limits.strayGrace)
+        XCTAssertEqual(inGap, [byName, gap], "recently driven devices stay in use through the gap")
+        func free(_ verdict: Set<String>) -> [String] {
+            let devices = [byName, gap].map { SimDevice(udid: $0, name: names[$0]!, state: "Booted", runtime: "R", deviceType: "T",
+                                                        isAvailable: true, dataBytes: 0, lastUsedAt: nil) }
+            if case .reuse(let d) = SimPlanner.pick(devices: devices, leases: [], owner: "tawny", deviceType: "T", runtime: "R",
+                                                    limits: limits, now: t0, inUse: verdict) { return [d.udid] }
+            return []
+        }
+        XCTAssertEqual(free(inGap), [], "so acquire hands neither out")
+
+        // The queue stops; Taupe.app is left running in the gap device, nothing drives it.
+        let leftover = between + app(302, 300, gap, "Taupe.app/Taupe --uitesting")
+        use = SimPlanner.use(psOutput: leftover, names: names)
+        XCTAssertEqual(use.apps, [gap])
+        XCTAssertTrue(use.driven.isEmpty)
+        let at10 = SimPlanner.inUse(use, leased: [], seen: &seen, now: t0.addingTimeInterval(600), grace: limits.strayGrace)
+        XCTAssertEqual(at10, [byName, gap], "within the grace both stay")
+        let at16 = SimPlanner.inUse(use, leased: [], seen: &seen, now: t0.addingTimeInterval(960), grace: limits.strayGrace)
+        XCTAssertEqual(at16, [], "15 minutes with no driver: a leftover app alone no longer holds it")
+        XCTAssertEqual(free(at16), [byName], "both are free to acquire again")
+        XCTAssertNotNil(seen[gap], "the record stays while the leftover runs, so the grace never restarts")
+        XCTAssertNil(seen[byName], "an idle device's record goes")
+        let stray = SimPlanner.strays(devices: [SimDevice(udid: gap, name: names[gap]!, state: "Booted", runtime: "R", deviceType: "T",
+                                                          isAvailable: true, dataBytes: 0, lastUsedAt: nil)],
+                                      leases: [], inUse: at16, now: t0)
+        XCTAssertEqual(stray.map(\.udid), [gap], "and the stray rule may shut it down")
+
+        // Apps seen for the first time get the whole grace; a lease's own apps are its use.
+        var fresh: [String: Date] = [:]
+        XCTAssertEqual(SimPlanner.inUse(use, leased: [], seen: &fresh, now: t0, grace: 900), [gap])
+        XCTAssertEqual(SimPlanner.inUse(use, leased: [gap], seen: &fresh, now: t0.addingTimeInterval(5000), grace: 900), [gap])
+        XCTAssertNil(fresh[gap], "a leased device keeps no unleased record")
     }
 
     func testWaitersForASimulatorAreServedInOrder() throws {

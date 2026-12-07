@@ -21,8 +21,12 @@ enum SimCommand {
              it, so the caller can wait or ask them to release. --wait joins a line instead and
              blocks until a simulator is free, first come first served, for up to --timeout
              minutes (default 30). While anyone waits, an acquire without --wait is refused.
-             A simulator something is using (a test or app running in it, or xcodebuild,
-             xctest or simctl naming it) is never handed out, leased or not.
+             A simulator in use is never handed out, leased or not: a test runner in it, or
+             xcodebuild, xctest or simctl naming its UDID or name, drives it; with no lease it stays
+             in use for $DEVDISK_SIM_GRACE (default 15m) after it was last driven, so a queue keeps it
+             between runs. Apps left running with nothing driving them hold an unleased simulator
+             only for that grace; acquire then ends them and hands the device out. `status` shows
+             the same verdict.
     renew    extends one lease (--lease) or every lease of an owner (--owner).
     release  ends a lease and shuts its simulator down; it stays in the pool for the next owner.
              A simulator still in use by another process is left running and untouched.
@@ -180,7 +184,7 @@ enum SimCommand {
             let devices = SimHost.devices()
             let processes = SimHost.processes()
             let usage = SimPlanner.usage(psOutput: processes)
-            let inUse = SimPlanner.activity(psOutput: processes)
+            let inUse = SimHost.inUse(store: store, limits: limits, devices: devices, psOutput: processes, now: now)
             // Status is also an observation: record which leased simulators are in use now.
             let leases: [Lease] = store.mutate { leases in
                 SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
@@ -206,7 +210,7 @@ enum SimCommand {
             }
             func attempt() -> Result<Acquired, Refusal> {
             let now = Date()
-            let inUse = SimHost.activity()
+            let inUse = SimHost.inUse(store: store, limits: limits, now: now)
             // Selection and the lease write happen under one lock so two agents cannot take the same device.
             return store.mutate { leases in
                 SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
@@ -263,7 +267,7 @@ enum SimCommand {
                     if reason != nil {
                         // Pooled simulators left booted with no lease and nothing using them make room first.
                         // Use is read again here: a test may have started while this acquire waited for the lock.
-                        let strays = SimPlanner.strays(devices: devices, leases: leases, inUse: inUse.union(SimHost.activity()), now: now)
+                        let strays = SimPlanner.strays(devices: devices, leases: leases, inUse: inUse.union(SimHost.inUse(store: store, limits: limits)), now: now)
                         for stray in strays { SimHost.simctl("shutdown", stray.udid) }
                         if !strays.isEmpty {
                             shutStrays = strays.map(\.name)
@@ -309,6 +313,11 @@ enum SimCommand {
                         }
                         device.state = "Booted"
                     }
+                }
+                // A free device may still run apps from finished tests past their grace: end them,
+                // so the new holder starts clean.
+                if device.isBooted, !created {
+                    for app in SimHost.runningApps(device.udid).sorted() { SimHost.simctl("terminate", device.udid, app) }
                 }
                 let expires = now.addingTimeInterval(limits.leaseTTL)
                 let id = Lease.newSimulatorID()
@@ -443,7 +452,8 @@ enum SimCommand {
                 let lines: [String] = store.mutate { leases in
                     // A simulator another lease still holds is left running and untouched.
                     let held = Set(SimPlanner.active(leases, now: now).map(\.id))
-                    let inUse = SimHost.activity()
+                    // Only a driver counts here: apps the leaseholder left behind go with the shutdown.
+                    let inUse = SimHost.use().driven
                     var lines: [String] = []
                     for lease in released {
                         if held.contains(lease.id) {
@@ -460,6 +470,8 @@ enum SimCommand {
                     }
                     return lines
                 }
+                // The use seen on these devices was the lease's; it does not hold them now.
+                SimHost.forget(released.map(\.id), store: store)
                 lines.forEach { print($0) }
                 if released.isEmpty { print("no matching lease") }
                 return 0
@@ -467,7 +479,8 @@ enum SimCommand {
 
         case "reap":
             let processes = SimHost.processes()
-            let inUse = SimPlanner.activity(psOutput: processes)
+            let devices = SimHost.devices()
+            let inUse = SimHost.inUse(store: store, limits: limits, devices: devices, psOutput: processes, now: now)
             let (leases, idle): ([Lease], [Lease]) = store.mutate { leases in
                 SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
                 let idle = SimPlanner.idleLeases(leases, inUse: inUse, limits: limits, now: now)
@@ -477,7 +490,6 @@ enum SimCommand {
                 }
                 return (leases.filter { !idle.contains($0) }, idle)
             }
-            let devices = SimHost.devices()
             var actions = idle.map { lease in
                 ReapAction(udid: lease.id, name: devices.first { $0.udid == lease.id }?.name ?? lease.id, action: "release",
                            reason: "lease \(lease.leaseID) (\(lease.owner)) idle for \(formatDuration(now.timeIntervalSince(max(lease.createdAt, lease.lastActiveAt ?? lease.createdAt))))",
@@ -490,7 +502,7 @@ enum SimCommand {
                 // leased a device, or a test started on one, since the plan was made.
                 store.mutate { current in
                 let liveNow = SimPlanner.active(current, now: Date())
-                let usedNow = SimHost.activity()
+                let usedNow = SimHost.inUse(store: store, limits: limits)
                 for i in deviceActions.indices {
                     if liveNow.contains(where: { $0.id == deviceActions[i].udid }) || usedNow.contains(deviceActions[i].udid) {
                         deviceActions[i].outcome = "skipped"
