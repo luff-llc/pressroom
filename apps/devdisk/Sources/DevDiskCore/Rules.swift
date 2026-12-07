@@ -572,7 +572,13 @@ enum Rules {
         let iso = ISO8601DateFormatter()
         let limits = SimLimits()
         let temp = try? NSRegularExpression(pattern: limits.tempPattern)
-        let leased = Set(LeaseStore(home: o.home).read().filter { $0.expiresAt > o.now }.map(\.id))
+        let store = LeaseStore(home: o.home)
+        let leased = Set(store.read().filter { $0.expiresAt > o.now }.map(\.id))
+        // Unleased use remembered by the in-use verdict, and what drives a simulator now; with no
+        // process list, nothing is known to be idle.
+        let seen = (try? Data(contentsOf: store.url.deletingLastPathComponent().appendingPathComponent("sim-seen.json")))
+            .flatMap { try? JSONDecoder().decode([String: Date].self, from: $0) } ?? [:]
+        let use = SimHost.use()
         func age(_ value: Any?) -> Int? {
             (value as? String).flatMap(iso.date).map { max(0, Int(o.now.timeIntervalSince($0) / 86400)) }
         }
@@ -624,6 +630,10 @@ enum Rules {
                               (used ?? Int.max) >= Int(limits.tempAge / 86400) {
                         finding.tier = .safe
                         finding.reason = "temporary simulator \(name) (\(runtimeName)) unused for \(simulatorAge(used)); `press sim reap --apply` removes these too"
+                    } else if let use, idleStockDevice(device, stock: stockNames, leased: leased, driven: use.all, seen: seen, now: o.now) {
+                        finding.tier = .safe
+                        finding.reason = "stock simulator \(name) (\(runtimeName)), shut down, unleased and not used for \(simulatorAge(used)); erasing empties it and keeps it for projects that run it by name"
+                        finding.action = .command(["xcrun", "simctl", "erase", udid])
                     } else if !leased.contains(udid), device["state"] as? String == "Shutdown",
                               stockNames.contains(name), (used ?? Int.max) >= 1 {
                         finding.tier = .review
@@ -710,6 +720,23 @@ enum Rules {
     static func unusableDevice(_ device: [String: Any], leased: Set<String>) -> Bool {
         guard let udid = device["udid"] as? String else { return false }
         return device["isAvailable"] as? Bool == false && device["state"] as? String != "Booted" && !leased.contains(udid)
+    }
+
+    /// A stock simulator (named after its device type, so no project's own) that is shut down,
+    /// unleased, driven by nothing now, and neither used (`lastUsedAt`) nor seen driven by the
+    /// in-use verdict for `idle`: safe to erase. Erasing keeps the device, its name and its
+    /// runtime, so whatever runs it by name still finds it; a journey installs its app again.
+    static func idleStockDevice(_ device: [String: Any], stock: Set<String>, leased: Set<String>,
+                                driven: Set<String>, seen: [String: Date], now: Date,
+                                idle: TimeInterval = 24 * 3600) -> Bool {
+        guard let udid = device["udid"] as? String, let name = device["name"] as? String,
+              stock.contains(name), device["state"] as? String == "Shutdown",
+              device["isAvailable"] as? Bool != false,
+              !leased.contains(udid), !driven.contains(udid) else { return false }
+        if let last = (device["lastUsedAt"] as? String).flatMap(ISO8601DateFormatter().date),
+           now.timeIntervalSince(last) < idle { return false }
+        if let last = seen[udid], now.timeIntervalSince(last) < idle { return false }
+        return true
     }
 
     /// Findings listed whatever their size: a deleted simulator's empty folder (CoreDevice polls

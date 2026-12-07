@@ -309,6 +309,32 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(Protection.apply([finding], o, activity: Activity()).first?.tier, .safe)
     }
 
+    func testIdleStockSimulatorsAreSafeToEraseAndNothingElse() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let iso = ISO8601DateFormatter()
+        let stock: Set<String> = ["iPhone Duo", "iPhone 18 Pro"]
+        let duo: [String: Any] = ["udid": "D", "name": "iPhone Duo", "state": "Shutdown", "isAvailable": true,
+                                  "lastUsedAt": iso.string(from: now.addingTimeInterval(-26 * 3600))]
+        XCTAssertTrue(Rules.idleStockDevice(duo, stock: stock, leased: [], driven: [], seen: [:], now: now))
+        XCTAssertFalse(Rules.idleStockDevice(duo, stock: stock, leased: ["D"], driven: [], seen: [:], now: now), "a lease keeps it")
+        XCTAssertFalse(Rules.idleStockDevice(duo, stock: stock, leased: [], driven: ["D"], seen: [:], now: now), "driven now")
+        XCTAssertFalse(Rules.idleStockDevice(duo, stock: stock, leased: [], driven: [], seen: ["D": now.addingTimeInterval(-3600)], now: now),
+                       "seen driven within the day, though simctl's lastUsedAt is older")
+        XCTAssertTrue(Rules.idleStockDevice(duo, stock: stock, leased: [], driven: [], seen: ["D": now.addingTimeInterval(-25 * 3600)], now: now))
+        var recent = duo
+        recent["lastUsedAt"] = iso.string(from: now.addingTimeInterval(-23 * 3600))
+        XCTAssertFalse(Rules.idleStockDevice(recent, stock: stock, leased: [], driven: [], seen: [:], now: now), "used within the day")
+        var booted = duo
+        booted["state"] = "Booted"
+        XCTAssertFalse(Rules.idleStockDevice(booted, stock: stock, leased: [], driven: [], seen: [:], now: now))
+        var own = duo
+        own["name"] = "Taupe iPhone"
+        XCTAssertFalse(Rules.idleStockDevice(own, stock: stock, leased: [], driven: [], seen: [:], now: now), "a project's own simulator is not stock")
+        var never = duo
+        never["lastUsedAt"] = nil
+        XCTAssertTrue(Rules.idleStockDevice(never, stock: stock, leased: [], driven: [], seen: [:], now: now), "never used")
+    }
+
     func testOrphanDeviceFolderOnlyWhenEmptyUnknownAndOld() throws {
         let devices = base.appendingPathComponent("Devices").path
         let old = Date().addingTimeInterval(-3 * 86400)
