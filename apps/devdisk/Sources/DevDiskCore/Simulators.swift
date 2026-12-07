@@ -384,8 +384,9 @@ enum SimHost {
     /// What uses each simulator, or nil when the process list cannot be read: then nothing can be
     /// known to be unused, and callers keep every simulator as it is.
     static func use(_ devices: [SimDevice]? = nil, psOutput: String? = nil) -> SimUse? {
-        guard let ps = psOutput ?? processes() else { return nil }
+        // Devices first, then the process list: a test that starts while simctl lists devices is still seen.
         let names = Dictionary((devices ?? self.devices()).map { ($0.udid, $0.name) }, uniquingKeysWith: { a, _ in a })
+        guard let ps = psOutput ?? processes() else { return nil }
         return SimPlanner.use(psOutput: ps, names: names)
     }
 

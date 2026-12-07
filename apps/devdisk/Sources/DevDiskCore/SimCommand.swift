@@ -221,11 +221,13 @@ enum SimCommand {
                     SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
                     leases.removeAll { $0.expiresAt <= now }
                     var released: [Lease] = []
+                    // Use as last seen; the boot path below looks again before shutting anything down.
+                    var seenInUse = inUse
                     /// Ends idle leases once, the first time capacity runs out. Their simulators stay booted
                     /// and free, so the pick that follows can reuse one warm.
                     func releaseIdle() -> Bool {
                         guard released.isEmpty else { return false }
-                        released = SimPlanner.idleLeases(leases, inUse: inUse, limits: limits, now: now)
+                        released = SimPlanner.idleLeases(leases, inUse: seenInUse, limits: limits, now: now)
                         leases.removeAll { lease in released.contains(lease) }
                         return !released.isEmpty
                     }
@@ -269,13 +271,18 @@ enum SimCommand {
                     }
                     if boot, !device.isBooted {
                         var reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
+                        var secondLookFailed = false
                         if reason != nil {
                             // Pooled simulators left booted with no lease and nothing using them make room first.
                             // Use is read again here: a test may have started while this acquire waited for the lock.
-                            // A failed second look shuts nothing down.
-                            let strays = SimHost.inUse(store: store, limits: limits).map {
-                                SimPlanner.strays(devices: devices, leases: leases, inUse: inUse.union($0), now: now)
-                            } ?? []
+                            // A failed second look shuts nothing down and releases no idle lease.
+                            var strays: [SimDevice] = []
+                            if let usedNow = SimHost.inUse(store: store, limits: limits) {
+                                seenInUse.formUnion(usedNow)
+                                strays = SimPlanner.strays(devices: devices, leases: leases, inUse: seenInUse, now: now)
+                            } else {
+                                secondLookFailed = true
+                            }
                             for stray in strays { SimHost.simctl("shutdown", stray.udid) }
                             if !strays.isEmpty {
                                 shutStrays = strays.map(\.name)
@@ -283,7 +290,7 @@ enum SimCommand {
                                 reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
                             }
                         }
-                        if reason != nil, releaseIdle() {
+                        if reason != nil, !secondLookFailed, releaseIdle() {
                             // An idle lease's simulator is already booted: take it instead of booting another.
                             if let warm = devices.first(where: { d in d.isBooted && d.isPooled && d.isAvailable
                                     && d.deviceType == resolved.type && d.runtime == resolved.runtime
