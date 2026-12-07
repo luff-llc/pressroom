@@ -58,7 +58,9 @@ fn run_inner(program: &Path, home: &Path, need: u64) -> std::io::Result<(u64, i3
     fs::remove_file(&path)?;
     wait_for(program, Duration::from_secs(30));
     let mut child = Command::new(program)
-        .args(["clean", "--need", &need.to_string(), "--apply", "--json"])
+        // Rule 38: a scan budget of its own, well inside the 15 minutes it is given; devdisk's
+        // default 60 s leaves whole categories unread on a busy machine.
+        .args(["clean", "--need", &need.to_string(), "--budget", "300s", "--apply", "--json"])
         .env("PRESSROOM_HOME", home)
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)

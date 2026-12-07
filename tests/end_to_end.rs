@@ -2128,7 +2128,7 @@ fn disk_admission_keeps_the_floor_without_reserving_running_jobs_space() {
     let mut first = std::io::BufReader::new(raw(&m, big));
     let mut wait = String::new();
     std::io::BufRead::read_line(&mut first, &mut wait).unwrap();
-    for part in ["waiting", "25.0 GB free", "floor is 20.0 GB", "needs 6.0 GB"] {
+    for part in ["waiting", "needs 6.0 GB above the 20.0 GB floor, 25.0 GB free"] {
         assert!(wait.contains(part), "{wait}");
     }
     // With no cleaner, only the lane prune runs (rule 40), and ends.
@@ -2146,6 +2146,75 @@ fn disk_admission_keeps_the_floor_without_reserving_running_jobs_space() {
         assert!(line.contains("\"state\":\"admitted\""), "{line}");
         jobs.push(reader);
     }
+}
+
+/// Read a waiting run's lines on a thread of its own, so it never loses its place (rule 6).
+fn follow(stream: std::os::unix::net::UnixStream) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            match std::io::BufRead::read_line(&mut reader, &mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if tx.send(line).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn next_line(rx: &std::sync::mpsc::Receiver<String>) -> String {
+    rx.recv_timeout(Duration::from_secs(30)).expect("a line from the daemon")
+}
+
+fn until_not_waiting(rx: &std::sync::mpsc::Receiver<String>) -> String {
+    loop {
+        let line = next_line(rx);
+        if !line.contains("\"state\":\"waiting\"") {
+            return line;
+        }
+    }
+}
+
+#[test]
+fn work_that_fits_passes_a_job_held_by_disk_until_the_guard_holds_the_queue() {
+    let m = disk_machine("disk-pass", 25, None);
+    let head = follow(raw(&m, r#"{"op":"run","label":"big","diskGb":6,"memoryGb":0}"#));
+    let line = next_line(&head);
+    assert!(line.contains("needs 6.0 GB above the 20.0 GB floor, 25.0 GB free"), "{line}");
+    // Work that fits on disk now starts past it, six times (PASS_LIMIT).
+    for k in 1..=6 {
+        let small = m.cmd(&["run", "--disk-gb", "1", "--memory-gb", "0", "--", "true"]);
+        assert!(small.status.success(), "pass {k}: {}", text(&small.stderr));
+    }
+    // Passed six times, it holds new starts, and says so.
+    let late = follow(raw(&m, r#"{"op":"run","label":"late","diskGb":1,"memoryGb":0}"#));
+    let line = next_line(&late);
+    assert!(line.contains("1 ahead in the queue"), "{line}");
+    m.wait_for("the head says it holds the queue", |s| s.contains("it now holds the queue until it fits"));
+    // Room comes: both start, the head no longer holding the queue.
+    let next = m.home.join("next-free");
+    fs::write(&next, (30u64 << 20).to_string()).unwrap();
+    fs::rename(next, m.home.join("free-kb")).unwrap();
+    let line = until_not_waiting(&head);
+    assert!(line.contains("\"state\":\"admitted\""), "{line}");
+    let line = until_not_waiting(&late);
+    assert!(line.contains("\"state\":\"admitted\""), "{line}");
+}
+
+#[test]
+fn work_that_does_not_fit_on_disk_waits_behind_a_job_held_by_disk() {
+    let m = disk_machine("disk-nopass", 25, None);
+    let head = follow(raw(&m, r#"{"op":"run","label":"big","diskGb":6,"memoryGb":0}"#));
+    assert!(next_line(&head).contains("needs 6.0 GB"));
+    let large = follow(raw(&m, r#"{"op":"run","label":"large","diskGb":8,"memoryGb":0}"#));
+    let line = next_line(&large);
+    assert!(line.contains("1 ahead in the queue"), "{line}");
 }
 
 #[test]
@@ -2170,7 +2239,7 @@ sleep 30
     });
     m.wait_for("cleaner timed out", |s| s.contains("\"cleaner\":null") && s.contains("devdisk freed 0 MB"));
     let args = fs::read_to_string(m.home.join("cleaner-args")).unwrap();
-    assert_eq!(args, "clean\n--need\n1073741824\n--apply\n--json\n");
+    assert_eq!(args, "clean\n--need\n1073741824\n--budget\n300s\n--apply\n--json\n");
     let events = fs::read_to_string(m.home.join("events.log")).unwrap();
     assert!(events.contains("\"event\":\"cleaner_ran\",\"needBytes\":1073741824,\"freedBytes\":0,\"exit\":137"), "{events}");
 }
