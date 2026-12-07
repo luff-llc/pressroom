@@ -2208,6 +2208,43 @@ fn work_that_fits_passes_a_job_held_by_disk_until_the_guard_holds_the_queue() {
 }
 
 #[test]
+fn work_that_fits_passes_a_job_held_for_memory_until_the_guard_holds_the_queue() {
+    let m = Machine::start("memory-pass", WORKER);
+    let status = m.status();
+    let offered: f64 = status
+        .split("\"offeredMemoryGb\":")
+        .nth(1)
+        .and_then(|rest| rest.split([',', '}']).next())
+        .and_then(|v| v.parse().ok())
+        .unwrap();
+    let offered = offered.floor() as u64;
+    // A running job holds all but 2 GB of the offer.
+    let mut big = std::io::BufReader::new(raw(&m, &format!(r#"{{"op":"run","label":"holder","threads":1,"memoryGb":{}}}"#, offered - 2)));
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut big, &mut line).unwrap();
+    assert!(line.contains("\"state\":\"admitted\""), "{line}");
+    // The head needs 4 GB: it waits for memory, not for anyone ahead.
+    let head = follow(raw(&m, r#"{"op":"run","label":"head","threads":1,"memoryGb":4}"#));
+    let line = next_line(&head);
+    assert!(line.contains("offered memory in use; this needs 4.0 GB"), "{line}");
+    // Work that fits in what is free starts past it, six times.
+    for k in 1..=6 {
+        let small = m.cmd(&["run", "--threads", "1", "--memory-gb", "1", "--", "true"]);
+        assert!(small.status.success(), "pass {k}: {}", text(&small.stderr));
+    }
+    let late = follow(raw(&m, r#"{"op":"run","label":"late","threads":1,"memoryGb":1}"#));
+    let line = next_line(&late);
+    assert!(line.contains("1 ahead in the queue"), "{line}");
+    m.wait_for("the head says it holds the queue", |s| s.contains("it now holds the queue until it fits"));
+    // The running job ends: the head starts, then the work it held.
+    drop(big);
+    let line = until_not_waiting(&head);
+    assert!(line.contains("\"state\":\"admitted\""), "{line}");
+    let line = until_not_waiting(&late);
+    assert!(line.contains("\"state\":\"admitted\""), "{line}");
+}
+
+#[test]
 fn work_that_does_not_fit_on_disk_waits_behind_a_job_held_by_disk() {
     let m = disk_machine("disk-nopass", 25, None);
     let head = follow(raw(&m, r#"{"op":"run","label":"big","diskGb":6,"memoryGb":0}"#));
