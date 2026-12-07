@@ -1032,9 +1032,30 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(Scanner.scan(o).findings.first { $0.path == pending }?.tier, .safe, "processing.json with VALID counts")
     }
 
+    func testRoomCountsWhatMacOSPurgesOnDemand() {
+        let gb: Int64 = 1 << 30
+        // The MacBook on 7 Dec: 22.8 GB free, 58.1 GB counting purgeable, a 20 GB floor, and a
+        // UI run that needs 7 GB more. It used to refuse; macOS frees purgeable data as it writes.
+        let macbook = VolumeStatus(totalBytes: 926 * gb, freeBytes: 22 * gb + 8 * gb / 10,
+                                   freeIncludingPurgeableBytes: 58 * gb, pressure: "critical")
+        XCTAssertEqual(macbook.roomBytes, 58 * gb)
+        let plan = RoomPlan.plan(need: 7 * gb, floor: 20 * gb, volume: macbook) { XCTFail("no scan when there is room"); return ScanReport(volume: macbook, roots: [], findings: [], totals: [:], belowMinimum: [:], sizesFromCache: 0, seconds: 0) }
+        XCTAssertTrue(plan.enough)
+        XCTAssertEqual(plan.freeBytes, 58 * gb)
+        // Past what purging can give, it is still short, by the rest.
+        let short = RoomPlan.plan(need: 40 * gb, floor: 20 * gb, volume: macbook) {
+            ScanReport(volume: macbook, roots: [], findings: [], totals: [:], belowMinimum: [:], sizesFromCache: 0, seconds: 0)
+        }
+        XCTAssertFalse(short.enough)
+        XCTAssertEqual(short.shortfallBytes, 2 * gb)
+        // A volume that reports no purgeable figure goes by what is free now.
+        let plain = VolumeStatus(totalBytes: 460 * gb, freeBytes: 18 * gb, freeIncludingPurgeableBytes: 0, pressure: "critical")
+        XCTAssertEqual(plain.roomBytes, 18 * gb)
+    }
+
     func testRoomPlanAndCleanNeedSelectOldestSafeFindings() {
         let gb: Int64 = 1 << 30
-        let volume = VolumeStatus(totalBytes: 900 * gb, freeBytes: 22 * gb, freeIncludingPurgeableBytes: 30 * gb, pressure: "critical")
+        let volume = VolumeStatus(totalBytes: 900 * gb, freeBytes: 22 * gb, freeIncludingPurgeableBytes: 22 * gb, pressure: "critical")
         let findings = [
             Finding(category: .tmp, path: "/old", bytes: gb, ageDays: 12, tier: .safe, reason: "", action: .delete),
             Finding(category: .artifacts, path: "/unknown", bytes: 10 * gb, tier: .safe, reason: "", action: .delete),

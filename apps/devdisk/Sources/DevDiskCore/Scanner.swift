@@ -4,8 +4,8 @@ public struct VolumeStatus: Codable, Sendable {
     public var totalBytes: Int64
     /// Free right now, the figure `df` reports and pressroom's disk floor uses.
     public var freeBytes: Int64
-    /// Free once macOS evicts purgeable data (snapshots, iCloud copies, caches it manages).
-    /// It can be far larger than `freeBytes`, and a build cannot count on it.
+    /// Free once macOS evicts purgeable data (snapshots, iCloud copies, caches it manages),
+    /// which it does on demand when something writes. It can be far larger than `freeBytes`.
     public var freeIncludingPurgeableBytes: Int64
     /// From `freeBytes`: `ok`, `low` (under 10% or 50 GB) or `critical` (under 5% or 20 GB).
     public var pressure: String
@@ -19,6 +19,10 @@ public struct VolumeStatus: Codable, Sendable {
         return VolumeStatus(totalBytes: total, freeBytes: now, freeIncludingPurgeableBytes: purgeable,
                             pressure: pressure(total: total, free: now))
     }
+
+    /// The room admission goes by: free counting purgeable data, since macOS evicts it as soon
+    /// as a write needs the space. Never less than `freeBytes`.
+    public var roomBytes: Int64 { max(freeBytes, freeIncludingPurgeableBytes) }
 
     /// "20.1G free (35.5G counting purgeable) of 926.4G, pressure: critical"
     public var summary: String {

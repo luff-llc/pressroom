@@ -1,13 +1,14 @@
 import Foundation
 
 public enum DevDiskCommandLine {
-    public static let version = "0.11.8"
+    public static let version = "0.11.9"
 
     static let usage = """
     devdisk \(version): explain and reclaim disk space used by local development
 
     USAGE
       devdisk status [--json]                 free space and pressure (ok | low | critical)
+      devdisk free [--json]                   bytes free counting purgeable data (what admission counts)
       devdisk status --need <size> [--floor <size>]   room for a job writing <size>? If not, which
                                               safe findings make room (exit 3 when there is not room)
       devdisk scan   [filters] [--json]       list what is using space, by category and tier
@@ -160,6 +161,11 @@ public enum DevDiskCommandLine {
             print(version)
         case "guide":
             print(Guide.text)
+        case "free":
+            // For pressroom's disk admission: bytes free counting purgeable data, nothing else.
+            let status = VolumeStatus.read()
+            if json { emit(status) } else { print(status.roomBytes) }
+            return 0
         case "status":
             let status = VolumeStatus.read()
             guard let need else {

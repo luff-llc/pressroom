@@ -502,9 +502,25 @@ pub fn disk_free(dir: &Path) -> u64 {
             break;
         }
     }
-    output("df", &["-Pk", &probe.to_string_lossy()])
+    let df = output("df", &["-Pk", &probe.to_string_lossy()])
         .and_then(|t| parse_df(&t))
-        .unwrap_or(0)
+        .unwrap_or(0);
+    // Rule 37: on macOS, purgeable data counts as free, since macOS evicts it as soon as a
+    // write needs the space; only Foundation can read that figure, so the devdisk shipped
+    // beside this program says it. Where there is none, `df` alone.
+    let purgeable = if cfg!(target_os = "macos") {
+        shipped_cleaner()
+            .and_then(|devdisk| output(&devdisk.to_string_lossy(), &["free"]))
+            .and_then(|text| parse_free(&text))
+    } else {
+        None
+    };
+    purgeable.map_or(df, |room| room.max(df))
+}
+
+/// `devdisk free` prints one number: bytes free counting purgeable data.
+pub fn parse_free(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok()
 }
 
 /// The size of the filesystem holding `dir`, in bytes; 0 when it cannot be read.
@@ -752,6 +768,13 @@ mod tests {
             Some(4)
         );
         assert_eq!(parse_hid_idle("nothing"), None);
+    }
+
+    #[test]
+    fn devdisk_free_is_one_number_of_bytes() {
+        assert_eq!(parse_free("58100000000\n"), Some(58_100_000_000));
+        assert_eq!(parse_free("unknown verb"), None);
+        assert_eq!(parse_free(""), None);
     }
 
     #[test]
