@@ -17,6 +17,9 @@ public struct Pins: Sendable {
         /// For a pin named relative to a checkout or the repository: the folders holding it are
         /// kept only up to that folder, which its own rules keep or not.
         let within: String?
+        /// The folder whose pins.toml named it (nil for `$…_CHECKOUT`). A folder is never kept by
+        /// pins named from inside itself: a worktree's own pins.toml does not pin the worktree.
+        var source: String? = nil
     }
 
     public var pins: [Pin] = []
@@ -30,11 +33,16 @@ public struct Pins: Sendable {
         func expand(_ raw: String) -> String {
             raw == "~" || raw.hasPrefix("~/") ? o.home.path + raw.dropFirst() : raw
         }
+        var source: String?
         func add(_ raw: String, by: String, kind: Kind, within: String? = nil) {
             let path = expand(raw)
             guard path.hasPrefix("/") else { return }
+            let key = PressroomLeases.pathKey(path)
+            // A checkout that is the pinning folder itself, or holds it, pins nothing: a
+            // worktree's pins.toml naming its own tree (or a link resolving into it).
+            if kind == .checkout, let source, Files.contains(key, source) { return }
             result.pins.append(Pin(path: path, by: by, kind: kind, key: PressroomLeases.pathKey(path),
-                                   within: within.map(PressroomLeases.pathKey)))
+                                   within: within.map(PressroomLeases.pathKey), source: source))
         }
         var repos: [String] = []
         for root in o.roots {
@@ -52,6 +60,7 @@ public struct Pins: Sendable {
         for top in tops where seen.insert(top).inserted {
             guard let text = try? String(contentsOfFile: top + "/pins.toml", encoding: .utf8) else { continue }
             let by = (top as NSString).lastPathComponent + "/pins.toml"
+            source = PressroomLeases.pathKey(top)
             let entries = assignments(text)
             // A section's checkout, or its parent section's: [colophon.apple] builds in [colophon]'s.
             var checkouts: [String: String] = [:]
@@ -99,6 +108,7 @@ public struct Pins: Sendable {
                 }
             }
         }
+        source = nil
         for (name, value) in environment where name.hasSuffix("_CHECKOUT") && !value.isEmpty {
             add(value, by: "$" + name, kind: .checkout)
         }
@@ -127,6 +137,7 @@ public struct Pins: Sendable {
     public func pinnedBy(_ path: String) -> String? {
         let key = PressroomLeases.pathKey(path)
         return pins.first { pin in
+            if pin.source.map({ Files.contains(key, $0) }) ?? false { return false }
             if pin.kind == .exact && Files.contains(pin.key, key) { return true }
             guard Files.contains(key, pin.key) else { return false }
             // A folder holding the pin: kept, unless it is the folder the pin was named from or above it.
@@ -137,6 +148,9 @@ public struct Pins: Sendable {
     /// The pins.toml whose checkout `path` lies inside, when the path itself is not pinned.
     public func insideCheckout(_ path: String) -> String? {
         let key = PressroomLeases.pathKey(path)
-        return pins.first { $0.kind == .checkout && key != $0.key && Files.contains($0.key, key) }?.by
+        return pins.first { pin in
+            pin.kind == .checkout && key != pin.key && Files.contains(pin.key, key)
+                && !(pin.source.map { Files.contains(key, $0) } ?? false)
+        }?.by
     }
 }
