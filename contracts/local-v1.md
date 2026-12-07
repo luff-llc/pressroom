@@ -68,8 +68,8 @@ workstation counts its person as present.
 4. Work asking for more memory than the offer is refused, not queued.
 5. Waiting work is ordered by class (`waiting`, then `gate`, then `batch`), then by
    arrival. Only the first in line may be admitted, with one exception: work held back
-   only by disk (rule 37) may be passed by later work whose own disk need fits now, until
-   it has been passed six times or has waited twenty minutes on disk. Then it holds new
+   only for room (threads, memory, or disk by rule 37) may be passed by later work that
+   fits now, until it has been passed six times or has waited twenty minutes. Then it holds new
    starts again until it fits. Its wait says how often it has been passed and when it
    will hold the queue.
 6. Every wait has a reason in plain words, shown to the asker and in `status`. An asker
