@@ -335,6 +335,53 @@ final class DevDiskTests: XCTestCase {
         XCTAssertTrue(Rules.idleStockDevice(never, stock: stock, leased: [], driven: [], seen: [:], now: now), "never used")
     }
 
+    func testTheDefaultIsTheNewestIPhoneProOnTheNewestRuntimeThatHasOne() {
+        func runtime(_ id: String, _ version: String, _ types: [String]) -> [String: Any] {
+            ["identifier": id, "version": version, "platform": "iOS", "isAvailable": true,
+             "supportedDeviceTypes": types.map { ["name": $0] }]
+        }
+        // As on the MacBook on 7 Dec: Xcode's runtime for one device has the same version as the
+        // general one and supports no Pro. It used to win the tie and leave no default.
+        let macbook = [
+            runtime("iOS-27-1", "27.1", ["iPhone Duo"]),
+            runtime("iOS-27-2", "27.2", ["iPhone 17 Pro", "iPhone 18 Pro", "iPhone 18 Pro Max", "iPhone Duo"]),
+            runtime("iOS-27-2-iPhone19-4", "27.2", ["iPhone Duo"]),
+        ]
+        XCTAssertEqual(SimPlanner.defaultDeviceType(macbook), "iPhone 18 Pro")
+        XCTAssertEqual(SimPlanner.defaultDeviceType(macbook.reversed()), "iPhone 18 Pro", "whatever the order")
+        // With an iOS 26 runtime that only takes iPhone 17 Pro, the default stays on iOS 27.
+        let both = macbook + [runtime("iOS-26-4", "26.4", ["iPhone 16 Pro", "iPhone 17 Pro"])]
+        XCTAssertEqual(SimPlanner.defaultDeviceType(both), "iPhone 18 Pro")
+        // Only iOS 26 installed: its newest Pro.
+        XCTAssertEqual(SimPlanner.defaultDeviceType([both.last!]), "iPhone 17 Pro")
+        var gone = macbook[1]
+        gone["isAvailable"] = false
+        XCTAssertNil(SimPlanner.defaultDeviceType([gone, macbook[2]]))
+    }
+
+    func testALeasedOrRecentlyDrivenPoolDeviceIsNeverErased() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let iso = ISO8601DateFormatter()
+        let idle: TimeInterval = 2 * 3600
+        let pool: [String: Any] = ["udid": "P", "name": SimPlanner.poolPrefix + "iPhone-18-Pro-1", "state": "Shutdown",
+                                   "dataPathSize": NSNumber(value: 4_000_000_000),
+                                   "lastUsedAt": iso.string(from: now.addingTimeInterval(-3 * 3600))]
+        XCTAssertTrue(Rules.idlePoolDevice(pool, leased: [], driven: [], seen: [:], now: now, idle: idle))
+        XCTAssertFalse(Rules.idlePoolDevice(pool, leased: ["P"], driven: [], seen: [:], now: now, idle: idle), "leased")
+        XCTAssertFalse(Rules.idlePoolDevice(pool, leased: [], driven: ["P"], seen: [:], now: now, idle: idle), "driven now")
+        XCTAssertFalse(Rules.idlePoolDevice(pool, leased: [], driven: [], seen: ["P": now.addingTimeInterval(-600)], now: now, idle: idle),
+                       "driven ten minutes ago without a lease")
+        var recent = pool
+        recent["lastUsedAt"] = iso.string(from: now.addingTimeInterval(-1800))
+        XCTAssertFalse(Rules.idlePoolDevice(recent, leased: [], driven: [], seen: [:], now: now, idle: idle), "used within the idle time")
+        var booted = pool
+        booted["state"] = "Booted"
+        XCTAssertFalse(Rules.idlePoolDevice(booted, leased: [], driven: [], seen: [:], now: now, idle: idle))
+        var empty = pool
+        empty["dataPathSize"] = NSNumber(value: 0)
+        XCTAssertFalse(Rules.idlePoolDevice(empty, leased: [], driven: [], seen: [:], now: now, idle: idle), "nothing to free")
+    }
+
     func testOrphanDeviceFolderOnlyWhenEmptyUnknownAndOld() throws {
         let devices = base.appendingPathComponent("Devices").path
         let old = Date().addingTimeInterval(-3 * 86400)

@@ -129,7 +129,24 @@ extension SimPlanner {
         return apps
     }
 
-    /// The newest `iPhone N Pro` among device type names, the default for `sim run`.
+    /// The newest `iPhone N Pro` on the newest installed iOS runtime that supports one. A runtime
+    /// made for one device (`iOS-27-2-iPhone19-4`, which Xcode installs beside the general one
+    /// with the same version) supports no Pro and is passed over, so the default is never lost to
+    /// it and never falls back to an older phone on an older runtime. An older one, such as iPhone 17
+    /// Pro on iOS 26, is used only when asked for by name or runtime.
+    public static func defaultDeviceType(_ runtimes: [[String: Any]]) -> String? {
+        func version(_ r: [String: Any]) -> [Int] { (r["version"] as? String ?? "").split(separator: ".").map { Int($0) ?? 0 } }
+        return runtimes
+            .filter { $0["isAvailable"] as? Bool == true && ($0["platform"] as? String ?? $0["name"] as? String ?? "").hasPrefix("iOS") }
+            .compactMap { r -> ([Int], Int, String)? in
+                let names = (r["supportedDeviceTypes"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+                guard let pro = newestIPhonePro(names), let n = Int(pro.split(separator: " ")[1]) else { return nil }
+                return (version(r), n, pro)
+            }
+            .max { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0.lexicographicallyPrecedes($1.0) }?.2
+    }
+
+    /// The newest `iPhone N Pro` among device type names.
     public static func newestIPhonePro(_ names: [String]) -> String? {
         names.compactMap { name -> (Int, String)? in
             let words = name.split(separator: " ")
@@ -147,16 +164,11 @@ extension SimHost {
         })
     }
 
-    /// The newest `iPhone N Pro` the newest installed iOS runtime supports.
+    /// The default device type for `sim run` and the pool: see `SimPlanner.defaultDeviceType`.
     static func defaultDeviceType() -> String? {
         guard let data = Shell.run("xcrun", ["simctl", "list", "runtimes", "-j"], timeout: 60).output.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let runtimes = root["runtimes"] as? [[String: Any]] else { return nil }
-        func version(_ r: [String: Any]) -> [Int] { (r["version"] as? String ?? "").split(separator: ".").map { Int($0) ?? 0 } }
-        let newest = runtimes
-            .filter { $0["isAvailable"] as? Bool == true && ($0["platform"] as? String ?? $0["name"] as? String ?? "").hasPrefix("iOS") }
-            .max { version($0).lexicographicallyPrecedes(version($1)) }
-        let names = (newest?["supportedDeviceTypes"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        return SimPlanner.newestIPhonePro(names)
+        return SimPlanner.defaultDeviceType(runtimes)
     }
 }

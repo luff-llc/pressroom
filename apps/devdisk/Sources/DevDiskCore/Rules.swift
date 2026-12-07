@@ -618,10 +618,8 @@ enum Rules {
                     } else if device["state"] as? String == "Booted" {
                         finding.reason = "simulator \(name) (\(runtimeName)) is booted"
                         finding.action = .none
-                    } else if !leased.contains(udid), device["state"] as? String == "Shutdown",
-                              name.hasPrefix(SimPlanner.poolPrefix), (device["dataPathSize"] as? NSNumber)?.int64Value ?? 1 > 0,
-                              let last = (device["lastUsedAt"] as? String).flatMap(iso.date),
-                              o.now.timeIntervalSince(last) >= limits.idle {
+                    } else if let use, idlePoolDevice(device, leased: leased, driven: use.all, seen: seen, now: o.now, idle: limits.idle),
+                              let last = (device["lastUsedAt"] as? String).flatMap(iso.date) {
                         finding.tier = .safe
                         finding.reason = "pool simulator \(name) (\(runtimeName)), shut down and unleased for \(formatDuration(o.now.timeIntervalSince(last))); erasing empties its data and keeps it in the pool"
                         finding.action = .command(["xcrun", "simctl", "erase", udid])
@@ -720,6 +718,22 @@ enum Rules {
     static func unusableDevice(_ device: [String: Any], leased: Set<String>) -> Bool {
         guard let udid = device["udid"] as? String else { return false }
         return device["isAvailable"] as? Bool == false && device["state"] as? String != "Booted" && !leased.contains(udid)
+    }
+
+    /// A pool simulator (devdisk's own) with data in it that is shut down, unleased, driven by
+    /// nothing now, and neither used (`lastUsedAt`) nor seen driven by the in-use verdict for
+    /// `idle`: safe to erase, which keeps it in the pool. A leased one, or one a test drove
+    /// within `idle` without a lease, is never erased.
+    static func idlePoolDevice(_ device: [String: Any], leased: Set<String>, driven: Set<String>,
+                               seen: [String: Date], now: Date, idle: TimeInterval) -> Bool {
+        guard let udid = device["udid"] as? String, let name = device["name"] as? String,
+              name.hasPrefix(SimPlanner.poolPrefix), device["state"] as? String == "Shutdown",
+              (device["dataPathSize"] as? NSNumber)?.int64Value ?? 1 > 0,
+              !leased.contains(udid), !driven.contains(udid),
+              let last = (device["lastUsedAt"] as? String).flatMap(ISO8601DateFormatter().date),
+              now.timeIntervalSince(last) >= idle else { return false }
+        if let seenAt = seen[udid], now.timeIntervalSince(seenAt) < idle { return false }
+        return true
     }
 
     /// A stock simulator (named after its device type, so no project's own) that is shut down,

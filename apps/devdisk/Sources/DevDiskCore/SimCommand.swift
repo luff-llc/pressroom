@@ -6,7 +6,7 @@ enum SimCommand {
 
     USAGE
       devdisk sim status  [--json]
-      devdisk sim acquire --owner <id> --device-type <name> [--runtime <name>] [--boot] [--ttl 1h]
+      devdisk sim acquire --owner <id> [--device-type <name>] [--runtime <name>] [--boot] [--ttl 1h]
                           [--wait [--timeout 30]] [--json]
       devdisk sim renew   (--lease <id> | --owner <id>) [--ttl 1h]
       devdisk sim release (--lease <id> | --udid <udid> | --owner <id> [--all]) [--erase] [--keep-booted]
@@ -15,7 +15,8 @@ enum SimCommand {
                           [--timeout 30] -- <command> [args…]
 
     acquire  hands out a pooled simulator (named devdisk-*), creating one only while the pool is
-             below its cap. Prints the UDID; the lease id goes to standard error and --json.
+             below its cap. With no --device-type, the newest iPhone Pro on the newest iOS runtime
+             that has one (iPhone 18 Pro on iOS 27); older phones only by name or --runtime. Prints the UDID; the lease id goes to standard error and --json.
              Every acquire is its own lease: an owner that already holds a simulator gets another
              one, never the same. Exit 3 means no capacity: the output names the leases holding
              it, so the caller can wait or ask them to release. --wait joins a line instead and
@@ -205,7 +206,10 @@ enum SimCommand {
 
             case "acquire", "run":
                 guard let owner, !owner.isEmpty else { return fail("acquire needs --owner") }
-                guard let deviceType else { return fail("acquire needs --device-type, for example \"iPhone 18 Pro\"") }
+                // With no device type, the default (`SimPlanner.defaultDeviceType`), as for run.
+                guard let deviceType = deviceType ?? SimHost.defaultDeviceType() else {
+                    return fail("no installed iOS runtime supports an iPhone Pro; pass --device-type, for example \"iPhone 18 Pro\"")
+                }
                 guard let resolved = SimHost.resolve(deviceType: deviceType, runtime: runtime) else {
                     return fail("no installed runtime supports device type \(deviceType)\(runtime.map { " on \($0)" } ?? "")")
                 }
