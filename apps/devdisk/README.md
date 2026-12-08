@@ -142,6 +142,12 @@ devdisk sim reap            # dry run; add --apply
   still holds is never shut down or erased.
 - `--boot` is refused when `--max-booted` simulators are already up (`sim_max_booted` in
   `~/.pressroom/machine.conf`, so press and devdisk agree; else `$DEVDISK_MAX_BOOTED`; else RAM / 32 GB) or less than 20% of memory is available.
+- An iOS device that `--boot` starts is slimmed first with [simslim](https://github.com/MobAI-App/simslim)
+  (`brew install mobai-app/tap/simslim`) and the profile in `simslim/luff.json`: about 80 processes
+  and 2 GB instead of about 290 and 6 GB, with passkeys and associated domains, push and StoreKit
+  kept. simslim owns slimming; devdisk never runs its disk commands. Without simslim, with
+  `DEVDISK_SIM_SLIM=0`, or when slimming fails, the device boots stock. `status` shows SLIM per
+  pooled device, read from the overrides CoreSimulator applies at the next boot.
 - Exit code 3 means no capacity. The output (and `--json`) lists the leases holding simulators
   and any booted without a lease, so a coordinator can ask the holder to release.
 - Leases last `--ttl`, or `$DEVDISK_SIM_TTL`, default 1h; `renew` extends one (`--lease`) or all of

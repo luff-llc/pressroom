@@ -73,6 +73,7 @@ enum SimCommand {
         var leaseExpiresAt: Date?
         var lastActiveAt: Date?
         var inUse: Bool
+        var slim: String?
     }
 
     private struct Status: Codable {
@@ -195,7 +196,7 @@ enum SimCommand {
                     let lease = leases.first { $0.id == d.udid }
                     return StatusRow(device: d, usage: usage[d.udid], owner: lease?.owner, lease: lease?.leaseID,
                                      leaseExpiresAt: lease?.expiresAt, lastActiveAt: lease?.lastActiveAt,
-                                     inUse: inUse.contains(d.udid))
+                                     inUse: inUse.contains(d.udid), slim: d.isPooled ? Slim.state(d) : nil)
                 }
                 let status = Status(booted: devices.filter(\.isBooted).count, maxBooted: limits.maxBooted,
                                     memoryAvailablePercent: SimHost.memoryLevel(),
@@ -316,7 +317,14 @@ enum SimCommand {
                             // Not leased yet: a device that will not boot is reset and never handed out.
                             let booting = device
                             let booted = SimPlanner.bootWithRetry(
-                                boot: { SimHost.bootAndWait(booting, timeout: limits.bootTimeout) },
+                                boot: {
+                                    // Slim first; whatever simslim did, the same wait for SpringBoard
+                                    // decides. If it failed, the device boots stock.
+                                    if !Slim.boot(booting, timeout: limits.bootTimeout) {
+                                        _ = SimHost.simctl("shutdown", booting.udid)
+                                    }
+                                    return SimHost.bootAndWait(booting, timeout: limits.bootTimeout)
+                                },
                                 reset: { SimHost.simctl("shutdown", booting.udid); SimHost.simctl("erase", booting.udid) })
                             guard booted else {
                                 let runtime = device.runtime.split(separator: ".").last.map(String.init) ?? device.runtime
@@ -587,12 +595,12 @@ enum SimCommand {
     private static func printStatus(_ status: Status, now: Date) {
         let memory = status.memoryAvailablePercent.map { ", \($0)% of memory available" } ?? ""
         print("\(status.booted) of \(status.maxBooted) allowed simulators booted, \(formatBytes(status.residentBytes)) resident\(memory)\n")
-        print("  \(pad("NAME", 34)) \(pad("STATE", 9)) \(pad("MEMORY", 8)) \(pad("PROCS", 6)) \(pad("UP", 7)) \(pad("DISK", 7)) \(pad("LAST USED", 10)) OWNER")
+        print("  \(pad("NAME", 34)) \(pad("STATE", 9)) \(pad("MEMORY", 8)) \(pad("PROCS", 6)) \(pad("SLIM", 5)) \(pad("UP", 7)) \(pad("DISK", 7)) \(pad("LAST USED", 10)) OWNER")
         for row in status.devices {
             let d = row.device
             let used = d.lastUsedAt.map { formatDuration(now.timeIntervalSince($0)) + " ago" } ?? "never"
             let owner = row.owner.map { "\($0) \(row.lease ?? "") (\(formatDuration((row.leaseExpiresAt ?? now).timeIntervalSince(now))) left\(row.inUse ? ", in use" : row.lastActiveAt.map { ", used \(formatDuration(now.timeIntervalSince($0))) ago" } ?? ""))" } ?? (row.inUse ? "- (in use, no lease)" : "-")
-            print("  \(pad(d.name, 34)) \(pad(d.isAvailable ? d.state : "Unusable", 9)) \(pad(row.usage.map { formatBytes($0.residentBytes) } ?? "-", 8)) \(pad(row.usage.map { String($0.processes) } ?? "-", 6)) \(pad(row.usage.map { formatDuration($0.bootedSeconds) } ?? "-", 7)) \(pad(formatBytes(d.dataBytes), 7)) \(pad(used, 10)) \(owner)")
+            print("  \(pad(d.name, 34)) \(pad(d.isAvailable ? d.state : "Unusable", 9)) \(pad(row.usage.map { formatBytes($0.residentBytes) } ?? "-", 8)) \(pad(row.usage.map { String($0.processes) } ?? "-", 6)) \(pad(row.slim ?? "-", 5)) \(pad(row.usage.map { formatDuration($0.bootedSeconds) } ?? "-", 7)) \(pad(formatBytes(d.dataBytes), 7)) \(pad(used, 10)) \(owner)")
         }
         print("\nMemory is summed per process, so shared pages are counted more than once.")
     }
