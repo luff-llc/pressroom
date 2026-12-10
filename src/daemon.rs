@@ -5,7 +5,7 @@ use crate::admit::{self, ahead_of, Class, Decision, InUse, Measured, Request, Sa
 use crate::json::{self, n, n64, obj, s, Value};
 use crate::lease::{self, DeleteRules, Lease, Store, Verdict};
 use crate::machine::{self, now, Config, Layout};
-use crate::run_line::{self, Revision, STOPPED};
+use crate::run_line::{self, LineCommits, Revision, STOPPED};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -118,6 +118,7 @@ struct State {
     os: String,
     running: Vec<Job>,
     waiting: Vec<Waiter>,
+    commits_by_line: std::collections::HashMap<String, LineCommits>,
     seq: u64,
     /// The line a stopped daemon left, by the process of each waiting `run`: the place
     /// (`seq`) and the time it first queued, kept for it until it rejoins (rule 22).
@@ -409,6 +410,7 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
             os: machine::os(),
             running: Vec::new(),
             waiting: Vec::new(),
+            commits_by_line: std::collections::HashMap::new(),
             seq: carried.len() as u64,
             carried,
             started: Instant::now(),
@@ -921,6 +923,14 @@ fn run(
             return refuse_stopped(stream, &reason);
         }
         if let Some(revision) = &revision {
+            let line = state
+                .commits_by_line
+                .entry(revision.line.clone())
+                .or_insert_with(|| LineCommits::new(&revision.commit));
+            if let Err(reason) = line.submit(revision) {
+                drop(state);
+                return refuse_stopped(stream, &reason);
+            }
             stop_matching(
                 shared,
                 &mut state,

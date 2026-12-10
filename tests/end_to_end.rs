@@ -164,6 +164,12 @@ fn a_new_commit_supersedes_running_and_waiting_jobs_on_its_line() {
     machine.wait_for("new commit is running", |status| {
         status.contains(c) && machine.home.join("newest").exists()
     });
+    let replay = start("replayed-a", a).wait_with_output().unwrap();
+    let stderr = text(&replay.stderr);
+    assert!(
+        replay.status.code() == Some(76) && stderr.contains("aaaaaaaa was replaced by cccccccc on demo:trial"),
+        "replayed A exited {:?}: {stderr}", replay.status.code()
+    );
     let stopped = machine.cmd(&["stop", "--line", line]);
     assert!(stopped.status.success(), "{}", text(&stopped.stderr));
     assert!(text(&stopped.stdout).contains("\"stopped\":[\"j-"), "{}", text(&stopped.stdout));

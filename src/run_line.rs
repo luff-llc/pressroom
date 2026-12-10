@@ -1,6 +1,8 @@
 use crate::json::Value;
+use std::collections::VecDeque;
 
 pub const STOPPED: i32 = 76;
+const SUPERSEDED_PER_LINE: usize = 32;
 
 #[derive(Clone)]
 pub struct Revision {
@@ -22,6 +24,44 @@ impl Revision {
             }
             _ => Err("line and commit must be supplied together".into()),
         }
+    }
+}
+
+pub struct LineCommits {
+    current: String,
+    /// Full superseded commit and the first eight digits of its replacement.
+    superseded: VecDeque<(String, String)>,
+}
+
+impl LineCommits {
+    pub fn new(commit: &str) -> Self {
+        Self {
+            current: commit.to_string(),
+            superseded: VecDeque::new(),
+        }
+    }
+
+    pub fn submit(&mut self, revision: &Revision) -> Result<(), String> {
+        if let Some((commit, replacement)) = self
+            .superseded
+            .iter()
+            .find(|(commit, _)| commit == &revision.commit)
+        {
+            return Err(format!(
+                "{} was replaced by {replacement} on {}",
+                &commit[..8],
+                revision.line
+            ));
+        }
+        if self.current != revision.commit {
+            let previous = std::mem::replace(&mut self.current, revision.commit.clone());
+            if self.superseded.len() == SUPERSEDED_PER_LINE {
+                self.superseded.pop_front();
+            }
+            self.superseded
+                .push_back((previous, revision.commit[..8].to_string()));
+        }
+        Ok(())
     }
 }
 

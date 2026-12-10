@@ -388,9 +388,13 @@ that copies another).
     as a pair. A line is `<repo>:<branch>` with both parts nonempty and only ASCII
     letters, digits and `._-/:`. A commit is 40 hexadecimal digits, compared without
     regard to case. Both fields appear on running and waiting jobs in `status`.
-44. The newest request on a line supersedes every running or waiting request on that
-    line with a different commit. Same-commit requests keep their places. A superseded
-    waiter is refused and a superseded running job is sent SIGTERM to its process
+44. The daemon remembers the current commit and the last 32 commits superseded on each
+    line since it started, including commits whose jobs have finished. A request for a
+    remembered superseded commit is refused with exit 76 and the reason
+    `<sha8> was replaced by <sha8> on <line>`. It leaves the current jobs and their queue
+    positions intact. A request for a new commit supersedes every running or waiting
+    request on that line with a different commit. Same-commit requests keep their places.
+    A superseded waiter is refused and a superseded running job is sent SIGTERM to its process
     groups, then SIGKILL after ten seconds if anything remains. An admitted job still
     starting consumes its stop before running or ends its process group as soon as it
     starts. Its slot and grant remain held until it ends. Both callers exit 76 and
