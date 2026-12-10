@@ -20,7 +20,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `leases/<id>.json` | One file per live lease |
 | `lanes/<repo>/<toolchain>/<n>/` | Cache lanes. `<repo>` and `<toolchain>` are canonical (rules 29 to 31). Beside `target/`: `pressroom-uses.json`, `pressroom-origins.json`, `pressroom-size` (rules 32 to 35). |
 | `checkouts/`, `scratch/`, `results/` | Other managed folders |
-| `events.log` | One JSON line per job start, end, refusal, leased path found missing and cleaner run |
+| `events.log` | One JSON line per job start, end, refusal, supersession or stop, leased path found missing and cleaner run |
 
 `machine.conf` settings, all optional:
 
@@ -129,7 +129,7 @@ A tool that is about to remove something uses `delete-begin`.
 **What the person says.** Added 2026-11-15 for the menu bar item (`apps/menubar`).
 
 19. The person can say "I need the whole machine" (`hold`): nothing new is admitted, and
-    work waits with that reason. Work already running goes on; version 1 cannot stop it.
+    work waits with that reason. Work already running goes on.
     Work that could never fit is still refused, not held.
 20. The person can say "take it all, I am away" (`give`): every thread is offered, as if
     the share were 1, and the person counts as away. The memory reserve still applies.
@@ -381,6 +381,27 @@ that copies another).
     the command line never does this. When the job ends, its slot is not given out while
     the lease stands.
 
+## Superseded runs
+
+43. `run --line KEY --commit SHA` identifies the line and commit being run. Supply both
+    flags or neither. With neither flag, read `EDITION_RUN_LINE` and `EDITION_RUN_COMMIT`
+    as a pair. A line is `<repo>:<branch>` with both parts nonempty and only ASCII
+    letters, digits and `._-/:`. A commit is 40 hexadecimal digits, compared without
+    regard to case. Both fields appear on running and waiting jobs in `status`.
+44. The newest request on a line supersedes every running or waiting request on that
+    line with a different commit. Same-commit requests keep their places. A superseded
+    waiter is refused and a superseded running job is sent SIGTERM to its process
+    groups, then SIGKILL after ten seconds if anything remains. An admitted job still
+    starting consumes its stop before running or ends its process group as soon as it
+    starts. Its slot and grant remain held until it ends. Both callers exit 76 and
+    print `superseded by <first eight digits of SHA> on <line>`. The daemon records a
+    `superseded` event for each affected request.
+45. `stop --line KEY [--commit SHA]` stops all requests on that exact line, restricted
+    to that commit when supplied. Untagged requests are never selected. It uses the
+    same procedure and exit code as rule 44, with the reason `stopped on <line>` and
+    a `stopped` event. The reply lists the IDs of newly stopped requests, including
+    waiters. It acknowledges the stop request while job termination is in progress.
+
 ## Lease file
 
 ```json
@@ -409,7 +430,8 @@ One JSON object per line. The first line from the client names an `op`.
 
 | `op` | Client sends | Daemon answers |
 |---|---|---|
-| `run` | `holder`, `label`, `class`, `threads`, `memoryGb`, `pid`, optional `diskGb` (number, defaults to zero), `lane` (`repo`, `toolchain`; the daemon makes `toolchain` canonical, rule 29, and takes `repo` as sent), `leases` (paths), `leaseKind`, `device` (true for rule 27), `within` (the outer job, rule 26) | Zero or more `{"state":"waiting","reason","ahead"}`, then `{"state":"admitted","job","threads","lanePath","leases","cap","capMemoryGb","within"}`, or `{"state":"refused","reason"}`. `cap` is `hold` or `measure`; `within` is the outer job or null. The job lasts while the connection is open. While it runs the client sends `{"op":"use","means","pgid","groups","pids"}` when the command starts and before a stop (rule 28), the same with `"threads","memoryGb","held","heldSecs"` every two seconds (rule 24), and `{"op":"event","event","text"}` for rule 25. It ends the job with `{"op":"done","exit","missing","heldSecs","means"}`. |
+| `run` | `holder`, `label`, `class`, `threads`, `memoryGb`, `pid`, optional `diskGb` (number, defaults to zero), `lane` (`repo`, `toolchain`; the daemon makes `toolchain` canonical, rule 29, and takes `repo` as sent), `leases` (paths), `leaseKind`, `device` (true for rule 27), `within` (the outer job, rule 26), `line` and `commit` (paired, rule 43) | Zero or more `{"state":"waiting","reason","ahead"}`, then `{"state":"admitted","job","threads","lanePath","leases","cap","capMemoryGb","within"}`, or `{"state":"refused","reason"}` with `"exit":76` for rules 44 and 45. After admission, the daemon may send `{"state":"stopped","reason"}` on the same connection. `cap` is `hold` or `measure`; `within` is the outer job or null. The job lasts while the connection is open. While it runs the client sends `{"op":"use","means","pgid","groups","pids"}` when the command starts and before a stop (rule 28), the same with `"threads","memoryGb","held","heldSecs"` every two seconds (rule 24), and `{"op":"event","event","text"}` for rule 25. It ends the job with `{"op":"done","exit","missing","heldSecs","means"}`. |
+| `stop` | `line`, optional `commit` (rules 43 to 45) | `{"ok":true,"stopped":["job-id", ...]}` |
 | `status` | | The machine, what is running, what waits and why, live leases |
 | `lease` | `holder`, `kind`, `mode`, `paths`, `ttlSecs`, optional `pid` | `{"ok":true,"id","expires"}` |
 | `release` | `id` | `{"ok":true,"existed"}` |
@@ -437,9 +459,9 @@ One object. Numbers in GB may have fractions; seconds are whole.
 | `cleaner` | Null, or `{"needBytes","forSecs"}` while the cleaner runs (rules 38 and 39) |
 | `toolchains` | `[{"name","version"}]`, for `rustc`, `cargo`, `bun`, `node` and `xcode`: the first copy that answers, on the daemon's PATH, then in `/opt/homebrew/bin`, `/usr/local/bin`, and under the home folder `.local/bin`, `.cargo/bin`, `.local/share/mise/shims`, `.bun/bin`, and the newest `.rustup/toolchains/*/bin` and `.nvm/versions/node/*/bin` |
 | `managed` | The managed folders |
-| `running` | `[{"job","holder","label","class","threads","memoryGb","lane","pid","forSecs","useThreads","useMemoryGb","over","held","heldSecs","means","device","within"}]`; `lane`, `pid`, `useThreads`, `useMemoryGb`, `means` and `within` may be null. `useThreads` and `useMemoryGb` are what it was last measured to use (rule 24); `over` flags it; `held` is whether it was being held back at the last measure; `means` is how it is held: `scope`, `stop`, `measure` (measured only), or `within` (by its outer job) |
+| `running` | `[{"job","holder","label","class","threads","memoryGb","lane","pid","forSecs","useThreads","useMemoryGb","over","held","heldSecs","means","device","within","line","commit"}]`; `lane`, `pid`, `useThreads`, `useMemoryGb`, `means`, `within`, `line` and `commit` may be null. `useThreads` and `useMemoryGb` are what it was last measured to use (rule 24); `over` flags it; `held` is whether it was being held back at the last measure; `means` is how it is held: `scope`, `stop`, `measure` (measured only), or `within` (by its outer job) |
 | `cap`, `deviceSlots`, `devicesInUse` | The `cap` setting, and the device slots (rule 27) and how many are taken |
-| `waiting` | `[{"holder","label","class","threads","reason","forSecs"}]`, in the order they will be admitted |
+| `waiting` | `[{"job","holder","label","class","threads","reason","forSecs","line","commit"}]`, in the order they will be admitted; `line` and `commit` may be null |
 | `leases` | Live leases, each as its lease file |
 | `unreadableLeases` | Names of lease files that cannot be read |
 
@@ -457,6 +479,7 @@ replaced by a default. A connection that sends nothing for ten seconds is closed
 | 64 | Wrong arguments |
 | 69 | No daemon, or refused |
 | 75 | The command failed and something it leased had been removed |
+| 76 | The job was superseded or stopped by line |
 | 127 | The command could not be started (126 or 127 for batch work, which starts through `nice`) |
 
 ## What version 1 does not do

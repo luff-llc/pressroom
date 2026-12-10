@@ -9,11 +9,14 @@ use crate::lane;
 use crate::lease::{self, DeleteRules, Store, Verdict};
 use crate::machine::{self, now, Layout};
 use crate::prune;
+use crate::run_line::{Revision, STOPPED};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 /// Exit codes, from sysexits: the daemon could not be reached or refused.
 pub const UNAVAILABLE: i32 = 69;
@@ -110,6 +113,7 @@ pub struct RunArgs {
     pub nice: bool,
     /// It runs an emulator or simulator (rule 27).
     pub device: bool,
+    pub revision: Option<Revision>,
     pub command: Vec<String>,
 }
 
@@ -173,6 +177,10 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
     }
     if args.device {
         request.push(("device", Value::Bool(true)));
+    }
+    if let Some(revision) = &args.revision {
+        request.push(("line", s(&revision.line)));
+        request.push(("commit", s(&revision.commit)));
     }
     // Started inside a running job: part of it (rule 26). Only where that job's `run`
     // saw a daemon that knows rule 26 (it then sets PRESSROOM_JOB_PID): an older daemon
@@ -251,10 +259,28 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
                     "pressroom: refused: {}",
                     reply.str("reason").unwrap_or("no reason given")
                 );
-                return UNAVAILABLE;
+                return if reply.u64("exit") == Some(STOPPED as u64) { STOPPED } else { UNAVAILABLE };
             }
         }
     };
+
+    let (tell_stop, stop) = mpsc::channel();
+    if let Some(revision) = &args.revision {
+        if admitted.str("line") != Some(&revision.line) || admitted.str("commit") != Some(&revision.commit) {
+            eprintln!("pressroom: the daemon did not confirm this line and commit; update it before running");
+            return finish_job(&mut stream, UNAVAILABLE, &[], 0.0, None);
+        }
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() {
+                if let Ok(reply) = json::parse(line.trim()) {
+                    if let (Some("stopped"), Some(reason)) = (reply.str("state"), reply.str("reason")) {
+                        let _ = tell_stop.send(reason.to_string());
+                    }
+                }
+            }
+        });
+    }
 
     let threads = admitted.u64("threads").unwrap_or(1).to_string();
     let job = admitted.str("job").unwrap_or("").to_string();
@@ -364,11 +390,16 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
     // Only what was there when the job started can have been removed under it.
     let present: Vec<&String> = leases.iter().filter(|p| Path::new(p).exists()).collect();
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+    if let Ok(reason) = stop.try_recv() {
+        eprintln!("pressroom: {reason}");
+        return finish_job(&mut stream, STOPPED, &[], 0.0, None);
+    }
+    let mut stop_reason = None;
     let (exit, started, held_secs, held_by) = match command.spawn() {
         Ok(child) => {
             let outer = if inside { outer_run } else { None };
             let (status, held_secs, held_by) =
-                watch(&mut stream, child, means, granted, cap_memory, &unit, outer);
+                watch(&mut stream, child, means, granted, cap_memory, &unit, outer, &stop, &mut stop_reason);
             // A command ended by a signal reports 128 plus the signal, as a shell does.
             let code = status
                 .and_then(|status| {
@@ -384,6 +415,10 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
             (127, false, 0.0, None)
         }
     };
+    if let Some(reason) = stop_reason.or_else(|| stop.try_recv().ok()) {
+        eprintln!("pressroom: {reason}");
+        return finish_job(&mut stream, STOPPED, &[], held_secs, held_by);
+    }
 
     // Did anything this job leased vanish while it ran? That is the machine's fault.
     let missing: Vec<String> = present
@@ -410,6 +445,23 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
         }
     }
     exit
+}
+
+pub fn stop(layout: &Layout, line: &str, commit: Option<&str>) -> i32 {
+    let mut request = vec![("op", s("stop")), ("line", s(line))];
+    if let Some(commit) = commit {
+        request.push(("commit", s(commit)));
+    }
+    match ask(layout, &obj(request)) {
+        Ok(reply) => {
+            println!("{}", json::write(&reply));
+            0
+        }
+        Err(why) => {
+            eprintln!("pressroom: {why}");
+            UNAVAILABLE
+        }
+    }
 }
 
 fn gb(bytes: u64) -> f64 {
@@ -938,6 +990,7 @@ fn send_targets(
 /// `outer` is the `run` of the job this one is part of (rule 26): once it is gone, this
 /// one holds itself. Returns how it ended, for how many seconds it was held back, and by
 /// what means.
+#[allow(clippy::too_many_arguments)]
 fn watch(
     stream: &mut UnixStream,
     mut child: std::process::Child,
@@ -946,6 +999,8 @@ fn watch(
     cap_memory: Option<u64>,
     unit: &str,
     outer: Option<u32>,
+    stop: &Receiver<String>,
+    stop_reason: &mut Option<String>,
 ) -> (Option<std::process::ExitStatus>, f64, Option<&'static str>) {
     let pid = child.id() as i32;
     if let Means::Scope(_) = means {
@@ -979,11 +1034,33 @@ fn watch(
         );
     }
     let mut last_report = std::time::Instant::now();
+    let mut kill_at = None;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {}
+        if kill_at.is_none() {
+            if let Ok(reason) = stop.try_recv() {
+                *stop_reason = Some(reason);
+                w.let_go();
+                w.signal_ending(cap::sys::SIGTERM);
+                kill_at = Some(Instant::now() + Duration::from_secs(10));
+            }
+        }
+        let status = match child.try_wait() {
+            Ok(status) => status,
             Err(_) => break None,
+        };
+        if let Some(deadline) = kill_at {
+            if status.is_some() && !w.has_processes() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                w.signal_ending(cap::sys::SIGKILL);
+                break child.wait().ok();
+            }
+            std::thread::sleep(cap::TICK);
+            continue;
+        }
+        if status.is_some() {
+            break status;
         }
         if w.means == Means::Within && outer.is_some_and(|run| !cap::sys::running(run as i32)) {
             // The job this was part of has ended; the daemon now charges this one.
@@ -1014,6 +1091,12 @@ fn watch(
     }
     let held_by = (w.means != Means::Within).then(|| w.means.name());
     (status, held_secs, held_by)
+}
+
+fn print_revision(job: &Value) {
+    if let (Some(line), Some(commit)) = (job.str("line"), job.str("commit")) {
+        println!("      line {line} at {commit}");
+    }
 }
 
 pub fn status(layout: &Layout, as_json: bool) -> i32 {
@@ -1118,6 +1201,7 @@ pub fn status(layout: &Layout, as_json: bool) -> i32 {
         if let Some(lane) = job.str("lane") {
             println!("      lane {lane}");
         }
+        print_revision(job);
     }
     let waiting = reply.arr("waiting");
     println!(
@@ -1134,6 +1218,7 @@ pub fn status(layout: &Layout, as_json: bool) -> i32 {
         );
         println!("      {}", w.str("label").unwrap_or(""));
         println!("      because: {}", w.str("reason").unwrap_or(""));
+        print_revision(w);
     }
     let leases = reply.arr("leases");
     println!("leases: {}", if leases.is_empty() { "none" } else { "" });

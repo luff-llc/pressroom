@@ -5,12 +5,13 @@ use crate::admit::{self, ahead_of, Class, Decision, InUse, Measured, Request, Sa
 use crate::json::{self, n, n64, obj, s, Value};
 use crate::lease::{self, DeleteRules, Lease, Store, Verdict};
 use crate::machine::{self, now, Config, Layout};
+use crate::run_line::{self, Revision, STOPPED};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const PROTOCOL: &str = "pressroom.local/1";
@@ -35,6 +36,9 @@ const CARRY_SECS: u64 = 180;
 
 struct Job {
     id: String,
+    revision: Option<Revision>,
+    stopped: Option<String>,
+    control: Option<UnixStream>,
     holder: String,
     label: String,
     class: Class,
@@ -75,6 +79,9 @@ impl Job {
 }
 
 struct Waiter {
+    id: String,
+    revision: Option<Revision>,
+    stopped: Arc<OnceLock<String>>,
     request: Request,
     /// The job it waits inside (rule 26). While that job runs, it holds up no one.
     within: Option<String>,
@@ -580,6 +587,7 @@ fn handle(shared: &Arc<Shared>, stream: UnixStream) -> Result<(), String> {
     };
     match request.str("op") {
         Some("run") => run(shared, &mut stream, &mut reader, &request),
+        Some("stop") => reply_to(&mut stream, stop(shared, &request)),
         Some("status") => {
             let status = status(shared);
             send(&mut stream, &status)
@@ -716,6 +724,83 @@ fn pid_of(request: &Value) -> Option<u32> {
         .filter(|p| *p > 0)
 }
 
+fn stop(shared: &Shared, request: &Value) -> Result<Value, String> {
+    let line = run_line::field(request, "line")?.ok_or("stop needs a line")?;
+    run_line::validate_line(&line)?;
+    let commit = run_line::field(request, "commit")?;
+    if let Some(commit) = &commit {
+        run_line::validate_commit(commit)?;
+    }
+    let mut state = shared.lock();
+    let ids = stop_matching(
+        shared,
+        &mut state,
+        &line,
+        |sha| commit.as_ref().is_none_or(|commit| sha.eq_ignore_ascii_case(commit)),
+        "stopped",
+        &format!("stopped on {line}"),
+    );
+    shared.save_line(&state);
+    drop(state);
+    shared.changed.notify_all();
+    Ok(obj(vec![("ok", Value::Bool(true)), ("stopped", json::strs(&ids))]))
+}
+
+fn stop_matching(
+    shared: &Shared,
+    state: &mut State,
+    line: &str,
+    matches_commit: impl Fn(&str) -> bool,
+    event: &str,
+    reason: &str,
+) -> Vec<String> {
+    let matches = |revision: &Option<Revision>| {
+        revision.as_ref().is_some_and(|r| r.line == line && matches_commit(&r.commit))
+    };
+    let mut ids = Vec::new();
+    let mut record = |id: &str, revision: &Option<Revision>| {
+        shared.event(vec![
+            ("event", s(event)),
+            ("job", s(id)),
+            ("line", s(line)),
+            ("commit", revision.as_ref().map_or(Value::Null, |r| s(&r.commit))),
+            ("reason", s(reason)),
+        ]);
+        ids.push(id.to_string());
+    };
+    state.waiting.retain(|waiter| {
+        if !matches(&waiter.revision) {
+            return true;
+        }
+        let _ = waiter.stopped.set(reason.to_string());
+        record(&waiter.id, &waiter.revision);
+        false
+    });
+    for job in &mut state.running {
+        if job.stopped.is_none() && matches(&job.revision) {
+            job.stopped = Some(reason.to_string());
+            if let Some(mut control) = job.control.take() {
+                let _ = send(&mut control, &stop_message(reason));
+            }
+            record(&job.id, &job.revision);
+        }
+    }
+    ids
+}
+
+fn stop_message(reason: &str) -> Value {
+    obj(vec![("state", s("stopped")), ("reason", s(reason)), ("exit", n(STOPPED))])
+}
+
+fn refuse_stopped(stream: &mut UnixStream, reason: &str) -> Result<(), String> {
+    send(stream, &obj(vec![
+        ("ok", Value::Bool(false)),
+        ("state", s("refused")),
+        ("reason", s(reason)),
+        ("exit", n(STOPPED)),
+    ]))
+}
+
 fn run(
     shared: &Arc<Shared>,
     stream: &mut UnixStream,
@@ -811,6 +896,12 @@ fn run(
             Ok(parsed) => parsed,
             Err(reason) => return deny(stream, request.str("holder").unwrap_or("unknown"), reason),
         };
+    let revision = match run_line::field(request, "line").and_then(|line| {
+        Revision::parse(line, run_line::field(request, "commit")?)
+    }) {
+        Ok(revision) => revision,
+        Err(reason) => return deny(stream, &holder, reason),
+    };
     let pid = pid_of(request);
     let lane_base = lane.as_ref().map(|(repo, toolchain)| {
         lease::normalise(
@@ -819,8 +910,26 @@ fn run(
         )
     });
 
-    let seq = {
+    let stopped = Arc::new(OnceLock::new());
+    let (seq, id) = {
         let mut state = shared.lock();
+        if let Some(reason) = state.running.iter().find_map(|job| {
+            (Some(&job.id) == within.as_ref()).then_some(job.stopped.as_ref()).flatten()
+        }) {
+            let reason = reason.clone();
+            drop(state);
+            return refuse_stopped(stream, &reason);
+        }
+        if let Some(revision) = &revision {
+            stop_matching(
+                shared,
+                &mut state,
+                &revision.line,
+                |sha| sha != revision.commit,
+                "superseded",
+                &format!("superseded by {} on {}", &revision.commit[..8], revision.line),
+            );
+        }
         // A `run` rejoining after a restart takes back its place and its time (rule 22).
         let (seq, since) = match pid.and_then(|p| state.carried.remove(&p)) {
             Some(place) => place,
@@ -829,7 +938,11 @@ fn run(
                 (state.seq, now())
             }
         };
+        let id = format!("j-{since}-{seq}");
         state.waiting.push(Waiter {
+            id: id.clone(),
+            revision: revision.clone(),
+            stopped: Arc::clone(&stopped),
             request: Request {
                 seq,
                 class,
@@ -849,8 +962,11 @@ fn run(
             hold: None,
         });
         shared.save_line(&state);
-        seq
+        (seq, id)
     };
+    if revision.is_some() {
+        shared.changed.notify_all();
+    }
     let leave_queue = |shared: &Arc<Shared>| {
         let mut state = shared.lock();
         state.waiting.retain(|w| w.request.seq != seq);
@@ -863,6 +979,10 @@ fn run(
     // that has gone away is noticed.
     let admitted = loop {
         let mut state = shared.lock();
+        if let Some(reason) = stopped.get() {
+            drop(state);
+            return refuse_stopped(stream, reason);
+        }
         let in_use = state.in_use();
         let limits = state.config.limits.clone();
         // Work held back only for room may be passed by work that fits now, for a while (rule
@@ -1022,7 +1142,8 @@ fn run(
                     shared,
                     &mut state,
                     &live,
-                    seq,
+                    id.clone(),
+                    revision.clone(),
                     &holder,
                     &label,
                     class,
@@ -1076,7 +1197,9 @@ fn run(
                     return Ok(());
                 }
                 let state = shared.lock();
-                let _ = shared.changed.wait_timeout(state, TICK);
+                if stopped.get().is_none() {
+                    let _ = shared.changed.wait_timeout(state, TICK);
+                }
             }
         }
     };
@@ -1116,6 +1239,8 @@ fn run(
         &obj(vec![
             ("state", s("admitted")),
             ("job", s(&job_id)),
+            ("line", revision.as_ref().map_or(Value::Null, |r| s(&r.line))),
+            ("commit", revision.as_ref().map_or(Value::Null, |r| s(&r.commit))),
             ("threads", n(granted)),
             (
                 "lanePath",
@@ -1133,6 +1258,16 @@ fn run(
             ),
         ]),
     );
+    if told.is_ok() && revision.is_some() {
+        let mut state = shared.lock();
+        if let Some(job) = state.running.iter_mut().find(|j| j.id == job_id) {
+            if let Some(reason) = &job.stopped {
+                let _ = send(stream, &stop_message(reason));
+            } else {
+                job.control = stream.try_clone().ok();
+            }
+        }
+    }
 
     // The job runs for as long as the client keeps the connection open. While it runs
     // the client says what it uses (rule 24) and what it was told (rule 25). Its last
@@ -1310,7 +1445,8 @@ fn start(
     shared: &Arc<Shared>,
     state: &mut State,
     live: &[Lease],
-    seq: u64,
+    job_id: String,
+    revision: Option<Revision>,
     holder: &str,
     label: &str,
     class: Class,
@@ -1324,7 +1460,6 @@ fn start(
     within: Option<String>,
 ) -> Result<Started, String> {
     let at = now();
-    let job_id = format!("j-{at}-{seq}");
     let mut lease_ids = Vec::new();
     let mut put = |id: String, kind: &str, paths: Vec<String>| -> Result<(), String> {
         shared.store.put(&Lease {
@@ -1372,6 +1507,9 @@ fn start(
     }
     state.running.push(Job {
         id: job_id.clone(),
+        revision,
+        control: None,
+        stopped: None,
         holder: holder.to_string(),
         label: label.to_string(),
         class,
@@ -1848,6 +1986,8 @@ fn status(shared: &Arc<Shared>) -> Value {
                 ("means", j.means.as_ref().map_or(Value::Null, s)),
                 ("device", Value::Bool(j.device)),
                 ("within", j.within.as_ref().map_or(Value::Null, s)),
+                ("line", j.revision.as_ref().map_or(Value::Null, |r| s(&r.line))),
+                ("commit", j.revision.as_ref().map_or(Value::Null, |r| s(&r.commit))),
             ])
         })
         .collect();
@@ -1857,6 +1997,9 @@ fn status(shared: &Arc<Shared>) -> Value {
         .iter()
         .map(|w| {
             obj(vec![
+                ("job", s(&w.id)),
+                ("line", w.revision.as_ref().map_or(Value::Null, |r| s(&r.line))),
+                ("commit", w.revision.as_ref().map_or(Value::Null, |r| s(&r.commit))),
                 ("holder", s(&w.holder)),
                 ("label", s(&w.label)),
                 ("class", s(w.request.class.name())),

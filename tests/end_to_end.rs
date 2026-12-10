@@ -134,6 +134,47 @@ const ONE_THREAD: &str =
     "kind = worker\nshare_away = 0.001\nmemory_reserve_gb = 0\ndisk_floor_gb = 0\n";
 
 #[test]
+fn a_new_commit_supersedes_running_and_waiting_jobs_on_its_line() {
+    let machine = Machine::start("supersede", ONE_THREAD);
+    let line = "demo:trial";
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let c = "cccccccccccccccccccccccccccccccccccccccc";
+    let start = |label, commit| {
+        machine.command(&["run", "--threads", "1", "--label", label, "--line", line,
+            "--commit", commit, "--", "sh", "-c", "touch \"$1\"; exec sleep 30", "sh", label])
+            .stderr(Stdio::piped()).spawn().unwrap()
+    };
+    let first = start("first", a);
+    machine.wait_for("first is running", |status| {
+        status.contains(a) && machine.home.join("first").exists()
+    });
+    let waiting = start("waiting-for-a", a);
+    machine.wait_for("same commit is queued", |status| {
+        status.split_once("\"waiting\":").is_some_and(|(_, jobs)| {
+            jobs.contains("waiting-for-a") && jobs.contains(a)
+        })
+    });
+    let newest = start("newest", c);
+    for job in [first, waiting] {
+        let output = job.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(76), "{}", text(&output.stderr));
+        assert!(text(&output.stderr).contains("superseded by cccccccc on demo:trial"));
+    }
+    assert!(!machine.home.join("waiting-for-a").exists());
+    machine.wait_for("new commit is running", |status| {
+        status.contains(c) && machine.home.join("newest").exists()
+    });
+    let stopped = machine.cmd(&["stop", "--line", line]);
+    assert!(stopped.status.success(), "{}", text(&stopped.stderr));
+    assert!(text(&stopped.stdout).contains("\"stopped\":[\"j-"), "{}", text(&stopped.stdout));
+    let output = newest.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(76), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("stopped on demo:trial"));
+    let events = fs::read_to_string(machine.home.join("events.log")).unwrap();
+    assert_eq!(events.matches("\"event\":\"superseded\"").count(), 2, "{events}");
+}
+
+#[test]
 fn a_job_runs_within_what_it_was_given() {
     let m = Machine::start("env", WORKER);
     let out = m.cmd(&[
