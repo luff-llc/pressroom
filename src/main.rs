@@ -13,6 +13,7 @@ mod machine;
 mod place;
 mod prune;
 mod recipe;
+mod run_line;
 
 use machine::Layout;
 use std::process::exit;
@@ -40,12 +41,15 @@ pressroom: the gatekeeper for work on this machine
         --lease-kind KIND  cache (default), registry, toolchain, worktree, result, scratch, build
         --holder WHO       who is asking (default $PRESSROOM_HOLDER, else user:$USER)
         --label TEXT       what to call it in `status` (default: the command)
+        --line KEY --commit SHA   a repository line and commit, supplied together
+                           (default: EDITION_RUN_LINE and EDITION_RUN_COMMIT)
         --no-nice          do not lower the priority of batch work
         --device           it runs an emulator or simulator: take the device slot
       The command sees PRESSROOM_THREADS, CARGO_BUILD_JOBS, RUST_TEST_THREADS, MAKEFLAGS.
       It is held to the threads it is given: a command that starts more runs slower.
       Inside a running job (PRESSROOM_JOB is set) it is part of that job and does not wait.
 
+  pressroom stop --line KEY [--commit SHA]   end jobs on a line, optionally at one commit
   pressroom status [--json]       what is running, what waits and why, what is leased
   pressroom version               this program's version (status --json gives the daemon's)
   pressroom service restart [--wait-minutes N]
@@ -186,6 +190,8 @@ fn main() {
                 "--lease-kind",
                 "--holder",
                 "--label",
+                "--line",
+                "--commit",
             ];
             let (options, command) = split(rest, &["--no-nice", "--device"], &valued);
             if command.is_empty() {
@@ -204,8 +210,10 @@ fn main() {
                 label: None,
                 nice: true,
                 device: false,
+                revision: None,
                 command,
             };
+            let (mut line, mut commit) = (None, None);
             for (name, value) in options {
                 match name.as_str() {
                     "--threads" => a.threads = (number(&name, &value) as u32).max(1),
@@ -218,6 +226,8 @@ fn main() {
                     "--lease-kind" => a.lease_kind = value,
                     "--holder" => a.holder = value,
                     "--label" => a.label = Some(value),
+                    "--line" => line = Some(value),
+                    "--commit" => commit = Some(value),
                     "--device" => a.device = true,
                     _ => a.nice = false,
                 }
@@ -238,7 +248,37 @@ fn main() {
             {
                 usage("--lease-kind is cache, registry, toolchain, worktree, result, scratch or build");
             }
+            if line.is_none() && commit.is_none() {
+                let from_env = |name| match std::env::var(name) {
+                    Ok(value) => Some(value),
+                    Err(std::env::VarError::NotPresent) => None,
+                    Err(_) => usage(&format!("{name} must be UTF-8")),
+                };
+                line = from_env("EDITION_RUN_LINE");
+                commit = from_env("EDITION_RUN_COMMIT");
+            }
+            a.revision = run_line::Revision::parse(line, commit).unwrap_or_else(|why| usage(&why));
             client::run(&layout, a)
+        }
+        "stop" => {
+            let (options, extra) = split(rest, &[], &["--line", "--commit"]);
+            if !extra.is_empty() {
+                usage("stop takes --line KEY [--commit SHA]");
+            }
+            let (mut line, mut commit) = (None, None);
+            for (name, value) in options {
+                match name.as_str() {
+                    "--line" => line = Some(value),
+                    "--commit" => commit = Some(value),
+                    _ => unreachable!(),
+                }
+            }
+            let line = line.unwrap_or_else(|| usage("stop needs --line KEY"));
+            run_line::validate_line(&line).unwrap_or_else(|why| usage(why));
+            if let Some(commit) = &commit {
+                run_line::validate_commit(commit).unwrap_or_else(|why| usage(why));
+            }
+            client::stop(&layout, &line, commit.as_deref())
         }
         "status" => {
             let (options, _) = split(rest, &["--json"], &[]);

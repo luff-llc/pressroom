@@ -485,6 +485,17 @@ impl Watch {
         self.release();
     }
 
+    pub fn signal_ending(&mut self, sig: i32) {
+        self.look();
+        self.signal(sig);
+    }
+
+    pub fn has_processes(&mut self) -> bool {
+        self.look();
+        self.tracker.groups().iter().any(|&g| g > 1 && g != sys::own_group() && sys::kill(-g, 0))
+            || !self.pids.is_empty()
+    }
+
     fn held_notice(&self) -> Notice {
         Notice {
             event: "held",
@@ -764,6 +775,7 @@ pub mod sys {
     pub const SIGINT: i32 = 2;
     pub const SIGQUIT: i32 = 3;
     pub const SIGTERM: i32 = 15;
+    pub const SIGKILL: i32 = 9;
     pub const SIGTTOU: i32 = 22;
 
     extern "C" {
