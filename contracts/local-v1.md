@@ -119,6 +119,11 @@ in it and the same key written twice.
 `may-delete` checks 14 to 16 from the files alone and needs no daemon. It is for asking.
 A tool that is about to remove something uses `delete-begin`.
 
+For a shared pool simulator, Devdisk may plan an erase only when it is shut down,
+has data, has no lease or active driver, and both its last use and any recorded
+activity are outside the idle interval. Before erasing, Devdisk checks again under
+the simulator lease lock. If it cannot establish that the device is idle, it skips it.
+
 **When something leased vanishes anyway.**
 
 18. After the command ends, `run` checks each path it leased with `--lease` that existed
