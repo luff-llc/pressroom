@@ -1893,6 +1893,67 @@ final class DevDiskTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: root), "the excluded root itself stays")
     }
 
+    /// A worktree claimed through a link to it is finished through the link or through its real
+    /// path, removed by git at its real path; the link goes with it and nothing else does.
+    func testAWorktreeClaimedThroughALinkFinishesByEitherPath() throws {
+        // "old": a claim recorded with the link path, as devdisk before 0.11.16 stored it.
+        for finishBy in ["link", "real", "old"] {
+            var o = try options([.tmp])
+            o.activity = Activity()
+            let store = try claimStore(o)
+            let repo = try make("tmp/link-origin-\(finishBy)", file: "a.txt")
+            git("init", "-q", "-b", "main", in: repo)
+            git("add", "a.txt", in: repo)
+            git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init", in: repo)
+            let checkouts = try make("tmp/Checkouts-\(finishBy)")
+            let real = checkouts + "/wt"
+            git("worktree", "add", "-q", "--detach", real, in: repo)
+            let link = try make("tmp/links-\(finishBy)") + "/wt"
+            try fm.createSymbolicLink(atPath: link, withDestinationPath: real)
+
+            if finishBy == "old" {
+                _ = try store.add(link, kind: .worktree, holder: "devdisk:w", ttl: 3600)
+            } else {
+                XCTAssertEqual(ClaimCommand.run("claim", [link, "--kind", "worktree", "--owner", "w"], store: store), 0)
+                XCTAssertEqual(Claims.live(store).first?.paths.first, Claims.real(real), "the claim records the real folder")
+            }
+            let named = finishBy == "real" ? real : link
+            let results = try Claims.finish(owner: "w", apply: true, options: o, store: store, selection: .paths([named]))
+            XCTAssertEqual(results.map(\.outcome), ["removed"], "finish by \(finishBy): " + results.map(\.detail).joined(separator: "; "))
+            XCTAssertFalse(fm.fileExists(atPath: real), "git removed the real worktree")
+            XCTAssertTrue(Claims.live(store).isEmpty, "the claim ended")
+            XCTAssertTrue(fm.fileExists(atPath: checkouts), "the worktree's parent stays")
+            if finishBy != "real" {
+                XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: link), "the link that named it went with it")
+            }
+            XCTAssertTrue(fm.fileExists(atPath: repo + "/a.txt"), "the main checkout stays")
+        }
+    }
+
+    /// A link inside a claimed folder that points outside it is removed as a link: what it points
+    /// to stays, wherever it is.
+    func testALinkOutOfAClaimedFolderIsNeverFollowed() throws {
+        var o = try options([.tmp])
+        o.activity = Activity()
+        let store = try claimStore(o)
+        let outside = try make("tmp/elsewhere/keep", file: "precious.txt")
+        let scratch = try make("tmp/scratch-with-link")
+        _ = try Claims.claim([scratch], kind: .scratch, holder: "devdisk:l", ttl: 3600, store: store)
+        try fm.createSymbolicLink(atPath: scratch + "/out", withDestinationPath: outside)
+        let results = try Claims.finish(owner: "l", apply: true, options: o, store: store, selection: .scope(nil))
+        XCTAssertEqual(results.map(\.outcome), ["removed"], results.map(\.detail).joined(separator: "; "))
+        XCTAssertFalse(fm.fileExists(atPath: scratch))
+        XCTAssertTrue(fm.fileExists(atPath: outside + "/precious.txt"), "the link's target stays")
+        XCTAssertTrue(fm.fileExists(atPath: (outside as NSString).deletingLastPathComponent), "and its parent")
+
+        // A claim made through a link to a folder outside is the folder's, not the link's.
+        let viaLink = try make("tmp/links-out") + "/to-elsewhere"
+        try fm.createSymbolicLink(atPath: viaLink, withDestinationPath: outside)
+        XCTAssertThrowsError(try Claims.claim([viaLink], kind: .scratch, holder: "devdisk:l", ttl: 3600, store: store),
+                             "a build or scratch claim is never taken through a symbolic link")
+        XCTAssertTrue(fm.fileExists(atPath: outside + "/precious.txt"))
+    }
+
     func testABuildOrScratchClaimHoldingAnyRepositoryIsKept() throws {
         var o = try options([.tmp])
         o.activity = Activity()
