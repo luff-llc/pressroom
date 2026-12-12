@@ -593,7 +593,7 @@ pub fn prune(
             }
         }
         None => {
-            prune_with(layout, only, given_up, budget, apply, as_json, false, false, false, holder, &ask_daemon);
+            prune_with(layout, only, None, given_up, budget, apply, as_json, false, false, false, holder, &ask_daemon);
         }
     }
     0
@@ -622,7 +622,7 @@ pub fn prune_for_need(
     let steps = std::iter::once(configured).chain(NEED_STEPS_GB.iter().map(|gb| Some(gb * GB)));
     let mut freed = 0;
     for budget in steps {
-        let this = prune_with(layout, only, &[], budget, apply, as_json, true, true, inside, holder, ask_daemon);
+        let this = prune_with(layout, only, None, &[], budget, apply, as_json, true, true, inside, holder, ask_daemon);
         // Applied, the steps add up; dry, each is measured from the same lanes.
         freed = if apply { freed + this } else { freed.max(this) };
         if freed >= need {
@@ -641,6 +641,7 @@ pub fn prune_for_need(
 pub fn prune_with(
     layout: &Layout,
     only: Option<&str>,
+    slot: Option<&Path>,
     given_up: &[PathBuf],
     budget: Option<u64>,
     apply: bool,
@@ -670,6 +671,10 @@ pub fn prune_with(
         let lane_budget = lane::budget(budget, &folder.path, total_disk, duplicate);
         for (k, path) in paths.iter().enumerate() {
             let normal = lease::normalise(path, Path::new("/"));
+            // Rule 41 visits one slot at a time. All slots still count towards the budget.
+            if slot.is_some_and(|s| s != normal.as_path()) {
+                continue;
+            }
             let held_by = live
                 .iter()
                 .find(|l| l.covers(&normal))
@@ -744,7 +749,7 @@ pub fn prune_with(
             let mut freed = 0;
             let mut failed = None;
             if let Some(id) = &hold {
-                let held = || store.get(id).is_some();
+                let held = || store.get(id).is_some_and(|l| l.live(now(), &lease::pid_alive));
                 let mut removed = std::collections::HashSet::new();
                 for pick in &picks {
                     match prune::remove(&pick.set, &held) {
