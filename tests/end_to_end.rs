@@ -1762,6 +1762,9 @@ fn every_spelling_of_a_toolchain_is_one_lane() {
         assert_eq!(lane, first, "{spelling}");
         assert!(said.contains("using lane demo/rust-1.99.1"), "{said}");
     }
+    // The raw client reads just one reply and cannot handle a waiting notice.
+    // The three command-line reuses above intentionally run back to back.
+    m.wait_for("the last command returned its slot", |s| s.contains(r#""running":[]"#));
     // A client that skips the command and spells it its own way gets the same lane.
     let reply = first_line(raw(
         &m,
@@ -2496,25 +2499,59 @@ fn a_slot_that_comes_free_over_its_budget_is_trimmed_before_it_is_given_out() {
     fs::create_dir_all(&mine).unwrap();
     let fixture = m.home.join("fixture");
     cargo_unit(&fixture, &other, "00000000000000e2");
-    // The job itself leaves another work tree's build in its slot.
-    let out = m
-        .command(&["run", "--lane", "forme", "--toolchain", "rust-1.99.1", "--",
-            "sh", "-c", "cp -R \"$FIXTURE/target/.\" \"$CARGO_TARGET_DIR/\""])
-        .env("FIXTURE", &fixture)
-        .current_dir(&mine)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let slot = m.home.join("lanes/forme/rust-1.99.1/0");
+    let lane = m.home.join("lanes/forme/rust-1.99.1");
+    let slot = lane.join("0");
+    let unit = "target/debug/deps/libforme-00000000000000e2.rlib";
+    let start = |n: &str| {
+        let gate = m.home.join(n);
+        let job = m
+            .command(&["run", "--threads", "1", "--lane", "forme", "--toolchain", "rust-1.99.1", "--",
+                "sh", "-c", r#"cp -R "$FIXTURE/target/." "$CARGO_TARGET_DIR/" || exit 1
+                    while test ! -f "$GATE"; do test -d "$PRESSROOM_HOME" || exit 1; sleep 0.05; done"#])
+            .env("FIXTURE", &fixture)
+            .env("GATE", &gate)
+            .current_dir(&mine)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        m.wait_for("the job copied its build", |_| lane.join(n).join(unit).exists());
+        (job, gate)
+    };
+    let jobs = [start("0"), start("1")];
+    // A third, free slot is visited by the same lane pass.
+    cargo_unit(&lane.join("2"), &other, "00000000000000e2");
+    // Keep a rule 42 pass open on slot 0 as both jobs end.
+    let inside = first_line(raw(&m, &format!(
+        r#"{{"op":"prune-begin","inside":true,"paths":["{}"]}}"#, slot.display()
+    )));
+    assert!(inside.contains(r#""inside":"#), "{inside}");
+    let id = inside.split_once(r#""id":""#).unwrap().1.split('"').next().unwrap();
+    for (i, (job, gate)) in jobs.into_iter().enumerate() {
+        fs::write(gate, "").unwrap();
+        let out = job.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        // The daemon records the end after handing the reservation to its worker.
+        wait_file(&m.home.join("events.log"), |s| s.matches(r#""event":"ended""#).count() == i + 1);
+    }
+    m.wait_for("only the disputed slot still reserved", |s| {
+        s.matches("pressroom:trim").count() == 1
+            && !lane.join("1").join(unit).exists() && !lane.join("2").join(unit).exists()
+    });
     assert!(slot.join("pressroom-size").exists());
+    assert!(slot.join(unit).exists());
+    let end = first_line(raw(&m, &format!(r#"{{"op":"prune-end","id":"{id}"}}"#)));
+    assert!(end.contains(r#""existed":true"#), "{end}");
     let log = wait_event(&m, "lane_trimmed");
     assert!(log.contains("\"lane\":\"forme/rust-1.99.1\""), "{log}");
-    assert!(!slot.join("target/debug/deps/libforme-00000000000000e2.rlib").exists(), "{log}");
+    assert_eq!(log.matches("lane_trimmed").count(), 1, "{log}");
+    assert!(!slot.join(unit).exists() && !lane.join("1").join(unit).exists(), "{log}");
     // The trim lease is gone, and the next job is given the same slot, not a new one.
     m.wait_for("the trim lease released", |s| !s.contains("pressroom:trim"));
     let next = m.cmd(&["run", "--lane", "forme", "--toolchain", "rust-1.99.1", "--", "sh", "-c", "echo $CARGO_TARGET_DIR"]);
     assert!(text(&next.stdout).contains("forme/rust-1.99.1/0/target"), "{}", text(&next.stdout));
-    assert!(!m.home.join("lanes/forme/rust-1.99.1/1").exists());
+    assert!(!lane.join("3").exists());
+    let log = fs::read_to_string(m.home.join("events.log")).unwrap();
+    assert_eq!(log.matches("lane_trimmed").count(), 1, "{log}");
 }
 
 #[test]

@@ -365,9 +365,13 @@ that copies another).
 41. **Trim on release.** When a job with a lane ends and the lane's slots together hold
     more than its budget (each at its last measured size), the daemon puts a `prune`
     lease (holder `pressroom:trim`) on the job's slot before the job's own lease on it
-    goes, so no one is given it untrimmed. It then prunes that slot by rule 33, the
-    lane's other free slots, and the slots jobs hold by rule 42, outside the admission
-    lock, and records `lane_trimmed` with `lane`, `freedBytes` and `secs`. A job is
+    goes, so no one is given it untrimmed. Releases in one lane share one pass. Between
+    slots it takes newly released slots first (rule 33), then other free slots, then
+    slots jobs hold (rule 42). If a rule 42 trim is already under way, it finishes
+    before the full trim of that slot begins. Other ready slots proceed meanwhile.
+    Queued and active reservations renew like jobs. Each slot is released as soon as its
+    trim ends. Scans run outside the admission lock. Each pass records
+    `lane_trimmed` with `lane`, `freedBytes` and `secs`. A job is
     given the lowest-numbered slot of its lane that exists and that no job holds and no
     lease covers; if there is none, but a slot is being pruned, it waits for that slot
     ("lane slot … is being trimmed to its budget") rather than start a new one from
