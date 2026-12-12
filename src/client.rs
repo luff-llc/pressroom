@@ -767,6 +767,8 @@ pub fn prune_with(
                         }
                     }
                 }
+                // Another job may own this slot now. Even a stale size is
+                // safer than overwriting the new holder's records.
                 if !held() {
                     failed = Some("prune lease ended".into());
                 } else if whole && failed.is_none() && !picks.is_empty() {

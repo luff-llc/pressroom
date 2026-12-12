@@ -47,6 +47,7 @@ struct Job {
     threads: u32,
     memory: u64,
     lane: Option<PathBuf>,
+    returning: bool,
     /// The work tree it builds from, when it named one (rule 42).
     tree: Option<PathBuf>,
     pid: Option<u32>,
@@ -1321,8 +1322,8 @@ fn run(
     }
     // The client can exit before this thread sees its last message. Keep the
     // running slot visible to admission until the trim reservation is on disk.
-    let trim = lane_path.as_deref().and_then(|slot| shared.hold_for_trim(slot));
-    let ended = {
+    let trim = lane_path.filter(|slot| shared.over_budget(slot));
+    let (ended, start) = {
         let mut state = shared.lock();
         let at = state.running.iter().position(|j| j.id == job_id);
         let ended = at.map(|i| state.running.remove(i));
@@ -1337,21 +1338,23 @@ fn run(
             inner.within = None;
             inner.device = inner.asked_device;
         }
-        ended
+        // Transfer the slot under the admission lock. Even a waiting worker
+        // cannot pick it up while the old job's leases are still present.
+        let start = trim.and_then(|slot| shared.queue_trim(&mut state, slot));
+        for id in &lease_ids {
+            shared.store.remove(id);
+        }
+        state.ended += 1;
+        (ended, start)
     };
+    shared.changed.notify_all();
+    if let Some(lane) = start {
+        shared.trim(lane);
+    }
     if outcome == Value::Null {
         if let Some(job) = &ended {
             continue_job(job);
         }
-    }
-    for id in &lease_ids {
-        shared.store.remove(id);
-    }
-    // Its slot and leases are free now, so work short of disk may clean again (rule 39).
-    shared.lock().ended += 1;
-    shared.changed.notify_all();
-    if let Some((slot, id)) = trim {
-        shared.trim(slot, id);
     }
     let missing = outcome.strings("missing");
     let mut fields = vec![
@@ -1530,6 +1533,7 @@ fn start(
         threads,
         memory,
         lane: lane_path.clone(),
+        returning: false,
         tree: tree.clone(),
         pid,
         started: at,
@@ -1779,7 +1783,8 @@ fn slot_for(state: &State, live: &[Lease], base: &Path) -> Option<SlotFor> {
         return Some(SlotFor::Free(free.clone()));
     }
     if let Some(trimming) = existing.iter().find(|slot| {
-        !held(slot) && live.iter().any(|l| l.kind == "prune" && l.covers(slot))
+        state.running.iter().any(|j| j.returning && j.lane.as_ref() == Some(*slot))
+            || (!held(slot) && live.iter().any(|l| l.kind == "prune" && l.covers(slot)))
     }) {
         return Some(SlotFor::Trimming(trimming.clone()));
     }
@@ -1791,11 +1796,17 @@ fn slot_for(state: &State, live: &[Lease], base: &Path) -> Option<SlotFor> {
 }
 
 impl Shared {
-    /// Rule 41: hold a slot that has just come free for trimming, if its lane is over its
-    /// budget. Called before the job's own lease on it is removed.
-    fn hold_for_trim(&self, slot: &Path) -> Option<(PathBuf, String)> {
-        let lane = slot.parent()?;
-        let configured = self.lock().config.lane_budget;
+    // Count a slot being measured as returning. Otherwise the next run can
+    // create a cold slot just because this one is still calculating its budget.
+    fn over_budget(&self, slot: &Path) -> bool {
+        let lane = slot.parent().unwrap();
+        let configured = {
+            let mut state = self.lock();
+            if let Some(job) = state.running.iter_mut().find(|j| j.lane.as_deref() == Some(slot)) {
+                job.returning = true;
+            }
+            state.config.lane_budget
+        };
         let copies = crate::lane::duplicates(&crate::lane::folders(&self.layout.lanes()));
         let budget = crate::lane::budget(
             configured,
@@ -1807,10 +1818,12 @@ impl Shared {
             .iter()
             .map(|s| crate::prune::known_size(s))
             .sum();
-        if total <= budget {
-            return None;
-        }
-        let mut state = self.lock();
+        total > budget
+    }
+
+    /// Return a lane only if this release must start its worker.
+    fn queue_trim(&self, state: &mut State, slot: PathBuf) -> Option<PathBuf> {
+        let lane = slot.parent()?.to_path_buf();
         let at = now();
         state.seq += 1;
         let id = format!("p-{at}-{}", state.seq);
@@ -1826,7 +1839,12 @@ impl Shared {
                 pid: Some(std::process::id()),
             })
             .ok()?;
-        Some((slot.to_path_buf(), id))
+        if let Some(pending) = state.trimming.get_mut(&lane) {
+            pending.push((slot, id));
+            return None;
+        }
+        state.trimming.insert(lane.clone(), vec![(slot, id)]);
+        Some(lane)
     }
 
     /// Recheck at scan time, even if the ticket was ready when selected.
@@ -1845,37 +1863,29 @@ impl Shared {
     }
 
     /// Rule 41: one lane pass, with each released slot held until its own turn.
-    fn trim(self: &Arc<Self>, slot: PathBuf, id: String) {
-        let lane = slot.parent().unwrap().to_path_buf();
-        {
-            let mut state = self.lock();
-            if let Some(pending) = state.trimming.get_mut(&lane) {
-                pending.push((slot, id));
-                self.changed.notify_all();
-                return;
-            }
-            state.trimming.insert(lane.clone(), vec![(slot, id)]);
+    fn trim(self: &Arc<Self>, lane: PathBuf) {
+        // Construct before spawn so a failed spawn also drops the reservations.
+        struct Pass {
+            shared: Arc<Shared>,
+            lane: PathBuf,
+            active: bool,
         }
-        let shared = self.clone();
-        std::thread::spawn(move || {
-            // A failed worker must not strand renewals or future releases.
-            struct Pass<'a> {
-                shared: &'a Shared,
-                lane: &'a Path,
-                active: bool,
-            }
-            impl Drop for Pass<'_> {
-                fn drop(&mut self) {
-                    if self.active {
-                        let mut state = self.shared.lock();
-                        for (_, id) in state.trimming.remove(self.lane).unwrap_or_default() {
-                            self.shared.store.remove(&id);
-                        }
-                        self.shared.changed.notify_all();
+        impl Drop for Pass {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut state = self.shared.lock();
+                    for (_, id) in state.trimming.remove(&self.lane).unwrap_or_default() {
+                        self.shared.store.remove(&id);
                     }
+                    self.shared.changed.notify_all();
                 }
             }
-            let mut pass = Pass { shared: &shared, lane: &lane, active: true };
+        }
+        let pass = Pass { shared: self.clone(), lane, active: true };
+        std::thread::spawn(move || {
+            let mut pass = pass;
+            let shared = pass.shared.clone();
+            let lane = pass.lane.clone();
             let started = Instant::now();
             let name = format!(
                 "{}/{}",

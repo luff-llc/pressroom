@@ -1762,6 +1762,9 @@ fn every_spelling_of_a_toolchain_is_one_lane() {
         assert_eq!(lane, first, "{spelling}");
         assert!(said.contains("using lane demo/rust-1.99.1"), "{said}");
     }
+    // The raw client reads just one reply and cannot handle a waiting notice.
+    // The three command-line reuses above intentionally run back to back.
+    m.wait_for("the last command returned its slot", |s| s.contains(r#""running":[]"#));
     // A client that skips the command and spells it its own way gets the same lane.
     let reply = first_line(raw(
         &m,
