@@ -576,24 +576,17 @@ enum Rules {
         let leased = Set(store.read().filter { $0.expiresAt > o.now }.map(\.id))
         // Unleased use remembered by the in-use verdict, and what drives a simulator now; with no
         // process list, nothing is known to be idle.
-        let seen = (try? Data(contentsOf: store.url.deletingLastPathComponent().appendingPathComponent("sim-seen.json")))
-            .flatMap { try? JSONDecoder().decode([String: Date].self, from: $0) } ?? [:]
-        let use = SimHost.use()
+        let activity = simulatorActivity(store)
+        let seen = activity ?? [:]
         func age(_ value: Any?) -> Int? {
             (value as? String).flatMap(iso.date).map { max(0, Int(o.now.timeIntervalSince($0) / 86400)) }
         }
         // Simulators named after their device type ("iPhone 17") belong to no project: Xcode
         // made them, and they grow. Erasing keeps the simulator for whoever runs it by name.
-        var stockNames: Set<String> = []
-        if let data = Shell.run("xcrun", ["simctl", "list", "devicetypes", "-j"]).output.data(using: .utf8),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let types = root["devicetypes"] as? [[String: Any]] {
-            stockNames = Set(types.compactMap { $0["name"] as? String })
-        }
+        let stockNames = stockSimulatorNames()
         var activeRuntimes: Set<String> = []
-        if let data = Shell.run("xcrun", ["simctl", "list", "devices", "-j"]).output.data(using: .utf8),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let runtimes = root["devices"] as? [String: [[String: Any]]] {
+        if let runtimes = simulatorDevices() {
+            let use = simulatorUse(runtimes.values.flatMap { $0 })
             // Folders in the device set that simctl does not know: what a deleted device left behind.
             let known = Set(runtimes.values.flatMap { $0 }.compactMap { $0["udid"] as? String })
             for folder in Files.children(o.home.path + "/Library/Developer/CoreSimulator/Devices") {
@@ -618,13 +611,17 @@ enum Rules {
                     } else if device["state"] as? String == "Booted" {
                         finding.reason = "simulator \(name) (\(runtimeName)) is booted"
                         finding.action = .none
-                    } else if !leased.contains(udid), device["state"] as? String == "Shutdown",
-                              name.hasPrefix(SimPlanner.poolPrefix), (device["dataPathSize"] as? NSNumber)?.int64Value ?? 1 > 0,
-                              let last = (device["lastUsedAt"] as? String).flatMap(iso.date),
-                              o.now.timeIntervalSince(last) >= limits.idle {
-                        finding.tier = .safe
-                        finding.reason = "pool simulator \(name) (\(runtimeName)), shut down and unleased for \(formatDuration(o.now.timeIntervalSince(last))); erasing empties its data and keeps it in the pool"
-                        finding.action = .command(["xcrun", "simctl", "erase", udid])
+                    } else if name.hasPrefix(SimPlanner.poolPrefix) {
+                        // Keep pool devices out of the general delete rules, even when very old.
+                        if let use, let activity,
+                           idlePoolDevice(device, leased: leased, driven: use.all, seen: activity, now: o.now, idle: limits.idle) {
+                            finding.tier = .safe
+                            finding.reason = "idle pool simulator \(name) (\(runtimeName)), erase its data and keep it in the pool"
+                            finding.action = .command(["xcrun", "simctl", "erase", udid])
+                        } else {
+                            finding.reason = "pool simulator \(name) (\(runtimeName)) has no confirmed idle data to erase"
+                            finding.action = .none
+                        }
                     } else if !leased.contains(udid), device["state"] as? String == "Shutdown",
                               temp?.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil,
                               (used ?? Int.max) >= Int(limits.tempAge / 86400) {
@@ -720,6 +717,63 @@ enum Rules {
     static func unusableDevice(_ device: [String: Any], leased: Set<String>) -> Bool {
         guard let udid = device["udid"] as? String else { return false }
         return device["isAvailable"] as? Bool == false && device["state"] as? String != "Booted" && !leased.contains(udid)
+    }
+
+    private static func simulatorActivity(_ store: LeaseStore) -> [String: Date]? {
+        let url = store.url.deletingLastPathComponent().appendingPathComponent("sim-seen.json")
+        do { return try JSONDecoder().decode([String: Date].self, from: Data(contentsOf: url)) }
+        catch CocoaError.fileReadNoSuchFile { return [:] }
+        catch { return nil }
+    }
+
+    private static func stockSimulatorNames() -> Set<String> {
+        guard let data = Shell.run("xcrun", ["simctl", "list", "devicetypes", "-j"]).output.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let types = root["devicetypes"] as? [[String: Any]] else { return [] }
+        return Set(types.compactMap { $0["name"] as? String })
+    }
+
+    private static func simulatorDevices() -> [String: [[String: Any]]]? {
+        guard let data = Shell.run("xcrun", ["simctl", "list", "devices", "-j"]).output.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let runtimes = root["devices"] as? [String: [[String: Any]]] else { return nil }
+        return runtimes
+    }
+
+    private static func simulatorUse(_ devices: [[String: Any]]) -> SimUse? {
+        guard let ps = SimHost.processes() else { return nil }
+        var names: [String: String] = [:]
+        for device in devices {
+            if let id = device["udid"] as? String { names[id] = device["name"] as? String }
+        }
+        return SimPlanner.use(psOutput: ps, names: names)
+    }
+
+    /// Called with the lease lock held. An acquire or test may have started after the scan.
+    static func canEraseSimulator(_ id: String, leases: [Lease], store: LeaseStore) -> Bool {
+        guard let devices = simulatorDevices()?.values.flatMap({ $0 }),
+              let device = devices.first(where: { $0["udid"] as? String == id }),
+              let name = device["name"] as? String,
+              let seen = simulatorActivity(store), let use = simulatorUse(devices) else { return false }
+        let now = Date()
+        let leased = Set(SimPlanner.active(leases, now: now).map(\.id))
+        if name.hasPrefix(SimPlanner.poolPrefix) {
+            return idlePoolDevice(device, leased: leased, driven: use.all, seen: seen, now: now, idle: SimLimits().idle)
+        }
+        return idleStockDevice(device, stock: stockSimulatorNames(), leased: leased, driven: use.all, seen: seen, now: now)
+    }
+
+    static func idlePoolDevice(_ device: [String: Any], leased: Set<String>, driven: Set<String>,
+                               seen: [String: Date], now: Date, idle: TimeInterval) -> Bool {
+        guard let udid = device["udid"] as? String, let name = device["name"] as? String,
+              name.hasPrefix(SimPlanner.poolPrefix), device["state"] as? String == "Shutdown",
+              (device["dataPathSize"] as? NSNumber)?.int64Value ?? 0 > 0,
+              device["isAvailable"] as? Bool != false,
+              !leased.contains(udid), !driven.contains(udid),
+              let last = (device["lastUsedAt"] as? String).flatMap(ISO8601DateFormatter().date),
+              now.timeIntervalSince(last) >= idle else { return false }
+        if let seenAt = seen[udid], now.timeIntervalSince(seenAt) < idle { return false }
+        return true
     }
 
     /// A stock simulator (named after its device type, so no project's own) that is shut down,

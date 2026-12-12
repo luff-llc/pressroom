@@ -335,6 +335,37 @@ final class DevDiskTests: XCTestCase {
         XCTAssertTrue(Rules.idleStockDevice(never, stock: stock, leased: [], driven: [], seen: [:], now: now), "never used")
     }
 
+    func testALeasedOrRecentlyDrivenPoolDeviceIsNeverErased() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let iso = ISO8601DateFormatter()
+        let idle: TimeInterval = 2 * 3600
+        let pool: [String: Any] = ["udid": "P", "name": SimPlanner.poolPrefix + "iPhone-18-Pro-1", "state": "Shutdown",
+                                   "dataPathSize": NSNumber(value: 4_000_000_000),
+                                   "lastUsedAt": iso.string(from: now.addingTimeInterval(-3 * 3600))]
+        XCTAssertTrue(Rules.idlePoolDevice(pool, leased: [], driven: [], seen: [:], now: now, idle: idle))
+        XCTAssertFalse(Rules.idlePoolDevice(pool, leased: ["P"], driven: [], seen: [:], now: now, idle: idle), "leased")
+        XCTAssertFalse(Rules.idlePoolDevice(pool, leased: [], driven: ["P"], seen: [:], now: now, idle: idle), "driven now")
+        XCTAssertFalse(Rules.idlePoolDevice(pool, leased: [], driven: [], seen: ["P": now.addingTimeInterval(-600)], now: now, idle: idle),
+                       "driven ten minutes ago without a lease")
+        var recent = pool
+        recent["lastUsedAt"] = iso.string(from: now.addingTimeInterval(-1800))
+        XCTAssertFalse(Rules.idlePoolDevice(recent, leased: [], driven: [], seen: [:], now: now, idle: idle), "used within the idle time")
+        var booted = pool
+        booted["state"] = "Booted"
+        XCTAssertFalse(Rules.idlePoolDevice(booted, leased: [], driven: [], seen: [:], now: now, idle: idle))
+        var empty = pool
+        empty["dataPathSize"] = nil
+        XCTAssertFalse(Rules.idlePoolDevice(empty, leased: [], driven: [], seen: [:], now: now, idle: idle))
+        empty["dataPathSize"] = NSNumber(value: 0)
+        XCTAssertFalse(Rules.idlePoolDevice(empty, leased: [], driven: [], seen: [:], now: now, idle: idle), "nothing to free")
+    }
+
+    func testUnreadableSimulatorLeasesBlockMutation() throws {
+        let store = LeaseStore(url: base.appendingPathComponent("leases.json"))
+        try Data("broken".utf8).write(to: store.url)
+        XCTAssertThrowsError(try store.mutate { _ in XCTFail("cannot assume an empty lease store") })
+    }
+
     func testOrphanDeviceFolderOnlyWhenEmptyUnknownAndOld() throws {
         let devices = base.appendingPathComponent("Devices").path
         let old = Date().addingTimeInterval(-3 * 86400)

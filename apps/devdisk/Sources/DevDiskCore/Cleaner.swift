@@ -122,6 +122,22 @@ public enum Cleaner {
                 let removed = Rules.removeWorktree(argv[5], repo: argv[2])
                 result.outcome = removed.ok ? "removed" : (removed.detail.hasPrefix("kept") ? "skipped" : "failed")
                 if !removed.ok { result.detail = removed.detail }
+            case .command(let argv) where argv.count == 4 && argv.starts(with: ["xcrun", "simctl", "erase"]):
+                let store = LeaseStore(home: options.home)
+                result.outcome = "skipped"
+                do {
+                    try store.mutate { leases in
+                        guard Rules.canEraseSimulator(argv[3], leases: leases, store: store) else {
+                            result.detail = "kept simulator because idle status could not be confirmed"
+                            return
+                        }
+                        let run = Shell.run(argv[0], Array(argv.dropFirst()))
+                        result.outcome = run.status == 0 ? "removed" : "failed"
+                        if run.status != 0 { result.detail = "simctl erase exited \(run.status)" }
+                    }
+                } catch {
+                    result.detail = "kept simulator because its leases could not be checked"
+                }
             case .command(let argv):
                 let run = Shell.run(argv[0], Array(argv.dropFirst()))
                 result.outcome = run.status == 0 ? "removed" : "failed"

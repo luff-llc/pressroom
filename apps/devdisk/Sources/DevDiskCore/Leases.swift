@@ -50,10 +50,16 @@ public struct LeaseStore: Sendable {
     public init(url: URL) { self.url = url }
 
     public func read() -> [Lease] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
+        (try? readForUpdate()) ?? []
+    }
+
+    private func readForUpdate() throws -> [Lease] {
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([Lease].self, from: data)) ?? []
+        return try decoder.decode([Lease].self, from: data)
     }
 
     /// Runs `body` with exclusive access to the leases and saves what it leaves behind.
@@ -71,7 +77,8 @@ public struct LeaseStore: Sendable {
             flock(lock, LOCK_UN)
             close(lock)
         }
-        var leases = read()
+        // Never overwrite a damaged store or act as if its leases had expired.
+        var leases = try readForUpdate()
         let before = leases
         let result = body(&leases)
         if leases != before {
