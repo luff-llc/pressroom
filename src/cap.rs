@@ -110,7 +110,7 @@ pub struct Ledger {
 
 impl Ledger {
     /// The processor seconds used since the job began, never less than the last reading.
-    fn update(&mut self, live: &[Sample], running: impl Fn(i32) -> bool) -> f64 {
+    fn update(&mut self, live: &[Sample], retry_start: impl Fn(i32) -> Option<u64>) -> f64 {
         let mut now = HashMap::with_capacity(live.len());
         let mut owner = HashMap::new();
         for s in live {
@@ -131,9 +131,12 @@ impl Ledger {
         }
 
         // A failed reading need not mean an exit. Keep the last CPU reading
-        // for a still-running PID without adding it to the signal targets.
+        // only if a retry confirms the same PID and start time. Signal targets stay unchanged.
         for (&pid, old) in &self.seen {
-            if now.len() < MAX_TRACKED && !now.contains_key(&pid) && running(pid) {
+            if now.len() < MAX_TRACKED
+                && !now.contains_key(&pid)
+                && retry_start(pid) == Some(old.start)
+            {
                 now.insert(pid, old.clone());
                 owner.insert(pid, Some(pid));
             }
@@ -513,7 +516,9 @@ impl Watch {
     /// Read the job's processes. Returns the processor seconds used since the last look.
     fn look(&mut self) -> f64 {
         let samples = self.tracker.samples();
-        let cpu = self.ledger.update(&samples, sys::running);
+        let cpu = self
+            .ledger
+            .update(&samples, |pid| sys::sample(pid).map(|s| s.start));
         let used = (cpu - self.last_cpu).max(0.0);
         self.last_cpu = cpu;
         self.memory = Some(samples.iter().map(|s| s.memory).sum());
@@ -1158,13 +1163,17 @@ mod tests {
     fn the_ledger_counts_children_once() {
         let mut ledger = Ledger::default();
         let pair = [sample(10, 1, 1.0, 0.0), sample(11, 10, 2.0, 0.0)];
-        assert_eq!(ledger.update(&pair, |_| false), 3.0);
+        assert_eq!(ledger.update(&pair, |_| None), 3.0);
         // A missed reading for a live child is not an exit.
-        assert_eq!(ledger.update(&pair[..1], |pid| pid == 11), 3.0);
-        assert_eq!(ledger.update(&pair, |_| false), 3.0);
-        // After the child exits, the parent's next half second counts before it waits.
-        assert_eq!(ledger.update(&[sample(10, 1, 1.5, 0.0)], |_| false), 3.5);
-        assert_eq!(ledger.update(&[sample(10, 1, 1.5, 2.5)], |_| false), 4.0);
+        assert_eq!(
+            ledger.update(&pair[..1], |pid| (pid == 11).then_some(11)),
+            3.0
+        );
+        assert_eq!(ledger.update(&pair, |_| None), 3.0);
+        // A new holder of the missing PID is not the old child. The parent's
+        // next half second counts before it waits.
+        assert_eq!(ledger.update(&[sample(10, 1, 1.5, 0.0)], |_| Some(99)), 3.5);
+        assert_eq!(ledger.update(&[sample(10, 1, 1.5, 2.5)], |_| None), 4.0);
 
         // The worker and compiler both disappear. The shell may have waited
         // for both, or only for the worker. Neither case erases the next 30 s.
@@ -1176,10 +1185,10 @@ mod tests {
                 sample(11, 10, 2.0, 0.0),
                 sample(12, 11, 60.0, 0.0),
             ];
-            assert_eq!(ledger.update(&tree, |_| false), 63.0);
-            assert_eq!(ledger.update(&[shell(1.0)], |_| false), 63.0);
-            assert_eq!(ledger.update(&[shell(31.0)], |_| false), 93.0);
-            assert_eq!(ledger.update(&[sample(20, 1, 1.0, 0.0)], |_| false), 94.0);
+            assert_eq!(ledger.update(&tree, |_| None), 63.0);
+            assert_eq!(ledger.update(&[shell(1.0)], |_| None), 63.0);
+            assert_eq!(ledger.update(&[shell(31.0)], |_| None), 93.0);
+            assert_eq!(ledger.update(&[sample(20, 1, 1.0, 0.0)], |_| None), 94.0);
         }
     }
 
@@ -1187,11 +1196,11 @@ mod tests {
     fn the_ledger_keeps_what_an_orphan_used() {
         let mut l = Ledger::default();
         let pair = [sample(10, 1, 1.0, 0.0), sample(11, 10, 2.0, 0.0)];
-        l.update(&pair, |_| false);
+        l.update(&pair, |_| None);
         // The parent ends; the child is adopted by init and goes on.
-        assert_eq!(l.update(&[sample(11, 1, 3.0, 0.0)], |_| false), 4.0);
+        assert_eq!(l.update(&[sample(11, 1, 3.0, 0.0)], |_| None), 4.0);
         // Then it ends too: what was seen of both is kept.
-        assert_eq!(l.update(&[], |_| false), 4.0);
+        assert_eq!(l.update(&[], |_| None), 4.0);
     }
 
     #[test]
@@ -1199,10 +1208,10 @@ mod tests {
         let mut l = Ledger::default();
         // An inconsistent parent cycle must terminate and count both old processes.
         let pair = [sample(10, 11, 5.0, 0.0), sample(11, 10, 2.0, 0.0)];
-        l.update(&pair, |_| false);
+        l.update(&pair, |_| None);
         let mut again = sample(10, 1, 1.0, 0.0);
         again.start = 99;
-        assert_eq!(l.update(&[again], |_| false), 8.0);
+        assert_eq!(l.update(&[again], |_| None), 8.0);
     }
 
     #[test]
