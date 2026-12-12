@@ -2515,6 +2515,8 @@ fn a_slot_that_comes_free_over_its_budget_is_trimmed_before_it_is_given_out() {
         (job, gate)
     };
     let jobs = [start("0"), start("1")];
+    // A third, free slot is visited by the same lane pass.
+    cargo_unit(&lane.join("2"), &other, "00000000000000e2");
     // Keep a rule 42 pass open on slot 0 as both jobs end.
     let inside = first_line(raw(&m, &format!(
         r#"{{"op":"prune-begin","inside":true,"paths":["{}"]}}"#, slot.display()
@@ -2528,9 +2530,12 @@ fn a_slot_that_comes_free_over_its_budget_is_trimmed_before_it_is_given_out() {
         // The daemon records the end after handing the reservation to its worker.
         wait_file(&m.home.join("events.log"), |s| s.matches(r#""event":"ended""#).count() == i + 1);
     }
-    m.wait_for("both releases reserved", |s| s.matches("pressroom:trim").count() == 2);
+    m.wait_for("only the disputed slot still reserved", |s| {
+        s.matches("pressroom:trim").count() == 1
+            && !lane.join("1").join(unit).exists() && !lane.join("2").join(unit).exists()
+    });
     assert!(slot.join("pressroom-size").exists());
-    assert!(slot.join(unit).exists() && lane.join("1").join(unit).exists());
+    assert!(slot.join(unit).exists());
     let end = first_line(raw(&m, &format!(r#"{{"op":"prune-end","id":"{id}"}}"#)));
     assert!(end.contains(r#""existed":true"#), "{end}");
     let log = wait_event(&m, "lane_trimmed");
@@ -2541,7 +2546,9 @@ fn a_slot_that_comes_free_over_its_budget_is_trimmed_before_it_is_given_out() {
     m.wait_for("the trim lease released", |s| !s.contains("pressroom:trim"));
     let next = m.cmd(&["run", "--lane", "forme", "--toolchain", "rust-1.99.1", "--", "sh", "-c", "echo $CARGO_TARGET_DIR"]);
     assert!(text(&next.stdout).contains("forme/rust-1.99.1/0/target"), "{}", text(&next.stdout));
-    assert!(!lane.join("2").exists());
+    assert!(!lane.join("3").exists());
+    let log = fs::read_to_string(m.home.join("events.log")).unwrap();
+    assert_eq!(log.matches("lane_trimmed").count(), 1, "{log}");
 }
 
 #[test]

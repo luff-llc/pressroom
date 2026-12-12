@@ -2,11 +2,12 @@
 //! cache lanes, and writes leases. It listens on a socket only its own user can open.
 
 use crate::admit::{self, ahead_of, Class, Decision, InUse, Measured, Request, Said, GB};
+use crate::client::Prune;
 use crate::json::{self, n, n64, obj, s, Value};
 use crate::lease::{self, DeleteRules, Lease, Store, Verdict};
 use crate::machine::{self, now, Config, Layout};
 use crate::run_line::{self, LineCommits, Revision, STOPPED};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -113,7 +114,7 @@ struct State {
     disk_sample: Instant,
     cleaner: Option<Cleaning>,
     /// One worker per lane. While it runs, later releases leave their reservations here.
-    trimming: HashMap<PathBuf, VecDeque<(PathBuf, String)>>,
+    trimming: HashMap<PathBuf, Vec<(PathBuf, String)>>,
     cleaned_below_floor: bool,
     /// How many jobs have ended since the daemon started: an end can free disk.
     ended: u64,
@@ -235,7 +236,7 @@ impl Shared {
             };
             // Rule 40: the lanes are pressroom's own, so free slots are pruned first.
             let pruned = crate::client::prune_with(
-                &shared.layout, None, None, &[], budget, true, false, true, true, true, "pressroom:disk", &ask,
+                &shared.layout, Prune::daemon("pressroom:disk"), None, &[], budget, true, &ask,
             );
             shared.event(vec![
                 ("event", s("lanes_pruned")),
@@ -261,7 +262,7 @@ impl Shared {
             let rest = need.saturating_sub(freed);
             if rest > 0 {
                 let deeper = crate::client::prune_for_need(
-                    &shared.layout, None, rest, budget, true, false, true, "pressroom:disk", &ask,
+                    &shared.layout, Prune::daemon("pressroom:disk"), rest, budget, &ask,
                 );
                 freed += deeper;
                 shared.event(vec![
@@ -453,7 +454,9 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
                     ]);
                 }
             }
-            for id in state.running.iter().flat_map(|j| &j.lease_ids) {
+            // The lane queue keeps each ticket through the end of its scan.
+            let trims = state.trimming.values().flatten().map(|(_, id)| id);
+            for id in state.running.iter().flat_map(|j| &j.lease_ids).chain(trims) {
                 if let Some(mut lease) = ticker.store.get(id) {
                     if lease.expires.saturating_sub(at) < JOB_LEASE_SECS / 2 {
                         lease.expires = at + JOB_LEASE_SECS;
@@ -1316,6 +1319,9 @@ fn run(
             }
         }
     }
+    // The client can exit before this thread sees its last message. Keep the
+    // running slot visible to admission until the trim reservation is on disk.
+    let trim = lane_path.as_deref().and_then(|slot| shared.hold_for_trim(slot));
     let ended = {
         let mut state = shared.lock();
         let at = state.running.iter().position(|j| j.id == job_id);
@@ -1338,12 +1344,6 @@ fn run(
             continue_job(job);
         }
     }
-    // Rule 41: a slot that comes free in a lane over its budget is held for trimming before
-    // the job's own lease on it goes, so no one is given it untrimmed.
-    let trim = ended
-        .as_ref()
-        .and_then(|j| j.lane.clone())
-        .and_then(|slot| shared.hold_for_trim(&slot));
     for id in &lease_ids {
         shared.store.remove(id);
     }
@@ -1636,13 +1636,9 @@ fn room(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
     let started = Instant::now();
     let freed = crate::client::prune_for_need(
         &shared.layout,
-        None,
+        Prune::daemon("pressroom:room"),
         need,
         budget,
-        true,
-        false,
-        true,
-        "pressroom:room",
         &|r| match r.str("op") {
             Some("prune-begin") => prune_begin(shared, r),
             _ => release(shared, r),
@@ -1826,38 +1822,26 @@ impl Shared {
                 mode: "in-use".into(),
                 paths: vec![slot.to_string_lossy().to_string()],
                 created: at,
-                expires: at + 3600,
+                expires: at + JOB_LEASE_SECS,
                 pid: Some(std::process::id()),
             })
             .ok()?;
         Some((slot.to_path_buf(), id))
     }
 
-    /// A rule 42 pass may still be using the slot when its job ends. Keep the
-    /// reservation while it finishes. Never scan on an expired or disputed lease.
+    /// Recheck at scan time, even if the ticket was ready when selected.
     fn reserved_trim(&self, slot: &Path, id: &str) -> Result<Value, String> {
-        loop {
-            let state = self.lock();
-            let at = now();
-            let (leases, unreadable) = self.store.all();
-            if let Some(file) = unreadable.first() {
-                return Err(format!("lease file {file} cannot be read"));
-            }
-            let mut covering = leases
-                .iter()
-                .filter(|l| l.covers(slot) && l.live(at, &lease::pid_alive));
-            if !covering.clone().any(|l| l.id == id) {
-                return Err("trim reservation ended".into());
-            }
-            if let Some(other) = covering.find(|l| l.id != id) {
-                if other.kind != "prune" {
-                    return Err(format!("held by {} ({})", other.holder, other.kind));
-                }
-                let _ = self.changed.wait_timeout(state, TICK);
-                continue;
-            }
-            return Ok(obj(vec![("ok", Value::Bool(true)), ("id", s(id))]));
+        let _state = self.lock();
+        let (leases, unreadable) = self.store.all();
+        if let Some(file) = unreadable.first() {
+            return Err(format!("lease file {file} cannot be read"));
         }
+        let at = now();
+        let mut covering = leases.iter().filter(|l| l.covers(slot) && l.live(at, &lease::pid_alive));
+        if !covering.next().is_some_and(|l| l.id == id) || covering.next().is_some() {
+            return Err("trim reservation ended or disputed".into());
+        }
+        Ok(obj(vec![("ok", Value::Bool(true)), ("id", s(id))]))
     }
 
     /// Rule 41: one lane pass, with each released slot held until its own turn.
@@ -1866,13 +1850,32 @@ impl Shared {
         {
             let mut state = self.lock();
             if let Some(pending) = state.trimming.get_mut(&lane) {
-                pending.push_back((slot, id));
+                pending.push((slot, id));
+                self.changed.notify_all();
                 return;
             }
-            state.trimming.insert(lane.clone(), VecDeque::from([(slot, id)]));
+            state.trimming.insert(lane.clone(), vec![(slot, id)]);
         }
         let shared = self.clone();
         std::thread::spawn(move || {
+            // A failed worker must not strand renewals or future releases.
+            struct Pass<'a> {
+                shared: &'a Shared,
+                lane: &'a Path,
+                active: bool,
+            }
+            impl Drop for Pass<'_> {
+                fn drop(&mut self) {
+                    if self.active {
+                        let mut state = self.shared.lock();
+                        for (_, id) in state.trimming.remove(self.lane).unwrap_or_default() {
+                            self.shared.store.remove(&id);
+                        }
+                        self.shared.changed.notify_all();
+                    }
+                }
+            }
+            let mut pass = Pass { shared: &shared, lane: &lane, active: true };
             let started = Instant::now();
             let name = format!(
                 "{}/{}",
@@ -1885,32 +1888,37 @@ impl Shared {
             loop {
                 let (slot, reserved) = {
                     let mut state = shared.lock();
-                    if let Some((slot, id)) = state.trimming.get_mut(&lane).unwrap().pop_front() {
-                        rest.retain(|s| *s != slot);
-                        (slot, Some(id))
+                    let pending = &state.trimming[&lane];
+                    rest.retain(|s| !pending.iter().any(|(p, _)| p == s));
+                    // An earlier inside pass keeps its protection until it ends.
+                    // Take other slots meanwhile, in order of release.
+                    let live = shared.store.live(now());
+                    if let Some((slot, id)) = pending.iter().find(|(p, id)| {
+                        !live.iter().any(|l| l.kind == "prune" && l.id != *id && l.covers(p))
+                    }) {
+                        (slot.clone(), Some(id.clone()))
                     } else if !rest.is_empty() {
                         let free = rest.iter().position(|s| {
                             !state.running.iter().any(|j| j.lane.as_ref() == Some(s))
                         });
                         (rest.remove(free.unwrap_or(0)), None)
+                    } else if !pending.is_empty() {
+                        let _ = shared.changed.wait_timeout(state, TICK);
+                        continue;
                     } else {
                         // No release can join between the empty check and retirement.
                         state.trimming.remove(&lane);
+                        pass.active = false;
                         break;
                     }
                 };
                 freed += crate::client::prune_with(
                     &shared.layout,
-                    Some(&name),
+                    Prune { only: Some(&name), ..Prune::daemon("pressroom:trim") },
                     Some(&slot),
                     &[],
                     budget,
-                    true,
                     false,
-                    true,
-                    false,
-                    true,
-                    "pressroom:trim",
                     &|request| match (request.str("op"), &reserved) {
                         (Some("prune-begin"), Some(id)) => shared.reserved_trim(&slot, id),
                         (Some("prune-begin"), None) => prune_begin(&shared, request),
@@ -1919,7 +1927,10 @@ impl Shared {
                 );
                 // Also release a reservation if its slot vanished before the scan.
                 if let Some(id) = reserved {
-                    let _ = release(&shared, &obj(vec![("id", s(id))]));
+                    let mut state = shared.lock();
+                    state.trimming.get_mut(&lane).unwrap().retain(|(_, ticket)| ticket != &id);
+                    shared.store.remove(&id);
+                    shared.changed.notify_all();
                 }
             }
             shared.event(vec![

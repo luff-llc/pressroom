@@ -394,13 +394,10 @@ fn main() {
             }
             client::prune(
                 &layout,
-                only.as_deref(),
+                client::Prune { only: only.as_deref(), apply, as_json, holder: &holder, inside: false },
                 &origins,
                 budget,
                 need,
-                apply,
-                as_json,
-                &holder,
             )
         }
         "delete-end" => match rest.first() {

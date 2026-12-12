@@ -548,17 +548,31 @@ fn slot_name(slot: &Path) -> String {
     parts.into_iter().rev().collect::<Vec<_>>().join("/")
 }
 
+/// The daemon alone can trim around a running job (rule 42).
+#[derive(Clone, Copy)]
+pub struct Prune<'a> {
+    pub only: Option<&'a str>,
+    pub apply: bool,
+    pub as_json: bool,
+    pub holder: &'a str,
+    pub inside: bool,
+}
+
+impl<'a> Prune<'a> {
+    pub fn daemon(holder: &'a str) -> Self {
+        Self { only: None, apply: true, as_json: false, holder, inside: true }
+    }
+}
+
 /// `pressroom prune`: rules 33 and 34. A dry run unless `apply`.
 pub fn prune(
     layout: &Layout,
-    only: Option<&str>,
+    options: Prune<'_>,
     given_up: &[PathBuf],
     budget_gb: Option<f64>,
     need_gb: Option<f64>,
-    apply: bool,
-    as_json: bool,
-    holder: &str,
 ) -> i32 {
+    let Prune { only, apply, as_json, .. } = options;
     let config = match machine::load_config(layout, 0) {
         Ok(config) => config,
         Err(why) => {
@@ -583,7 +597,7 @@ pub fn prune(
                     }
                 }
             } else {
-                prune_for_need(layout, only, need, budget, apply, as_json, false, holder, &ask_daemon)
+                prune_for_need(layout, options, need, budget, &ask_daemon)
             };
             if as_json {
                 println!("{}", json::write(&obj(vec![("needBytes", n64(need)), ("freedBytes", n64(freed)), ("applied", Value::Bool(apply))])));
@@ -593,7 +607,7 @@ pub fn prune(
             }
         }
         None => {
-            prune_with(layout, only, None, given_up, budget, apply, as_json, false, false, false, holder, &ask_daemon);
+            prune_with(layout, options, None, given_up, budget, false, &ask_daemon);
         }
     }
     0
@@ -607,24 +621,19 @@ const NEED_STEPS_GB: [u64; 4] = [10, 5, 2, 0];
 /// the configured budget first, then lower budgets in turn. Leased and running slots are
 /// never touched (each slot is held while it is pruned). A dry run reports the first step
 /// that would free enough, or the last. Returns the bytes freed (or that would be).
-#[allow(clippy::too_many_arguments)]
 pub fn prune_for_need(
     layout: &Layout,
-    only: Option<&str>,
+    options: Prune<'_>,
     need: u64,
     configured: Option<u64>,
-    apply: bool,
-    as_json: bool,
-    inside: bool,
-    holder: &str,
     ask_daemon: &dyn Fn(&Value) -> Result<Value, String>,
 ) -> u64 {
     let steps = std::iter::once(configured).chain(NEED_STEPS_GB.iter().map(|gb| Some(gb * GB)));
     let mut freed = 0;
     for budget in steps {
-        let this = prune_with(layout, only, None, &[], budget, apply, as_json, true, true, inside, holder, ask_daemon);
+        let this = prune_with(layout, options, None, &[], budget, true, ask_daemon);
         // Applied, the steps add up; dry, each is measured from the same lanes.
-        freed = if apply { freed + this } else { freed.max(this) };
+        freed = if options.apply { freed + this } else { freed.max(this) };
         if freed >= need {
             break;
         }
@@ -634,24 +643,19 @@ pub fn prune_for_need(
 
 /// Prune lane slots (rules 33 and 34), asking for each slot's `prune` lease through
 /// `ask_daemon`: over the socket from the command line, directly inside the daemon.
-/// Returns the bytes freed (or that would be). `quiet` prints nothing; `short` takes older
-/// builds whatever the budget (rule 40); `inside` also trims slots jobs hold, sparing the
-/// builds of the work tree each job builds from (rule 42).
-#[allow(clippy::too_many_arguments)]
+/// For a shortfall, consider older builds regardless of budget (rule 40).
+/// On release, inspect just the selected slot but count the whole lane (rule 41).
 pub fn prune_with(
     layout: &Layout,
-    only: Option<&str>,
+    options: Prune<'_>,
     slot: Option<&Path>,
     given_up: &[PathBuf],
     budget: Option<u64>,
-    apply: bool,
-    as_json: bool,
-    quiet: bool,
     short: bool,
-    inside: bool,
-    holder: &str,
     ask_daemon: &dyn Fn(&Value) -> Result<Value, String>,
 ) -> u64 {
+    let Prune { only, apply, as_json, holder, inside } = options;
+    let quiet = short || inside;
     let store = Store::new(layout.leases());
     let live = store.live(now());
     let mut rows = Vec::new();
@@ -763,7 +767,9 @@ pub fn prune_with(
                         }
                     }
                 }
-                if whole && failed.is_none() && !picks.is_empty() {
+                if !held() {
+                    failed = Some("prune lease ended".into());
+                } else if whole && failed.is_none() && !picks.is_empty() {
                     // Its records went with it; an empty slot folder and lane go too.
                     let _ = std::fs::remove_dir(path);
                     let _ = std::fs::remove_dir(&folder.path);
@@ -783,6 +789,9 @@ pub fn prune_with(
             }
             freed_all += freed;
             after.insert(path.clone(), all[0].bytes.saturating_sub(freed));
+            if quiet {
+                continue;
+            }
             // By reason and origin, largest first.
             let mut groups: Vec<(&'static str, String, u64, usize)> = Vec::new();
             for pick in &picks {
@@ -843,7 +852,7 @@ pub fn prune_with(
                         ),
                     ),
                 ]));
-            } else if !quiet {
+            } else {
                 let held = held_by
                     .as_ref()
                     .filter(|_| !apply)

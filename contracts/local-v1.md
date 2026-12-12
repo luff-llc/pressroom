@@ -368,7 +368,8 @@ that copies another).
     goes, so no one is given it untrimmed. Releases in one lane share one pass. Between
     slots it takes newly released slots first (rule 33), then other free slots, then
     slots jobs hold (rule 42). If a rule 42 trim is already under way, it finishes
-    before the full trim of that slot begins. Each slot is released as soon as its
+    before the full trim of that slot begins. Other ready slots proceed meanwhile.
+    Queued and active reservations renew like jobs. Each slot is released as soon as its
     trim ends. Scans run outside the admission lock. Each pass records
     `lane_trimmed` with `lane`, `freedBytes` and `secs`. A job is
     given the lowest-numbered slot of its lane that exists and that no job holds and no
