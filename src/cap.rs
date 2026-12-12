@@ -96,9 +96,9 @@ struct Seen {
 }
 
 /// Adds up the processor time of a job's processes over its life, including processes
-/// that have ended. A process that ends and whose parent is still watched will be counted
-/// in that parent's children's time once the parent has waited for it; one whose parent
-/// is not watched keeps what was last seen of it.
+/// that have ended. When a process and its parent both exit between samples, a surviving
+/// ancestor can report both in its waited-for time. Keep the last reading separately only
+/// for processes whose whole watched line has gone.
 #[derive(Debug, Default)]
 pub struct Ledger {
     seen: HashMap<i32, Seen>,
@@ -110,22 +110,7 @@ impl Ledger {
     /// Take one reading of every live process of the job. Returns the processor seconds
     /// the job has used since it began; never less than the last reading gave.
     pub fn update(&mut self, live: &[Sample]) -> f64 {
-        let now: HashMap<i32, &Sample> = live.iter().map(|s| (s.pid, s)).collect();
-        for (pid, seen) in &self.seen {
-            let same = now.get(pid).is_some_and(|s| s.start == seen.start);
-            if same {
-                continue;
-            }
-            let parent_watched = now.get(&seen.ppid).is_some_and(|p| {
-                self.seen
-                    .get(&seen.ppid)
-                    .is_some_and(|q| q.start == p.start)
-            });
-            if !parent_watched {
-                self.banked += seen.total;
-            }
-        }
-        self.seen = live
+        let now: HashMap<_, _> = live
             .iter()
             .map(|s| {
                 (
@@ -138,6 +123,20 @@ impl Ledger {
                 )
             })
             .collect();
+        'previous: for (&pid, seen) in &self.seen {
+            // Walk the previous tree, checking each identity against the new sample.
+            // Bound the walk because the OS does not sample all processes at once.
+            let mut id = pid;
+            for _ in 0..self.seen.len() {
+                let Some(old) = self.seen.get(&id) else { break };
+                if now.get(&id).is_some_and(|s| s.start == old.start) {
+                    continue 'previous;
+                }
+                id = old.ppid;
+            }
+            self.banked += seen.total;
+        }
+        self.seen = now;
         let total = self.banked + live.iter().map(|s| s.own + s.children).sum::<f64>();
         self.cumulative = self.cumulative.max(total);
         self.cumulative
@@ -1121,6 +1120,15 @@ mod tests {
         assert_eq!(l.update(&[sample(10, 1, 1.5, 0.0)]), 3.0);
         // Now it has: its 2.5 is in the parent's children's time, counted once.
         assert_eq!(l.update(&[sample(10, 1, 1.5, 2.5)]), 4.0);
+
+        // The shell waits for a worker that has itself waited for a compiler.
+        // Both descendants disappear in the same tick.
+        let mut l = Ledger::default();
+        let shell = sample(10, 1, 1.0, 0.0);
+        let worker = sample(11, 10, 2.0, 0.0);
+        let compiler = sample(12, 11, 60.0, 0.0);
+        assert_eq!(l.update(&[shell, worker, compiler]), 63.0);
+        assert_eq!(l.update(&[sample(10, 1, 1.0, 62.0)]), 63.0);
     }
 
     #[test]
@@ -1136,10 +1144,11 @@ mod tests {
     #[test]
     fn a_reused_pid_is_a_new_process() {
         let mut l = Ledger::default();
-        l.update(&[sample(10, 1, 5.0, 0.0)]);
+        // No member of this old subtree can roll up into the replacement.
+        l.update(&[sample(10, 1, 5.0, 0.0), sample(11, 10, 2.0, 0.0)]);
         let mut again = sample(10, 1, 1.0, 0.0);
         again.start = 99;
-        assert_eq!(l.update(&[again]), 6.0);
+        assert_eq!(l.update(&[again]), 8.0);
     }
 
     #[test]
