@@ -36,10 +36,11 @@ const PERMISSIVE: &[&str] = &[
     "LLVM-exception",
 ];
 
+// Cargo runs tests from the package root. A shared build lane can reuse a test
+// executable compiled under another checkout, so never bake that path into it.
 fn git_ok(args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("git")
         .args(args)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .ok()?;
     if out.status.success() {
@@ -85,7 +86,6 @@ fn staged() -> Vec<Staged> {
     }
     let mut child = Command::new("git")
         .args(["cat-file", "--batch"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const GUARD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/apps/menubar/scripts/release-guard.sh");
-
 fn scratch(name: &str) -> PathBuf {
     let root = PathBuf::from(format!("/tmp/release-guard-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -72,7 +70,7 @@ esac"#,
 fn release(kit: &Kit, version: &str, wait: bool) -> Child {
     let pause = if wait { r#"while [ ! -e "$STATE/go" ]; do sleep 0.05; done"# } else { "" };
     let body = format!(
-        r#"set -eu; . "{GUARD}"; release_start "$1" "$2"; touch "$STATE/started-$$"
+        r#"set -eu; . ./apps/menubar/scripts/release-guard.sh; release_start "$1" "$2"; touch "$STATE/started-$$"
 {pause}
 release_publish "$2" "$STATE/zip""#
     );

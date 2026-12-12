@@ -92,13 +92,15 @@ pub struct Sample {
 struct Seen {
     start: u64,
     ppid: i32,
-    total: f64,
+    own: f64,
+    // The larger of waited-for CPU and the child CPU already observed.
+    children: f64,
 }
 
-/// Adds up the processor time of a job's processes over its life, including processes
-/// that have ended. A process that ends and whose parent is still watched will be counted
-/// in that parent's children's time once the parent has waited for it; one whose parent
-/// is not watched keeps what was last seen of it.
+/// Adds up processor time over the life of a job. A worker and its children can all
+/// disappear between readings. Their time remains charged to the nearest surviving
+/// ancestor until its waited-for counter covers it. With no such ancestor it stays
+/// in the job's total separately.
 #[derive(Debug, Default)]
 pub struct Ledger {
     seen: HashMap<i32, Seen>,
@@ -107,38 +109,73 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Take one reading of every live process of the job. Returns the processor seconds
-    /// the job has used since it began; never less than the last reading gave.
-    pub fn update(&mut self, live: &[Sample]) -> f64 {
-        let now: HashMap<i32, &Sample> = live.iter().map(|s| (s.pid, s)).collect();
-        for (pid, seen) in &self.seen {
-            let same = now.get(pid).is_some_and(|s| s.start == seen.start);
-            if same {
-                continue;
+    /// The processor seconds used since the job began, never less than the last reading.
+    fn update(&mut self, live: &[Sample], retry_start: impl Fn(i32) -> Option<u64>) -> f64 {
+        let mut now = HashMap::with_capacity(live.len());
+        let mut owner = HashMap::new();
+        for s in live {
+            let mut children = 0.0;
+            if let Some(old) = self.seen.get(&s.pid).filter(|p| p.start == s.start) {
+                owner.insert(s.pid, Some(s.pid));
+                children = old.children;
             }
-            let parent_watched = now.get(&seen.ppid).is_some_and(|p| {
-                self.seen
-                    .get(&seen.ppid)
-                    .is_some_and(|q| q.start == p.start)
-            });
-            if !parent_watched {
-                self.banked += seen.total;
+            now.insert(
+                s.pid,
+                Seen {
+                    start: s.start,
+                    ppid: s.ppid,
+                    own: s.own,
+                    children,
+                },
+            );
+        }
+
+        // A failed reading need not mean an exit. Keep the last CPU reading
+        // only if a retry confirms the same PID and start time. Signal targets stay unchanged.
+        for (&pid, old) in &self.seen {
+            if now.len() < MAX_TRACKED
+                && !now.contains_key(&pid)
+                && retry_start(pid) == Some(old.start)
+            {
+                now.insert(pid, old.clone());
+                owner.insert(pid, Some(pid));
             }
         }
-        self.seen = live
-            .iter()
-            .map(|s| {
-                (
-                    s.pid,
-                    Seen {
-                        start: s.start,
-                        ppid: s.ppid,
-                        total: s.own + s.children,
-                    },
-                )
-            })
-            .collect();
-        let total = self.banked + live.iter().map(|s| s.own + s.children).sum::<f64>();
+        let mut path = Vec::new();
+        for (&pid, old) in &self.seen {
+            if owner.get(&pid) == Some(&Some(pid)) {
+                continue;
+            }
+            // Resolve each vanished process once. A temporary None also stops a
+            // cycle in a process list sampled while parents were changing.
+            let mut id = pid;
+            let ancestor = loop {
+                if let Some(&known) = owner.get(&id) {
+                    break known;
+                }
+                let Some(process) = self.seen.get(&id) else {
+                    break None;
+                };
+                owner.insert(id, None);
+                path.push(id);
+                id = process.ppid;
+            };
+            for id in path.drain(..) {
+                owner.insert(id, ancestor);
+            }
+            let used = old.own + old.children;
+            if let Some(parent) = ancestor {
+                now.get_mut(&parent).unwrap().children += used;
+            } else {
+                self.banked += used;
+            }
+        }
+        for s in live {
+            let current = now.get_mut(&s.pid).unwrap();
+            current.children = current.children.max(s.children);
+        }
+        let total = self.banked + now.values().map(|p| p.own + p.children).sum::<f64>();
+        self.seen = now;
         self.cumulative = self.cumulative.max(total);
         self.cumulative
     }
@@ -213,8 +250,12 @@ impl Tracker {
         let not_ours = sys::own_group();
         let mut groups: HashSet<i32> = HashSet::from([self.pgid]);
         let mut listed: HashSet<i32> = HashSet::new();
-        let mut todo: Vec<i32> = vec![self.root];
-        todo.extend(self.known.keys().copied());
+        let mut todo = Vec::new();
+        // Read known processes before newly discovered ones at the tracking
+        // limit. Read older processes first so a parent is normally sampled
+        // before a child it might reap in the same tick.
+        let mut prior: Vec<_> = self.known.iter().collect();
+        prior.sort_unstable_by_key(|(_, start)| std::cmp::Reverse(**start));
         let list_known = (self.looks - 1).checked_rem(GROUP_EVERY) == Some(0);
         let mut all: HashMap<i32, Sample> = HashMap::new();
         let mut looked: HashSet<i32> = HashSet::new();
@@ -229,6 +270,10 @@ impl Tracker {
             if !fresh.is_empty() {
                 listed.extend(fresh.iter().copied());
                 todo.extend(sys::members(&fresh));
+            }
+            if looked.is_empty() {
+                todo.extend(prior.drain(..).map(|(&pid, _)| pid));
+                todo.push(self.root);
             }
             while let Some(pid) = todo.pop() {
                 if looked.len() >= MAX_TRACKED {
@@ -471,7 +516,9 @@ impl Watch {
     /// Read the job's processes. Returns the processor seconds used since the last look.
     fn look(&mut self) -> f64 {
         let samples = self.tracker.samples();
-        let cpu = self.ledger.update(&samples);
+        let cpu = self
+            .ledger
+            .update(&samples, |pid| sys::sample(pid).map(|s| s.start));
         let used = (cpu - self.last_cpu).max(0.0);
         self.last_cpu = cpu;
         self.memory = Some(samples.iter().map(|s| s.memory).sum());
@@ -492,7 +539,10 @@ impl Watch {
 
     pub fn has_processes(&mut self) -> bool {
         self.look();
-        self.tracker.groups().iter().any(|&g| g > 1 && g != sys::own_group() && sys::kill(-g, 0))
+        self.tracker
+            .groups()
+            .iter()
+            .any(|&g| g > 1 && g != sys::own_group() && sys::kill(-g, 0))
             || !self.pids.is_empty()
     }
 
@@ -1111,35 +1161,57 @@ mod tests {
 
     #[test]
     fn the_ledger_counts_children_once() {
-        let mut l = Ledger::default();
-        // The job (10) runs a child (11).
+        let mut ledger = Ledger::default();
+        let pair = [sample(10, 1, 1.0, 0.0), sample(11, 10, 2.0, 0.0)];
+        assert_eq!(ledger.update(&pair, |_| None), 3.0);
+        // A missed reading for a live child is not an exit.
         assert_eq!(
-            l.update(&[sample(10, 1, 1.0, 0.0), sample(11, 10, 2.0, 0.0)]),
+            ledger.update(&pair[..1], |pid| (pid == 11).then_some(11)),
             3.0
         );
-        // The child ends after using 2.5; its parent has not waited for it yet.
-        assert_eq!(l.update(&[sample(10, 1, 1.5, 0.0)]), 3.0);
-        // Now it has: its 2.5 is in the parent's children's time, counted once.
-        assert_eq!(l.update(&[sample(10, 1, 1.5, 2.5)]), 4.0);
+        assert_eq!(ledger.update(&pair, |_| None), 3.0);
+        // A new holder of the missing PID is not the old child. The parent's
+        // next half second counts before it waits.
+        assert_eq!(ledger.update(&[sample(10, 1, 1.5, 0.0)], |_| Some(99)), 3.5);
+        assert_eq!(ledger.update(&[sample(10, 1, 1.5, 2.5)], |_| None), 4.0);
+
+        // The worker and compiler both disappear. The shell may have waited
+        // for both, or only for the worker. Neither case erases the next 30 s.
+        for waited in [62.0, 2.0] {
+            let mut ledger = Ledger::default();
+            let shell = |own| sample(10, 1, own, waited);
+            let tree = [
+                sample(10, 1, 1.0, 0.0),
+                sample(11, 10, 2.0, 0.0),
+                sample(12, 11, 60.0, 0.0),
+            ];
+            assert_eq!(ledger.update(&tree, |_| None), 63.0);
+            assert_eq!(ledger.update(&[shell(1.0)], |_| None), 63.0);
+            assert_eq!(ledger.update(&[shell(31.0)], |_| None), 93.0);
+            assert_eq!(ledger.update(&[sample(20, 1, 1.0, 0.0)], |_| None), 94.0);
+        }
     }
 
     #[test]
     fn the_ledger_keeps_what_an_orphan_used() {
         let mut l = Ledger::default();
-        l.update(&[sample(10, 1, 1.0, 0.0), sample(11, 10, 2.0, 0.0)]);
+        let pair = [sample(10, 1, 1.0, 0.0), sample(11, 10, 2.0, 0.0)];
+        l.update(&pair, |_| None);
         // The parent ends; the child is adopted by init and goes on.
-        assert_eq!(l.update(&[sample(11, 1, 3.0, 0.0)]), 4.0);
+        assert_eq!(l.update(&[sample(11, 1, 3.0, 0.0)], |_| None), 4.0);
         // Then it ends too: what was seen of both is kept.
-        assert_eq!(l.update(&[]), 4.0);
+        assert_eq!(l.update(&[], |_| None), 4.0);
     }
 
     #[test]
     fn a_reused_pid_is_a_new_process() {
         let mut l = Ledger::default();
-        l.update(&[sample(10, 1, 5.0, 0.0)]);
+        // An inconsistent parent cycle must terminate and count both old processes.
+        let pair = [sample(10, 11, 5.0, 0.0), sample(11, 10, 2.0, 0.0)];
+        l.update(&pair, |_| None);
         let mut again = sample(10, 1, 1.0, 0.0);
         again.start = 99;
-        assert_eq!(l.update(&[again]), 6.0);
+        assert_eq!(l.update(&[again], |_| None), 8.0);
     }
 
     #[test]
