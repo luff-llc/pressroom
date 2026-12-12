@@ -118,6 +118,14 @@ public enum Claims {
         return age > freshClaimWindow ? "\(path) was made \(formatDuration(age)) ago" : nil
     }
 
+    /// The folder a path names, links resolved. A worktree claim records it, so the claim can be
+    /// finished through any link to it, or none, and git removes the worktree where it really is.
+    static func real(_ path: String) -> String {
+        guard let resolved = realpath(path, nil) else { return path }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
     /// Replace a lease only once the new lease is safely in place.
     static func claim(_ paths: [String], kind: ClaimKind, holder: String, ttl: TimeInterval,
                       store: ClaimStore) throws -> [ClaimStore.Receipt] {
@@ -160,7 +168,8 @@ public enum Claims {
             for path in paths {
                 let key = PressroomLeases.pathKey(path)
                 guard seen.insert(key).inserted else { continue }
-                let receipt = try store.add(path, kind: kind, holder: holders[key] ?? holder, ttl: ttl)
+                let receipt = try store.add(kind == .worktree ? real(path) : path, kind: kind,
+                                            holder: holders[key] ?? holder, ttl: ttl)
                 for old in current.leases where baseHolder(old.holder) == baseHolder(holder) && claimKind(of: old) != nil &&
                     PressroomLeases.pathKey(old.paths[0]) == key {
                     try store.release(old.id)
@@ -209,7 +218,10 @@ public enum Claims {
             // Innermost first, with current leases checked separately for each path.
             return mine.sorted { $0.paths[0].count > $1.paths[0].count }.compactMap { claim in
                 guard let kind = claimKind(of: claim) else { return nil }
-                let path = claim.paths[0]
+                // A worktree claimed through a link before claims recorded the real folder is judged,
+                // and removed, where it really is; the link that named it goes once it points nowhere.
+                let given = claim.paths[0]
+                let path = kind == .worktree ? real(given) : given
                 func result(_ outcome: String, _ detail: String) -> FinishResult {
                     FinishResult(path: path, kind: kind, outcome: outcome, detail: detail)
                 }
@@ -311,7 +323,13 @@ public enum Claims {
                 }
                 if let repo {
                     let removed = Rules.removeWorktree(path, repo: repo)
-                    if removed.ok { endSame() }
+                    if removed.ok {
+                        endSame()
+                        // The link it was claimed or finished through, if one, now points nowhere.
+                        var named = [given]
+                        if case .paths(let paths) = selection { named += paths }
+                        named.forEach(dropDanglingLink)
+                    }
                     return removed.ok ? result("removed", "git worktree remove; " + removed.detail)
                         : restore(removed.detail.hasPrefix("kept") ? "kept" : "failed", removed.detail)
                 }
@@ -323,6 +341,12 @@ public enum Claims {
                     return restore("failed", error.localizedDescription)
                 }
             }
+        }
+        /// Only the link itself, and only once what it pointed to is gone: never a folder, never a target.
+        func dropDanglingLink(_ link: String) {
+            guard let type = try? FileManager.default.attributesOfItem(atPath: link)[.type] as? FileAttributeType,
+                  type == .typeSymbolicLink, !FileManager.default.fileExists(atPath: link) else { return }
+            unlink(link)
         }
         let results = apply ? try store.withLock(finishClaims) : finishClaims()
         let removed = results.filter { $0.outcome == "removed" }.map(\.path)
