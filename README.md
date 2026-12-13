@@ -102,8 +102,8 @@ says `--device`; one runs at a time. Rules 23 to 28 of the contract.
 A job that waits on something that is not this machine gives its threads back. Quiet for a
 minute (under half a thread, nothing started inside it through `pressroom run`), it is
 charged only what it uses, and other work starts in its place; `status` says so. Its next
-`pressroom run` takes them back once they are free, ahead of work that came later. A
-session that knows it waits says so now:
+`pressroom run` takes them back once they are free, waiting behind no one and holding up
+no one. A session that knows it waits says so now:
 
 ```sh
 press idle --for review          # or: pressroom idle --for instructions

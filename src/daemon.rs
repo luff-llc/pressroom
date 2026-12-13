@@ -35,6 +35,9 @@ const MAX_SAID_SECS: u64 = 7 * 24 * 3600;
 /// How long a stopped daemon's line is kept for its waiters to rejoin in their places
 /// (rule 22): a waiting `run` looks for a new daemon for two minutes.
 const CARRY_SECS: u64 = 180;
+/// `run` measures every two seconds; longer than this without one, a quiet spell starts over
+/// (rule 46).
+const MEASURE_GAP_SECS: u64 = 10;
 
 struct Job {
     id: String,
@@ -71,6 +74,8 @@ struct Job {
     pids: Vec<i32>,
     /// Whether it holds its grant or gave its threads back while it waits (rule 46).
     hands: admit::Hands,
+    /// When its `run` last measured it (rule 46 counts quiet only between measurements).
+    measured_at: u64,
 }
 
 impl Job {
@@ -1092,11 +1097,14 @@ fn run(
             .waiting
             .iter()
             .filter(|w| {
+                // Inside a running job, it holds up no one (rule 26); taking threads back
+                // for a job that gave them back, it waits behind no one and holds up no one
+                // either (rule 46).
                 let inside = w
                     .within
                     .as_ref()
                     .and_then(|id| top_of(&state.running, id))
-                    .is_some_and(|top| !top.hands.released());
+                    .is_some();
                 w.request.seq == seq
                     || !(inside
                         || admit::waits_for_device(&limits, in_use, &w.request)
@@ -1118,11 +1126,14 @@ fn run(
             .and_then(|id| top_of(&state.running, id))
             .filter(|top| top.hands.released())
             .map(|top| {
-                let (threads, memory) = top.charge();
+                // What it will be charged holding its grant (rule 24), less what it is
+                // charged now: so taking back never charges more than admission checked.
+                let (now_threads, now_memory) = top.charge();
+                let (held_threads, held_memory) = admit::charge(top.threads, top.memory, top.used);
                 (
                     top.id.clone(),
-                    top.threads.saturating_sub(threads),
-                    top.memory.saturating_sub(memory),
+                    held_threads.saturating_sub(now_threads),
+                    held_memory.saturating_sub(now_memory),
                 )
             });
         let mut me = Request {
@@ -1179,21 +1190,32 @@ fn run(
                     ),
                 };
                 let decided = if need == 0 {
-                    // No threads to take back: only its memory, and a device slot it asks
-                    // for, must fit.
-                    let offer = admit::budget(&limits, &state.measured, state.said(now())).memory;
-                    if me.device && limits.device_slots == 0 {
+                    // No threads to take back: the person's word, its memory and a device
+                    // slot it asks for are all that must fit.
+                    let said = state.said(now());
+                    let offer = admit::budget(&limits, &state.measured, said).memory;
+                    if me.memory > offer {
+                        Decision::Refuse {
+                            reason: format!(
+                                "needs {} of memory; this machine offers {}",
+                                admit::bytes(me.memory),
+                                admit::bytes(offer)
+                            ),
+                        }
+                    } else if me.device && limits.device_slots == 0 {
                         Decision::Refuse {
                             reason: "this machine runs no emulators or simulators (device_slots = 0)"
                                 .into(),
+                        }
+                    } else if said == Said::Hold {
+                        Decision::Wait {
+                            reason: "its person has asked for the whole machine".into(),
                         }
                     } else if admit::waits_for_device(&limits, in_use, &me) {
                         Decision::Wait {
                             reason: "the machine's device slot is taken; one emulator or simulator at a time".into(),
                         }
-                    } else if in_use.memory.saturating_add(me.memory) <= offer {
-                        Decision::Admit { threads: 0 }
-                    } else {
+                    } else if me.memory > 0 && in_use.memory.saturating_add(me.memory) > offer {
                         Decision::Wait {
                             reason: format!(
                                 "{} of {} offered memory in use; this needs {}",
@@ -1202,6 +1224,8 @@ fn run(
                                 admit::bytes(me.memory)
                             ),
                         }
+                    } else {
+                        Decision::Admit { threads: 0 }
                     }
                 } else {
                     let mut ask = me.clone();
@@ -1453,11 +1477,24 @@ fn run(
                 }
                 Some("use") => {
                     let mut state = shared.lock();
+                    let at = now();
                     let measured = state
                         .running
                         .iter_mut()
                         .find(|j| j.id == job_id)
-                        .is_some_and(|job| took_use(job, &line));
+                        .is_some_and(|job| {
+                            let measured = took_use(job, &line);
+                            if measured {
+                                // A gap with no measurement is not quiet: start counting again.
+                                if at.saturating_sub(job.measured_at) > MEASURE_GAP_SECS
+                                    && matches!(job.hands, admit::Hands::Quiet { .. })
+                                {
+                                    job.hands = admit::Hands::Holding;
+                                }
+                                job.measured_at = at;
+                            }
+                            measured
+                        });
                     // Only a measurement just taken moves rule 46 (one that ended is not news).
                     let outer = top_of(&state.running, &job_id)
                         .filter(|_| measured)
@@ -1730,6 +1767,7 @@ fn start(
         groups: Vec::new(),
         pids: Vec::new(),
         hands: admit::Hands::Holding,
+        measured_at: 0,
     });
     Ok((job_id, threads, lane_path, lease_ids, within))
 }

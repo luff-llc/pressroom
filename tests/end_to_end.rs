@@ -2748,9 +2748,10 @@ fn a_run_inside_a_working_released_session_is_not_counted_twice() {
     let m = Machine::start("idle-twice", ONE_THREAD);
     let session = format!(
         "{BIN} idle --for review; ({spin}) & \
-         while ! {BIN} status --json | grep -q '\"chargedThreads\":1,\"released\":{{'; do sleep 0.2; done; \
+         n=0; while ! {BIN} status --json | grep -q '\"chargedThreads\":1,\"released\":{{'; do \
+           n=$((n+1)); [ $n -lt 50 ] || {{ echo never charged >&2; exit 9; }}; sleep 0.2; done; \
          {BIN} run --label inner -- echo inner ran; wait",
-        spin = spinner(2, 8)
+        spin = spinner(2, 12)
     );
     let out = m
         .command(&["run", "--label", "session", "--", "sh", "-c", &session])

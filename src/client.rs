@@ -1237,7 +1237,7 @@ pub fn status(layout: &Layout, as_json: bool) -> i32 {
         if let Some(Value::Obj(_)) = job.get("released") {
             let released = job.get("released").expect("matched");
             println!(
-                "      gave its threads back {} ago ({}); charged {} until it works again",
+                "      gave its threads back {} ago ({}); charged {} (what it uses) until a run inside it takes them back",
                 lease::span(released.u64("forSecs").unwrap_or(0)),
                 released.str("why").unwrap_or("waiting"),
                 job.u64("chargedThreads").unwrap_or(0),
