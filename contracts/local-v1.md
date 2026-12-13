@@ -434,12 +434,17 @@ holds of the machine is short.
     against the threads the machine keeps back, then against the offer. Its hold (rule
     23) stays at its grant. Working again does not by itself give the threads back to
     it. A gap of more than ten seconds between measurements starts the quiet minute over.
+    Counted as outside load, its work is judged as rule 2 judges any: by the processor
+    in use less what admitted work is charged, or by the load average where use cannot be
+    measured. So a grant its holder is not using hides as much of it, and runnable
+    threads beyond the processors count in full.
 
     A `run` inside it (rule 26) takes them back. That `run` does not start at once: it waits
     until what its job will be charged holding its grant (rule 24), less what it is charged
     now, fits, all of it (the hold is the whole grant), with what its job uses taken out of
-    the outside load (it is about to be charged instead); until the person's `hold` (rule
-    19) ends; and for the device slot when it asks for one its job does not hold. It waits
+    the outside load (it is about to be charged instead) when it was measured in the last
+    ten seconds; memory it does not add need not fit; until the person's `hold` (rule 19)
+    ends; and for the device slot when it asks for one its job does not hold. It waits
     behind no one, since its job held these before it gave them back, and holds up no one:
     work that fits starts past it. A request rule 4 refuses is refused. It says `<job> gave
     its threads back while it waited; taking them again: <why>`. Once it has started, its

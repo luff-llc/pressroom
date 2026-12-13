@@ -1134,7 +1134,10 @@ fn run(
                     top.id.clone(),
                     held_threads.saturating_sub(now_threads),
                     held_memory.saturating_sub(now_memory),
-                    top.used.map_or(0.0, |u| u.0),
+                    // Only a measurement still current says what it uses now.
+                    top.used
+                        .filter(|_| now().saturating_sub(top.measured_at) <= MEASURE_GAP_SECS)
+                        .map_or(0.0, |u| u.0),
                 )
             });
         let mut me = Request {
@@ -1185,6 +1188,11 @@ fn run(
                 // giving them back never leaves anyone worse off than keeping them would.
                 // And all of them, or none: its job's hold is its whole grant.
                 let (top, need, _, top_uses) = reclaim.clone().expect("matched");
+                // Memory it does not add need not fit: what its job holds stays held either way.
+                let mut in_use = in_use;
+                if me.memory == 0 {
+                    in_use.memory = 0;
+                }
                 // What its job uses now is outside load while it is given back (rule 2);
                 // charged again, it is not outside load as well.
                 let mut measured = state.measured.clone();
