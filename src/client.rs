@@ -447,6 +447,26 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
     exit
 }
 
+/// Give a job's threads back while it waits (rule 47).
+pub fn idle(layout: &Layout, job: &str, why: &str) -> i32 {
+    let request = obj(vec![("op", s("idle")), ("job", s(job)), ("for", s(why))]);
+    match ask(layout, &request) {
+        Ok(reply) => {
+            eprintln!(
+                "pressroom: {} gave back {} threads ({}); it takes them again when it works",
+                reply.str("job").unwrap_or(job),
+                reply.u64("released").unwrap_or(0),
+                reply.str("why").unwrap_or(why)
+            );
+            0
+        }
+        Err(why) => {
+            eprintln!("pressroom: {why}");
+            UNAVAILABLE
+        }
+    }
+}
+
 pub fn stop(layout: &Layout, line: &str, commit: Option<&str>) -> i32 {
     let mut request = vec![("op", s("stop")), ("line", s(line))];
     if let Some(commit) = commit {
@@ -1214,6 +1234,15 @@ pub fn status(layout: &Layout, as_json: bool) -> i32 {
             job.str("holder").unwrap_or(""),
         );
         println!("      {}", job.str("label").unwrap_or(""));
+        if let Some(Value::Obj(_)) = job.get("released") {
+            let released = job.get("released").expect("matched");
+            println!(
+                "      gave its threads back {} ago ({}); charged {} until it works again",
+                lease::span(released.u64("forSecs").unwrap_or(0)),
+                released.str("why").unwrap_or("waiting"),
+                job.u64("chargedThreads").unwrap_or(0),
+            );
+        }
         if let Some(lane) = job.str("lane") {
             println!("      lane {lane}");
         }

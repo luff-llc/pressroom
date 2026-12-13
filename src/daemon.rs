@@ -69,15 +69,17 @@ struct Job {
     pgid: Option<i32>,
     groups: Vec<i32>,
     pids: Vec<i32>,
+    /// Whether it holds its grant or gave its threads back while it waits (rule 46).
+    hands: admit::Hands,
 }
 
 impl Job {
-    /// What it is charged for admission (rule 24).
+    /// What it is charged for admission (rules 24 and 46).
     fn charge(&self) -> (u32, u64) {
         if self.within.is_some() {
             return (0, 0);
         }
-        admit::charge(self.threads, self.memory, self.used)
+        admit::charge_hands(&self.hands, self.threads, self.memory, self.used)
     }
 }
 
@@ -342,6 +344,62 @@ impl Shared {
             }
         }
         Some(reason)
+    }
+
+    /// Look again at whether the top-level job `id` holds its grant (rule 46), and write
+    /// the change to `events.log`. True when it gave its threads back or took them again.
+    fn review_hands(&self, state: &mut State, id: &str, at: u64) -> bool {
+        let inner_working = state.running.iter().any(|j| j.within.as_deref() == Some(id));
+        let Some(job) = state.running.iter_mut().find(|j| j.id == id && j.within.is_none()) else {
+            return false;
+        };
+        let next = job.hands.next(job.used.map(|u| u.0), inner_working, at, quiet_secs());
+        let was = job.hands.released();
+        let now_released = next.released();
+        job.hands = next;
+        if was == now_released {
+            return false;
+        }
+        let (holder, threads) = (job.holder.clone(), job.threads);
+        match &job.hands {
+            admit::Hands::Released { why, .. } => {
+                let why = why.clone();
+                self.event(vec![
+                    ("event", s("released")),
+                    ("job", s(id)),
+                    ("holder", s(&holder)),
+                    ("threads", n(threads)),
+                    ("why", clip(&why, 200)),
+                ]);
+            }
+            _ => self.event(vec![
+                ("event", s("took_back")),
+                ("job", s(id)),
+                ("holder", s(&holder)),
+                ("threads", n(threads)),
+                ("why", s("it is working again")),
+            ]),
+        }
+        true
+    }
+
+    /// The job `id` holds its grant again (rule 46).
+    fn take_back(&self, state: &mut State, id: &str, why: &str) {
+        let Some(job) = state.running.iter_mut().find(|j| j.id == id) else {
+            return;
+        };
+        if !job.hands.released() {
+            return;
+        }
+        job.hands = admit::Hands::Holding;
+        let (holder, threads) = (job.holder.clone(), job.threads);
+        self.event(vec![
+            ("event", s("took_back")),
+            ("job", s(id)),
+            ("holder", s(&holder)),
+            ("threads", n(threads)),
+            ("why", s(why)),
+        ]);
     }
 
     fn event(&self, fields: Vec<(&str, Value)>) {
@@ -627,6 +685,10 @@ fn handle(shared: &Arc<Shared>, stream: UnixStream) -> Result<(), String> {
         }
         Some("prune-begin") => {
             let reply = prune_begin(shared, &request);
+            reply_to(&mut stream, reply)
+        }
+        Some("idle") => {
+            let reply = idle(shared, &request);
             reply_to(&mut stream, reply)
         }
         Some("person-says") => {
@@ -1028,6 +1090,7 @@ fn run(
             .collect();
         // Work inside a running job, and work that waits only for a device slot, holds up
         // no one behind it (rules 26 and 27).
+        // Work inside a job that gave its threads back waits in line for them (rule 46).
         let requests: Vec<Request> = state
             .waiting
             .iter()
@@ -1035,7 +1098,8 @@ fn run(
                 let inside = w
                     .within
                     .as_ref()
-                    .is_some_and(|id| state.running.iter().any(|j| &j.id == id));
+                    .and_then(|id| top_of(&state.running, id))
+                    .is_some_and(|top| !top.hands.released());
                 w.request.seq == seq
                     || !(inside
                         || admit::waits_for_device(&limits, in_use, &w.request)
@@ -1048,6 +1112,16 @@ fn run(
             .as_ref()
             .and_then(|id| state.running.iter().find(|j| &j.id == id))
             .map(|j| (j.id.clone(), j.threads, j.device));
+        // The outermost job it is part of, when that job gave its threads back while it
+        // waited (rule 46): this run waits in line for them as new work would.
+        let reclaim = within
+            .as_ref()
+            .and_then(|id| top_of(&state.running, id))
+            .filter(|top| top.hands.released())
+            .map(|top| {
+                let used = top.used.map_or(0, |u| u.1);
+                (top.id.clone(), top.threads, top.memory.saturating_sub(used))
+            });
         let mut me = Request {
             seq,
             class,
@@ -1058,6 +1132,18 @@ fn run(
         if let Some((_, _, true)) = outer {
             // It shares its outer job's device slot.
             me.device = false;
+        }
+        if let Some((_, top_threads, top_memory)) = &reclaim {
+            me = Request {
+                seq,
+                class,
+                threads: *top_threads,
+                memory: *top_memory,
+                device: false,
+            };
+            if let Some(w) = state.waiting.iter_mut().find(|w| w.request.seq == seq) {
+                w.request = me.clone();
+            }
         }
         // Work that waited ahead of this one before a restart and has not rejoined yet, while
         // its `run` lives and may still (rule 22).
@@ -1072,6 +1158,21 @@ fn run(
         };
         let ahead = ahead_of(&requests, seq) + rejoining;
         let mut decision = match &outer {
+            Some(_) if reclaim.is_some() => {
+                match admit::decide(&limits, &state.measured, state.said(now()), in_use, &me, ahead) {
+                    Decision::Wait { reason } => Decision::Wait {
+                        reason: format!(
+                            "{} gave its threads back while it waited; taking them again: {reason}",
+                            reclaim.as_ref().map_or("", |r| r.0.as_str())
+                        ),
+                    },
+                    // It is part of that job: it was admitted there once already.
+                    Decision::Refuse { reason } => Decision::Wait { reason },
+                    Decision::Admit { .. } => Decision::Admit {
+                        threads: threads.min(outer.as_ref().map_or(1, |o| o.1)).max(1),
+                    },
+                }
+            }
             Some((_, outer_threads, _)) => {
                 if admit::waits_for_device(&limits, in_use, &me) {
                     admit::decide(&limits, &state.measured, Said::Nothing, in_use, &me, 0)
@@ -1092,7 +1193,7 @@ fn run(
         };
         // Held back only for threads or memory: first in line (after any it may pass), not
         // waiting for a device slot, and not held by its person.
-        let mut held_back = outer.is_none()
+        let mut held_back = (outer.is_none() || reclaim.is_some())
             && ahead == 0
             && matches!(decision, Decision::Wait { .. })
             && !admit::waits_for_device(&limits, in_use, &me)
@@ -1146,6 +1247,9 @@ fn run(
             Decision::Admit { threads } => {
                 state.waiting.retain(|w| w.request.seq != seq);
                 shared.save_line(&state);
+                if let Some((top, _, _)) = &reclaim {
+                    shared.take_back(&mut state, top, "a run inside it needs them");
+                }
                 // Count the pass against each disk-held job this one went ahead of.
                 for w in state
                     .waiting
@@ -1304,6 +1408,12 @@ fn run(
                     if let Some(job) = state.running.iter_mut().find(|j| j.id == job_id) {
                         took_use(job, &line);
                     }
+                    let outer = top_of(&state.running, &job_id).map(|j| j.id.clone());
+                    let changed = outer.is_some_and(|id| shared.review_hands(&mut state, &id, now()));
+                    drop(state);
+                    if changed {
+                        shared.changed.notify_all();
+                    }
                 }
                 Some("event") => {
                     let event = line.str("event").unwrap_or("");
@@ -1391,6 +1501,19 @@ fn run(
 }
 
 type Started = (String, u32, Option<PathBuf>, Vec<String>, Option<String>);
+
+/// The outermost running job that `id` is part of (rule 26): `id` itself when it runs
+/// inside none.
+fn top_of<'a>(running: &'a [Job], id: &str) -> Option<&'a Job> {
+    let mut job = running.iter().find(|j| j.id == id)?;
+    for _ in 0..16 {
+        match &job.within {
+            Some(outer) => job = running.iter().find(|j| &j.id == outer)?,
+            None => return Some(job),
+        }
+    }
+    None
+}
 
 /// Take what `run` measured its job to use (rule 24). It is the client's word, as its
 /// holder is; anything of the wrong type is left as it was.
@@ -1548,6 +1671,7 @@ fn start(
         pgid: None,
         groups: Vec::new(),
         pids: Vec::new(),
+        hands: admit::Hands::Holding,
     });
     Ok((job_id, threads, lane_path, lease_ids, within))
 }
@@ -1955,6 +2079,57 @@ impl Shared {
 
 /// The person says "I need the whole machine" (`hold`), "take it all, I am away" (`give`),
 /// or "go back to what you measure" (`auto`). Rules 19 to 21.
+/// A job says it is waiting on something that is not this machine, and gives its threads
+/// back now rather than after a minute of quiet (rule 47). Only a job that has no `run`
+/// inside it working; a `run` inside one gives back the job it is part of.
+fn idle(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
+    let id = text(request, "job", "", 64)?;
+    let why = text(request, "for", "waiting", 120)?;
+    if id.is_empty() {
+        return Err("name the job: run this inside one (PRESSROOM_JOB)".into());
+    }
+    let at = now();
+    let mut state = shared.lock();
+    let Some(top) = top_of(&state.running, &id).map(|j| j.id.clone()) else {
+        return Err(format!("no running job {id}"));
+    };
+    let working: Vec<String> = state
+        .running
+        .iter()
+        .filter(|j| j.within.is_some() && top_of(&state.running, &j.id).is_some_and(|t| t.id == top))
+        .filter(|j| j.id != id)
+        .map(|j| format!("{} ({})", j.id, j.label))
+        .collect();
+    if !working.is_empty() {
+        return Err(format!("a run inside it is still working: {}", working.join(", ")));
+    }
+    let job = state.running.iter_mut().find(|j| j.id == top).expect("found above");
+    let threads = job.threads;
+    let holder = job.holder.clone();
+    let was = job.hands.released();
+    job.hands = admit::Hands::Released {
+        since: at,
+        why: why.clone(),
+    };
+    drop(state);
+    if !was {
+        shared.event(vec![
+            ("event", s("released")),
+            ("job", s(&top)),
+            ("holder", s(&holder)),
+            ("threads", n(threads)),
+            ("why", clip(&why, 200)),
+        ]);
+    }
+    shared.changed.notify_all();
+    Ok(obj(vec![
+        ("ok", Value::Bool(true)),
+        ("job", s(&top)),
+        ("released", n(threads)),
+        ("why", s(&why)),
+    ]))
+}
+
 fn person_says(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
     let holder = text(request, "holder", "unknown", 128)?;
     let said = match request.get("mode") {
@@ -2076,6 +2251,18 @@ fn status(shared: &Arc<Shared>) -> Value {
                 ("means", j.means.as_ref().map_or(Value::Null, s)),
                 ("device", Value::Bool(j.device)),
                 ("within", j.within.as_ref().map_or(Value::Null, s)),
+                ("chargedThreads", n(j.charge().0)),
+                (
+                    "released",
+                    match &j.hands {
+                        admit::Hands::Released { since, why } => obj(vec![
+                            ("since", n64(*since)),
+                            ("forSecs", n64(at.saturating_sub(*since))),
+                            ("why", s(why)),
+                        ]),
+                        _ => Value::Null,
+                    },
+                ),
                 ("line", j.revision.as_ref().map_or(Value::Null, |r| s(&r.line))),
                 ("commit", j.revision.as_ref().map_or(Value::Null, |r| s(&r.commit))),
             ])
@@ -2257,6 +2444,13 @@ fn report(shared: &Arc<Shared>, max_leases: usize) -> Value {
                 ("threads", n(j.threads)),
                 ("memoryBytes", n64(j.memory)),
                 ("forSecs", n64(at.saturating_sub(j.started))),
+                (
+                    "releasedSecs",
+                    match &j.hands {
+                        admit::Hands::Released { since, .. } => n64(at.saturating_sub(*since).max(1)),
+                        _ => n64(0),
+                    },
+                ),
             ])
         })
         .collect();
@@ -2397,6 +2591,21 @@ fn report_loop(shared: &Arc<Shared>, galley: &machine::Galley) {
         }
         std::thread::sleep(due - now);
     }
+}
+
+/// How long a job is quiet before it gives its threads back (rule 46).
+fn quiet_secs() -> u64 {
+    // Debug builds only, for tests: a shorter wait.
+    #[cfg(debug_assertions)]
+    {
+        if let Some(secs) = std::env::var("PRESSROOM_TEST_QUIET_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            return secs;
+        }
+    }
+    admit::QUIET_SECS
 }
 
 fn report_every() -> Duration {

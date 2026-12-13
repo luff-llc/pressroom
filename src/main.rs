@@ -50,6 +50,12 @@ pressroom: the gatekeeper for work on this machine
       Inside a running job (PRESSROOM_JOB is set) it is part of that job and does not wait.
 
   pressroom stop --line KEY [--commit SHA]   end jobs on a line, optionally at one commit
+  pressroom idle [--for WHAT] [--job ID]
+      Inside a job: give its threads back now while it waits on something that is not this
+      machine (review, instructions, a phone). It takes them back when it works again or a
+      run inside it starts; that run waits in line for them. Default job: PRESSROOM_JOB.
+      A job quiet for a minute (under half a thread, nothing inside it running) gives them
+      back on its own.
   pressroom status [--json]       what is running, what waits and why, what is leased
   pressroom version               this program's version (status --json gives the daemon's)
   pressroom service restart [--wait-minutes N]
@@ -279,6 +285,25 @@ fn main() {
                 run_line::validate_commit(commit).unwrap_or_else(|why| usage(why));
             }
             client::stop(&layout, &line, commit.as_deref())
+        }
+        "idle" => {
+            let (options, extra) = split(rest, &[], &["--for", "--job"]);
+            if !extra.is_empty() {
+                usage("idle takes [--for WHAT] [--job ID]");
+            }
+            let mut why = "waiting".to_string();
+            let mut job = std::env::var("PRESSROOM_JOB").unwrap_or_default();
+            for (name, value) in options {
+                match name.as_str() {
+                    "--for" => why = value,
+                    "--job" => job = value,
+                    _ => unreachable!(),
+                }
+            }
+            if job.is_empty() {
+                usage("idle runs inside a job (PRESSROOM_JOB), or names one with --job");
+            }
+            client::idle(&layout, &job, &why)
         }
         "status" => {
             let (options, _) = split(rest, &["--json"], &[]);

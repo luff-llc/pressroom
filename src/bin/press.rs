@@ -51,6 +51,7 @@ use Program::{Devdisk as D, Pressroom as P};
 const TABLE: &[Entry] = &[
     e("status", P, "status", "what runs, what waits and why, what is leased"),
     e("version", P, "version", "pressroom's version"),
+    e("idle", P, "idle", "give your job's threads back while you wait on review, instructions or a device"),
     e("lanes", P, "lanes", "build lanes, their sizes and budgets"),
     e("leases", P, "leases", "live leases"),
     e("may-delete", P, "may-delete", "may a cleanup tool remove this path?"),
