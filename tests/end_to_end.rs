@@ -2676,7 +2676,8 @@ fn a_session_waiting_on_review_gives_its_threads_back() {
 }
 
 /// Nobody has to say anything: a job quiet for its quiet time, with nothing inside it
-/// running, gives its threads back on its own, and takes them again when it works (rule 46).
+/// running, gives its threads back on its own; working again, it is charged what it uses
+/// (rule 46).
 #[test]
 fn a_quiet_job_gives_its_threads_back_on_its_own() {
     let m = quiet_machine("quiet");
@@ -2692,23 +2693,31 @@ fn a_quiet_job_gives_its_threads_back_on_its_own() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    m.wait_for("the quiet session released", |s| s.contains("\"released\":{"));
+    m.wait_for("the quiet session released", |s| {
+        session_field(s, "chargedThreads") == Some("0") && s.contains("\"released\":{")
+    });
     let check = m
         .command(&["run", "--label", "check", "--", "true"])
         .output()
         .unwrap();
     assert!(check.status.success(), "{}", text(&check.stderr));
     assert!(!text(&check.stderr).contains("waiting"), "{}", text(&check.stderr));
-    // Working again, it holds its grant again.
+    // Working again, still given back, it is charged what it uses: its one thread.
     fs::write(&go, "").unwrap();
-    m.wait_for("the session holding again", |s| {
-        s.contains("\"label\":\"session\"") && s.contains("\"released\":null")
+    m.wait_for("the working session charged", |s| {
+        session_field(s, "chargedThreads") == Some("1") && s.contains("\"released\":{")
     });
     let out = outer.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
-    let log = events(&m);
-    assert!(log.contains("\"why\":\"quiet for "), "{log}");
-    assert!(log.contains("\"why\":\"it is working again\""), "{log}");
+    assert!(events(&m).contains("\"why\":\"quiet for "), "{}", events(&m));
+}
+
+/// A field of the running job labelled `session` in a status line.
+fn session_field<'a>(status: &'a str, field: &str) -> Option<&'a str> {
+    let at = status.find("\"label\":\"session\"")?;
+    let rest = &status[at..];
+    let rest = &rest[rest.find(&format!("\"{field}\":"))? + field.len() + 3..];
+    Some(&rest[..rest.find([',', '}'])?])
 }
 
 /// `idle` gives back only a job with nothing inside it working, and only one that runs.
@@ -2730,4 +2739,27 @@ fn idle_is_refused_while_a_run_inside_works_or_for_no_job() {
         "{}",
         text(&out.stderr)
     );
+}
+
+/// A session that gave its thread back and works again is charged it; a run inside it then
+/// asks only for what it is not charged, here nothing, and starts at once (rule 46).
+#[test]
+fn a_run_inside_a_working_released_session_is_not_counted_twice() {
+    let m = Machine::start("idle-twice", ONE_THREAD);
+    let session = format!(
+        "{BIN} idle --for review; ({spin}) & \
+         while ! {BIN} status --json | grep -q '\"chargedThreads\":1,\"released\":{{'; do sleep 0.2; done; \
+         {BIN} run --label inner -- echo inner ran; wait",
+        spin = spinner(2, 8)
+    );
+    let out = m
+        .command(&["run", "--label", "session", "--", "sh", "-c", &session])
+        .env("PRESSROOM_HOME", &m.home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("inner ran"));
+    let err = text(&out.stderr);
+    assert!(!err.contains("taking them again"), "{err}");
+    assert!(events(&m).contains("a run inside it needs them"), "{}", events(&m));
 }

@@ -453,7 +453,7 @@ pub fn idle(layout: &Layout, job: &str, why: &str) -> i32 {
     match ask(layout, &request) {
         Ok(reply) => {
             eprintln!(
-                "pressroom: {} gave back {} threads ({}); it takes them again when it works",
+                "pressroom: {} gave back {} threads ({}); a run inside it waits to take them again",
                 reply.str("job").unwrap_or(job),
                 reply.u64("released").unwrap_or(0),
                 reply.str("why").unwrap_or(why)

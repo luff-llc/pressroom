@@ -52,10 +52,10 @@ pressroom: the gatekeeper for work on this machine
   pressroom stop --line KEY [--commit SHA]   end jobs on a line, optionally at one commit
   pressroom idle [--for WHAT] [--job ID]
       Inside a job: give its threads back now while it waits on something that is not this
-      machine (review, instructions, a phone). It takes them back when it works again or a
-      run inside it starts; that run waits in line for them. Default job: PRESSROOM_JOB.
-      A job quiet for a minute (under half a thread, nothing inside it running) gives them
-      back on its own.
+      machine (review, instructions, a phone). Until a run inside it takes them back, waiting
+      for them to be free, it is charged only what it uses. Default job: PRESSROOM_JOB; not
+      from a run inside it. A job quiet for a minute (under half a thread, nothing inside
+      it running) gives them back on its own.
   pressroom status [--json]       what is running, what waits and why, what is leased
   pressroom version               this program's version (status --json gives the daemon's)
   pressroom service restart [--wait-minutes N]

@@ -205,7 +205,7 @@ holding 12 threads between them put a laptop's load average at 385.
     itself; the outer job's hold holds it. So a whole tool run, `pressroom run -- codex
     exec …`, is one job: the builds the tool starts through pressroom inside it neither
     wait for the machine nor take more of it, except once that job has given its threads
-    back (rule 46): then the first of them waits in line to take them again. If the outer job ends first, the daemon
+    back (rule 46): then the first of them waits until they are free to take them again. If the outer job ends first, the daemon
     makes each run inside it a job of its own at that moment, charged, holding a device
     slot if it asked for one; its `run` sees the outer `run` gone within a twentieth of a
     second and holds it from then on by stopping. A `PRESSROOM_JOB` that names no running
@@ -425,31 +425,37 @@ minutes; for 33 and 25 of those minutes nothing ran inside them. A session is lo
 holds of the machine is short.
 
 46. **Quiet work gives its threads back.** A running job that is not inside another, whose
-    `run` measured it under half a thread (`QUIET_THREADS`) with no `run` inside it, for a
-    minute (`QUIET_SECS`), gives its threads back: from then on it is charged (rule 24)
-    only what it is measured to use, threads rounded, and its memory as measured (its
-    grant's memory while nothing is measured). Its hold (rule 23) stays at its grant.
-    It takes its threads back, charged as rule 24 says again, when:
-    - a `run` inside it (rule 26) is admitted: that `run` no longer starts at once. It
-      waits in line as new work would, in arrival order and class, asking for the
-      outer job's threads and its memory less what the outer job uses, with the reason
-      `<job> gave its threads back while it waited; taking them again: <why>`. Once
-      admitted, the outer job holds its grant again and the inner `run` is part of it;
-    - or it is measured to use 0.8 of a thread or more itself (`BUSY_THREADS`). That is
-      not admission: for up to one measurement (two seconds) the machine may hold more
-      than it offers, by at most that job's grant. Work started through `pressroom run`
-      inside it waits its turn instead.
-    A job whose use cannot be measured never gives its threads back on its own. A job
-    inside another gives back nothing of its own (it holds nothing). The daemon writes
-    `released` (`job`, `holder`, `threads`, `why`) and `took_back` (the same) to
-    `events.log`. `status` shows, on each running job, `chargedThreads` and `released`
-    (`since`, `forSecs`, `why`, or null), and the report to Galley `releasedSecs`.
+    `run` measured it under half a thread (`QUIET_THREADS`) with no `run` inside it, at
+    every measurement for a minute (`QUIET_SECS`), gives its threads back. Only a
+    measurement moves it: a job whose use cannot be measured never gives them back on its
+    own. From then on admission (rule 24) charges it no threads while it measures under
+    half a thread and otherwise what it measures, rounded up, never more than its grant;
+    and the memory it measures (its grant's memory until it is measured). Its hold
+    (rule 23) stays at its grant, so for up to one measurement (two seconds) the machine
+    may hold more than it offers, by at most that job's grant. Working again does not by
+    itself give the threads back to it.
+
+    A `run` inside it (rule 26) takes them back. That `run` does not start at once: it
+    waits until the threads and memory its job is not charged now fit, all of them (the
+    hold is the whole grant), and the device slot when it asks for one its job does not
+    hold. It waits behind no one, since its job held these before it gave them back, so
+    giving back never leaves other work worse off than keeping would have; a request
+    rule 4 refuses is refused. It says `<job> gave its threads back while it waited;
+    taking them again: <why>`. Once it has started, its job holds its grant again and
+    the `run` is part of it as rule 26 says.
+
+    The daemon writes `released` (`job`, `holder`, `threads`, `why`) and `took_back` (the
+    same) to `events.log`. `status` shows, on each running job, `chargedThreads` and
+    `released` (`since`, `forSecs`, `why`, or null), and the report to Galley
+    `releasedSecs`.
 47. **Saying so.** `pressroom idle [--for WHAT] [--job ID]` (job: `PRESSROOM_JOB`) gives
     the job's threads back at once, with `WHAT` (at most 120 bytes; default `waiting`) as
-    its reason: for review, for instructions, for a phone. It names the outermost job of
-    `ID`. It is refused when no such job runs, and while any other `run` inside that job
-    is running (`a run inside it is still working: …`). The job takes its threads back
-    as rule 46 says. An agent's harness allows it as `press idle` (agent rule A9a).
+    its reason: for review, for instructions, for a phone. It is refused when no such job
+    runs, for a `run` inside another job, for a job being stopped (rules 44 and 45), and
+    while any `run` inside the job runs (`a run inside it is still working: …`). Said
+    again, it keeps when the threads were given back and takes the new reason. The reply's
+    `released` is how many threads it freed now. The job takes its threads back as rule 46
+    says. An agent's harness allows it as `press idle` (agent rule A9a).
 
 ## Lease file
 
@@ -486,7 +492,7 @@ One JSON object per line. The first line from the client names an `op`.
 | `release` | `id` | `{"ok":true,"existed"}` |
 | `delete-begin` | `holder`, `paths` (one), `ttlSecs`, optional `pid` | `{"ok":true,"id","expires"}`, or refused with the reason |
 | `delete-end` | `id` | `{"ok":true,"existed"}` |
-| `idle` | `job`, optional `for` (rule 47) | `{"ok":true,"job","released","why"}`: the outermost job, its threads given back, and why |
+| `idle` | `job`, optional `for` (rule 47) | `{"ok":true,"job","released","why"}`: the job, the threads freed now, and why |
 | `person-says` | `mode` (`hold`, `give` or `auto`), `forSecs` (whole, 60 to 604800; only for `hold` and `give`), optional `holder` | `{"ok":true,"mode","until"}`; `until` is null for `auto` |
 
 ### What `status` answers
