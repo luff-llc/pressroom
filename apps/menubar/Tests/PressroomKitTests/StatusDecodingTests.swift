@@ -30,7 +30,9 @@ struct StatusDecodingTests {
         let lease = try #require(status.leases.first)
         #expect(lease.kind == "cache")
         #expect(lease.expires == 1_763_844_800)
-        #expect(status.freeThreads == 3)
+        // 16 threads, 8 offered, 4 admitted, 1 outside: the 1 comes out of the 8 kept back.
+        #expect(status.freeThreads == 4)
+        #expect(status.outsideInOffer == 0)
         #expect(MachineState(status) == .working)
     }
 
