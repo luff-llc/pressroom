@@ -428,24 +428,22 @@ holds of the machine is short.
     `run` measured it under half a thread (`QUIET_THREADS`) with no `run` inside it, at
     every measurement for a minute (`QUIET_SECS`), gives its threads back. Only a
     measurement moves it: a job whose use cannot be measured never gives them back on its
-    own. From then on admission (rule 24) charges it no threads while it measures under
-    half a thread and otherwise what it measures, rounded up, never more than its grant;
-    and the memory it measures (its grant's memory until it is measured). Its hold
-    (rule 23) stays at its grant. So a released job that works again is counted as
-    load that pressroom did not admit is (rule 2): by what it is measured to use, not by
-    a grant. While it ramps up, before the next measurement, and while its work is
-    counted that way, the machine can hold more than it offers, by at most the grants of
-    its released jobs. Working again does not by itself give the threads back to it. A
-    gap of more than ten seconds between measurements starts the quiet minute over.
+    own. From then on admission (rule 24) charges it no threads, and the memory it
+    measures (its grant's memory until it is measured). What it uses counts as load
+    pressroom did not admit (rule 2), as a build started outside pressroom would: first
+    against the threads the machine keeps back, then against the offer. Its hold (rule
+    23) stays at its grant. Working again does not by itself give the threads back to
+    it. A gap of more than ten seconds between measurements starts the quiet minute over.
 
-    A `run` inside it (rule 26) takes them back. That `run` does not start at once: it
-    waits until what its job will be charged holding its grant (rule 24), less what it is
-    charged now, fits, all of it (the hold is the whole grant); until the person's `hold`
-    (rule 19) ends; and for the device slot when it asks for one its job does not hold.
-    It waits behind no one, since its job held these before it gave them back, and holds
-    up no one: work that fits starts past it. A request rule 4 refuses is refused. It says `<job> gave its threads back while it waited;
-    taking them again: <why>`. Once it has started, its job holds its grant again and
-    the `run` is part of it as rule 26 says.
+    A `run` inside it (rule 26) takes them back. That `run` does not start at once: it waits
+    until what its job will be charged holding its grant (rule 24), less what it is charged
+    now, fits, all of it (the hold is the whole grant), with what its job uses taken out of
+    the outside load (it is about to be charged instead); until the person's `hold` (rule
+    19) ends; and for the device slot when it asks for one its job does not hold. It waits
+    behind no one, since its job held these before it gave them back, and holds up no one:
+    work that fits starts past it. A request rule 4 refuses is refused. It says `<job> gave
+    its threads back while it waited; taking them again: <why>`. Once it has started, its
+    job holds its grant again and the `run` is part of it as rule 26 says.
 
     The daemon writes `released` (`job`, `holder`, `threads`, `why`) and `took_back` (the
     same) to `events.log`. `status` shows, on each running job, `chargedThreads` and

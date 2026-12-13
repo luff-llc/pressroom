@@ -203,8 +203,9 @@ fn a_job_runs_within_what_it_was_given() {
         "{target}"
     );
     assert!(Path::new(target).parent().unwrap().is_dir());
-    // Nothing is left behind.
-    assert!(m.status().contains("\"running\":[]"));
+    // Nothing is left behind, once the daemon has read the job's end (the client can exit
+    // first).
+    m.wait_for("the job gone", |s| s.contains("\"running\":[]"));
     assert_eq!(text(&m.cmd(&["leases"]).stdout), "no live leases");
 }
 
@@ -2676,8 +2677,8 @@ fn a_session_waiting_on_review_gives_its_threads_back() {
 }
 
 /// Nobody has to say anything: a job quiet for its quiet time, with nothing inside it
-/// running, gives its threads back on its own; working again, it is charged what it uses
-/// (rule 46).
+/// running, gives its threads back on its own; working again, it stays given back and what
+/// it uses counts as outside load (rule 46).
 #[test]
 fn a_quiet_job_gives_its_threads_back_on_its_own() {
     let m = quiet_machine("quiet");
@@ -2702,10 +2703,14 @@ fn a_quiet_job_gives_its_threads_back_on_its_own() {
         .unwrap();
     assert!(check.status.success(), "{}", text(&check.stderr));
     assert!(!text(&check.stderr).contains("waiting"), "{}", text(&check.stderr));
-    // Working again, still given back, it is charged what it uses: its one thread.
+    // Working again, it stays given back, charged nothing.
     fs::write(&go, "").unwrap();
-    m.wait_for("the working session charged", |s| {
-        session_field(s, "chargedThreads") == Some("1") && s.contains("\"released\":{")
+    m.wait_for("the working session measured, still given back", |s| {
+        session_field(s, "useThreads")
+            .and_then(|u| u.parse::<f64>().ok())
+            .is_some_and(|u| u > 0.0)
+            && session_field(s, "chargedThreads") == Some("0")
+            && s.contains("\"released\":{")
     });
     let out = outer.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -2741,17 +2746,14 @@ fn idle_is_refused_while_a_run_inside_works_or_for_no_job() {
     );
 }
 
-/// A session that gave its thread back and works again is charged it; a run inside it then
-/// asks only for what it is not charged, here nothing, and starts at once (rule 46).
+/// A session that gave its thread back and works again: a run inside it takes the thread
+/// back without its own work counted twice, here at once (rule 46).
 #[test]
 fn a_run_inside_a_working_released_session_is_not_counted_twice() {
     let m = Machine::start("idle-twice", ONE_THREAD);
     let session = format!(
-        "{BIN} idle --for review; ({spin}) & \
-         n=0; while ! {BIN} status --json | grep -q '\"chargedThreads\":1,\"released\":{{'; do \
-           n=$((n+1)); [ $n -lt 50 ] || {{ echo never charged >&2; exit 9; }}; sleep 0.2; done; \
-         {BIN} run --label inner -- echo inner ran; wait",
-        spin = spinner(2, 12)
+        "{BIN} idle --for review; ({spin}) & sleep 3; {BIN} run --label inner -- echo inner ran; wait",
+        spin = spinner(2, 5)
     );
     let out = m
         .command(&["run", "--label", "session", "--", "sh", "-c", &session])

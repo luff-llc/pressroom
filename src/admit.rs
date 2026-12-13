@@ -931,18 +931,9 @@ impl Hands {
     }
 }
 
-/// Threads charged to a job that gave its threads back: none while it is quiet, else what it
-/// uses, rounded up.
-pub fn released_threads(used: Option<(f64, u64)>) -> u32 {
-    match used {
-        Some((threads, _)) if threads >= QUIET_THREADS => threads.ceil().min(4096.0) as u32,
-        _ => 0,
-    }
-}
-
 /// What one running job is charged (rules 24 and 46): a job that gave its threads back is
-/// charged only what it was last measured to use, and its grant's memory until it is
-/// measured.
+/// charged no threads (what it uses counts as load pressroom did not admit, rule 2), and the
+/// memory it was last measured to use, its grant's memory until it is measured.
 pub fn charge_hands(
     hands: &Hands,
     granted_threads: u32,
@@ -950,10 +941,7 @@ pub fn charge_hands(
     used: Option<(f64, u64)>,
 ) -> (u32, u64) {
     match hands {
-        Hands::Released { .. } => (
-            released_threads(used).min(granted_threads),
-            used.map_or(granted_memory, |u| u.1),
-        ),
+        Hands::Released { .. } => (0, used.map_or(granted_memory, |u| u.1)),
         _ => charge(granted_threads, granted_memory, used),
     }
 }
@@ -978,9 +966,9 @@ mod hands {
         assert_eq!(h.next(Some(0.1), false, 159, QUIET_SECS), h);
         let r = h.next(Some(0.1), false, 160, QUIET_SECS);
         assert!(r.released());
-        // Working again, it stays given back and is charged what it uses.
+        // Working again, it stays given back; what it uses is outside load (rule 2).
         assert!(r.next(Some(3.0), false, 170, QUIET_SECS).released());
-        assert_eq!(charge_hands(&r, 4, 8 * GB, Some((2.2, GB))), (3, GB));
+        assert_eq!(charge_hands(&r, 4, 8 * GB, Some((2.2, GB))), (0, GB));
     }
 
     #[test]
@@ -992,11 +980,11 @@ mod hands {
     }
 
     #[test]
-    fn a_released_job_is_charged_what_it_uses_never_more_than_its_grant() {
+    fn a_released_job_is_charged_its_memory_only() {
         let r = Hands::Released { since: 0, why: "review".into() };
         assert_eq!(charge_hands(&r, 4, 8 * GB, Some((0.1, GB))), (0, GB));
         assert_eq!(charge_hands(&r, 4, 8 * GB, None), (0, 8 * GB));
-        assert_eq!(charge_hands(&r, 4, 8 * GB, Some((9.0, GB))), (4, GB));
+        assert_eq!(charge_hands(&r, 4, 8 * GB, Some((9.0, GB))), (0, GB));
         assert_eq!(charge_hands(&Hands::Holding, 4, 8 * GB, Some((0.1, GB))), (4, 8 * GB));
     }
 }

@@ -1134,6 +1134,7 @@ fn run(
                     top.id.clone(),
                     held_threads.saturating_sub(now_threads),
                     held_memory.saturating_sub(now_memory),
+                    top.used.map_or(0.0, |u| u.0),
                 )
             });
         let mut me = Request {
@@ -1147,7 +1148,7 @@ fn run(
             // It shares its outer job's device slot.
             me.device = false;
         }
-        if let Some((_, need_threads, need_memory)) = &reclaim {
+        if let Some((_, need_threads, need_memory, _)) = &reclaim {
             me.threads = *need_threads;
             me.memory = *need_memory;
         }
@@ -1183,7 +1184,12 @@ fn run(
                 // Its job held these before it gave them back, so it waits behind no one:
                 // giving them back never leaves anyone worse off than keeping them would.
                 // And all of them, or none: its job's hold is its whole grant.
-                let (top, need, _) = reclaim.clone().expect("matched");
+                let (top, need, _, top_uses) = reclaim.clone().expect("matched");
+                // What its job uses now is outside load while it is given back (rule 2);
+                // charged again, it is not outside load as well.
+                let mut measured = state.measured.clone();
+                measured.busy = measured.busy.map(|b| (b - top_uses).max(0.0));
+                measured.load1 = (measured.load1 - top_uses).max(0.0);
                 let taking = |reason: String| Decision::Wait {
                     reason: format!(
                         "{top} gave its threads back while it waited; taking them again: {reason}"
@@ -1193,7 +1199,7 @@ fn run(
                     // No threads to take back: the person's word, its memory and a device
                     // slot it asks for are all that must fit.
                     let said = state.said(now());
-                    let offer = admit::budget(&limits, &state.measured, said).memory;
+                    let offer = admit::budget(&limits, &measured, said).memory;
                     if me.memory > offer {
                         Decision::Refuse {
                             reason: format!(
@@ -1230,7 +1236,7 @@ fn run(
                 } else {
                     let mut ask = me.clone();
                     ask.threads = need.max(1);
-                    admit::decide(&limits, &state.measured, state.said(now()), in_use, &ask, 0)
+                    admit::decide(&limits, &measured, state.said(now()), in_use, &ask, 0)
                 };
                 match decided {
                     Decision::Admit { threads: granted } if need > 0 && granted < need => {
@@ -1354,7 +1360,7 @@ fn run(
                     }
                 };
                 // The job it is part of takes its threads back only once this has started.
-                if let Some((top, _, _)) = &reclaim {
+                if let Some((top, ..)) = &reclaim {
                     shared.take_back(&mut state, top, "a run inside it needs them");
                 }
                 break job;
