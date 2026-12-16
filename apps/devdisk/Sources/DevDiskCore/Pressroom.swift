@@ -136,11 +136,11 @@ extension Rules {
     /// Ask Pressroom to prune its free lane slots until `need` bytes come free (`pressroom prune
     /// --need-gb`): leased and running slots are never touched. Nil when nothing is needed or
     /// there is no Pressroom.
-    static func pruneLanes(need: Int64, apply: Bool) -> CleanResult? {
+    static func pruneLanes(need: Int64, apply: Bool, timeout: Double = 900) -> CleanResult? {
         guard need > 0, let tool = pressroomTool() else { return nil }
         let gb = String(format: "%.3f", Double(need) / Double(1 << 30))
         let result = Shell.run(tool, ["prune", "--need-gb", gb, "--json"] + (apply ? ["--apply"] : []),
-                               timeout: 900, includeStderr: false)
+                               timeout: timeout, includeStderr: false)
         guard result.status == 0,
               let line = result.output.split(separator: "\n").last(where: { $0.hasPrefix("{") }),
               let reply = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],

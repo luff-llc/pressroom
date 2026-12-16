@@ -1101,6 +1101,92 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(plain.roomBytes, 18 * gb)
     }
 
+    /// A short `status --need` answers within its wall whatever the scan does: the shortfall
+    /// always, what the scan found if it finished, and what was cut short.
+    func testAShortStatusAnswersWithinItsBudget() {
+        let gb: Int64 = 1 << 30
+        let volume = VolumeStatus(totalBytes: 900 * gb, freeBytes: 11 * gb, freeIncludingPurgeableBytes: 11 * gb, pressure: "critical")
+        let started = Date()
+        let stuck = RoomPlan.plan(need: 40 * gb, floor: 20 * gb, volume: volume, wall: 0.5) {
+            Thread.sleep(forTimeInterval: 5)
+            return ScanReport(volume: volume, roots: [], findings: [], totals: [:], belowMinimum: [:], sizesFromCache: 0, seconds: 0)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2, "the wall, not the scan, decides when it answers")
+        XCTAssertFalse(stuck.enough, "still short: status exits 3")
+        XCTAssertEqual(stuck.shortfallBytes, 49 * gb)
+        XCTAssertEqual(stuck.unfinished, ["scan"])
+        XCTAssertTrue(stuck.findings.isEmpty)
+
+        // A scan its own budget cut short still gives what it found, and says what it left out.
+        var partial = ScanReport(volume: volume, roots: [], findings: [
+            Finding(category: .tmp, path: "/old", bytes: 3 * gb, ageDays: 9, tier: .safe, reason: "", action: .delete),
+        ], totals: [:], belowMinimum: [:], sizesFromCache: 0, seconds: 0)
+        partial.unfinished = ["caches", "sizes"]
+        let cut = RoomPlan.plan(need: 40 * gb, floor: 20 * gb, volume: volume, wall: 5) { partial }
+        XCTAssertEqual(cut.findings.map(\.path), ["/old"])
+        XCTAssertEqual(cut.unfinished, ["caches", "sizes"])
+        XCTAssertFalse(cut.enough)
+    }
+
+    /// Big output written today that nothing covers is named with its owner when one session,
+    /// job or process works in it, and as unclaimed otherwise: never a guess.
+    func testBigUnclaimedOutputNamesItsLikelyOwner() {
+        let gb: Int64 = 1 << 30
+        let volume = VolumeStatus(totalBytes: 900 * gb, freeBytes: 11 * gb, freeIncludingPurgeableBytes: 11 * gb, pressure: "critical")
+        let report = ScanReport(volume: volume, roots: [], findings: [
+            Finding(category: .artifacts, path: "/w/growing", bytes: 30 * gb, ageDays: 0, tier: .review, reason: "", action: .delete),
+            Finding(category: .artifacts, path: "/w/leased", bytes: 30 * gb, ageDays: 0, tier: .info, reason: "leased", action: .none),
+            Finding(category: .artifacts, path: "/w/old", bytes: 30 * gb, ageDays: 4, tier: .review, reason: "", action: .delete),
+            Finding(category: .artifacts, path: "/w/small", bytes: gb, ageDays: 0, tier: .review, reason: "", action: .delete),
+        ], totals: [:], belowMinimum: [:], sizesFromCache: 0, seconds: 0)
+        let plan = RoomPlan.plan(need: 40 * gb, floor: 20 * gb, volume: volume, wall: 5) { report }
+        XCTAssertEqual(plan.unclaimed.map(\.path), ["/w/growing"], "only big, written today and covered by nothing")
+
+        let shell = Owners.Process(pid: 10, parent: 1, command: "/bin/zsh", cwd: "/home", session: "claude:abc")
+        let build = Owners.Process(pid: 11, parent: 10, command: "/usr/bin/swift", cwd: "/w/growing/sub", session: nil)
+        XCTAssertEqual(Owners.likely("/w/growing", processes: [shell, build], jobs: [:]), "claude:abc",
+                       "the session a process inside runs for")
+        let job = Owners.Process(pid: 20, parent: 1, command: "/opt/homebrew/bin/pressroom", cwd: "/x", session: nil)
+        let cargo = Owners.Process(pid: 21, parent: 20, command: "/usr/bin/cargo", cwd: "/w/growing", session: nil)
+        XCTAssertEqual(Owners.likely("/w/growing", processes: [job, cargo], jobs: [20: "codex:t1"]), "pressroom job codex:t1")
+        let lone = Owners.Process(pid: 30, parent: 1, command: "/usr/bin/xcodebuild", cwd: "/w/growing", session: nil)
+        XCTAssertEqual(Owners.likely("/w/growing", processes: [lone], jobs: [:]), "process 30 (xcodebuild)")
+        XCTAssertNil(Owners.likely("/w/growing", processes: [shell, build, lone], jobs: [:]), "two owners: unclaimed")
+        XCTAssertNil(Owners.likely("/w/growing", processes: [shell], jobs: [:]), "nobody inside: unclaimed")
+        XCTAssertNil(Owners.likely("/w/grow", processes: [build], jobs: [:]), "a sibling with a shared prefix is not inside")
+    }
+
+    /// Instruments and xctrace recordings in the temp folder are cache: safe after 24 hours
+    /// untouched with no tracer holding them, and the temp rule leaves them to that rule.
+    func testInstrumentsRecordingsInTheTempFolderAreCache() throws {
+        let now = Date()
+        let old = now.addingTimeInterval(-25 * 3600)
+        let path = "/T/Launch_Taupe.trace"
+        let safe = Rules.trace(path, newest: old, held: [], now: now)
+        XCTAssertEqual(safe.tier, .safe)
+        XCTAssertEqual(safe.category, .caches)
+        XCTAssertEqual(Rules.trace(path, newest: now.addingTimeInterval(-23 * 3600), held: [], now: now).tier, .review,
+                       "under 24 hours")
+        let held = Rules.trace(path, newest: old, held: [(pid: 4, command: "xctrace", path: path + "/run1/data")], now: now)
+        XCTAssertEqual(held.tier, .review)
+        XCTAssertTrue(held.reason.contains("xctrace"))
+        XCTAssertEqual(Rules.trace(path, newest: old, held: [(pid: 4, command: "xctrace", path: "/T/Launch_Taupe.trace2")], now: now).tier,
+                       .safe, "a file outside the bundle does not hold it")
+        XCTAssertEqual(Rules.trace(path, newest: old, held: nil, now: now).tier, .review, "unreadable: never safe")
+
+        var o = try options([.tmp, .caches])
+        o.activity = Activity()
+        try make("tmp/Record.trace", daysOld: 2, file: "data")
+        let ktrace = base.appendingPathComponent("tmp/kernel.ktrace").path
+        XCTAssertTrue(fm.createFile(atPath: ktrace, contents: Data("k".utf8)))
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: ktrace)
+        let report = Scanner.scan(o)
+        let traces = report.findings.filter { $0.path.hasSuffix(".trace") || $0.path.hasSuffix(".ktrace") }
+        XCTAssertEqual(Set(traces.map { ($0.path as NSString).lastPathComponent }), ["Record.trace", "kernel.ktrace"],
+                       report.findings.map(\.path).joined(separator: ", "))
+        XCTAssertTrue(traces.allSatisfy { $0.category == .caches && $0.tier == .safe }, traces.map(\.reason).joined(separator: "; "))
+    }
+
     func testRoomPlanAndCleanNeedSelectOldestSafeFindings() {
         let gb: Int64 = 1 << 30
         let volume = VolumeStatus(totalBytes: 900 * gb, freeBytes: 22 * gb, freeIncludingPurgeableBytes: 22 * gb, pressure: "critical")

@@ -24,6 +24,8 @@ const SENDER_LIMIT: Duration = Duration::from_secs(15);
 /// The most a report may weigh as JSON; Galley's sender refuses more.
 const REPORT_BYTES: usize = 256 * 1024;
 const TICK: Duration = Duration::from_secs(5);
+/// How often the ticker refreshes the status snapshot; every answered status refreshes it too.
+const SNAPSHOT_EVERY: Duration = Duration::from_secs(30);
 /// A job's leases die with its process; the expiry is only a last resort.
 const JOB_LEASE_SECS: u64 = 7 * 24 * 3600;
 const MAX_LINE: usize = 64 * 1024;
@@ -490,6 +492,7 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
     shared.clean_below_floor(&mut shared.lock());
 
     let ticker = shared.clone();
+    let mut snapshot_at = Instant::now() - SNAPSHOT_EVERY;
     std::thread::spawn(move || loop {
         std::thread::sleep(TICK);
         // Measure outside the lock: it runs other programs.
@@ -516,8 +519,17 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
                 }
             }
             // The lane queue keeps each ticket through the end of its scan.
-            let trims = state.trimming.values().flatten().map(|(_, id)| id);
-            for id in state.running.iter().flat_map(|j| &j.lease_ids).chain(trims) {
+            let trims = state.trimming.values().flatten().map(|(_, id)| id.clone());
+            let renew: Vec<String> = state
+                .running
+                .iter()
+                .flat_map(|j| j.lease_ids.iter().cloned())
+                .chain(trims)
+                .collect();
+            drop(state);
+            // Lease files are read and written outside the lock: on a busy disk that takes
+            // seconds, and status, leases and runs would wait behind it.
+            for id in &renew {
                 if let Some(mut lease) = ticker.store.get(id) {
                     if lease.expires.saturating_sub(at) < JOB_LEASE_SECS / 2 {
                         lease.expires = at + JOB_LEASE_SECS;
@@ -527,6 +539,11 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
             }
         }
         ticker.changed.notify_all();
+        // What `pressroom status` shows when the daemon cannot answer in time.
+        if snapshot_at.elapsed() >= SNAPSHOT_EVERY {
+            snapshot_at = Instant::now();
+            write_snapshot(&ticker.layout.snapshot(), &status(&ticker));
+        }
     });
 
     let galley = shared.lock().config.galley.clone();
@@ -660,7 +677,9 @@ fn handle(shared: &Arc<Shared>, stream: UnixStream) -> Result<(), String> {
         Some("stop") => reply_to(&mut stream, stop(shared, &request)),
         Some("status") => {
             let status = status(shared);
-            send(&mut stream, &status)
+            let sent = send(&mut stream, &status);
+            write_snapshot(&shared.layout.snapshot(), &status);
+            sent
         }
         Some("lease") => {
             let reply = {
@@ -2321,6 +2340,15 @@ fn person_says(shared: &Arc<Shared>, request: &Value) -> Result<Value, String> {
             },
         ),
     ]))
+}
+
+/// The last status, for a client the daemon does not answer in time. Written whole, then
+/// renamed into place, so a reader never meets half of one.
+fn write_snapshot(path: &std::path::Path, status: &Value) {
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json::write(status)).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 fn status(shared: &Arc<Shared>) -> Value {

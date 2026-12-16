@@ -27,6 +27,11 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// The daemon's last status, shown when it cannot answer in time.
+    pub fn snapshot(&self) -> PathBuf {
+        self.home.join("status.json")
+    }
+
     /// Serialize offline lease changes with the daemon taking ownership of its socket.
     pub fn lock_startup(&self) -> std::io::Result<fs::File> {
         use std::os::unix::fs::DirBuilderExt;
