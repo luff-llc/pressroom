@@ -1115,8 +1115,43 @@ fn print_revision(job: &Value) {
     }
 }
 
+/// How long `pressroom status` waits for the daemon before it shows the last snapshot.
+const STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The daemon's answer, or, when it gives none within `STATUS_WAIT`, its last snapshot with
+/// `stale` true and how old it is.
+fn status_reply(layout: &Layout) -> Result<Value, String> {
+    let stream = connect(layout)?;
+    let _ = stream.set_read_timeout(Some(STATUS_WAIT));
+    let _ = stream.set_write_timeout(Some(STATUS_WAIT));
+    let why = match ask_connected(stream, &obj(vec![("op", s("status"))])) {
+        Ok(reply) => return Ok(reply),
+        Err(why) => why,
+    };
+    let path = layout.snapshot();
+    let age = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .map(|d| d.as_secs());
+    let snapshot = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| json::parse(&t).ok());
+    match (snapshot, age) {
+        (Some(Value::Obj(mut fields)), Some(age)) => {
+            fields.push(("stale".to_string(), Value::Bool(true)));
+            fields.push(("snapshotAgeSecs".to_string(), n64(age)));
+            Ok(Value::Obj(fields))
+        }
+        _ => Err(format!(
+            "the daemon gave no answer in {}s ({why}) and left no snapshot",
+            STATUS_WAIT.as_secs()
+        )),
+    }
+}
+
 pub fn status(layout: &Layout, as_json: bool) -> i32 {
-    let reply = match ask(layout, &obj(vec![("op", s("status"))])) {
+    let reply = match status_reply(layout) {
         Ok(reply) => reply,
         Err(why) => {
             eprintln!("pressroom: {why}");
@@ -1126,6 +1161,13 @@ pub fn status(layout: &Layout, as_json: bool) -> i32 {
     if as_json {
         println!("{}", json::write(&reply));
         return 0;
+    }
+    if let Some(age) = reply.u64("snapshotAgeSecs") {
+        println!(
+            "stale: the daemon gave no answer in {}s; this is its snapshot from {} ago",
+            STATUS_WAIT.as_secs(),
+            lease::span(age)
+        );
     }
     let num = |key: &str| reply.num(key).unwrap_or(0.0);
     let present = match (reply.str("kind"), reply.get("personPresent")) {

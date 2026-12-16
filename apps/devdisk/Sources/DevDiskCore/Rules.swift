@@ -16,6 +16,8 @@ enum Rules {
                       type == .typeDirectory || type == .typeRegular else { continue }
                 let name = (path as NSString).lastPathComponent
                 if name.hasPrefix("com.apple.") || name == "TemporaryItems" { continue }
+                // Instruments recordings are cache, judged by `instrumentsTraces`.
+                if isInstrumentsTrace(name: name, type: type) { continue }
                 if type == .typeDirectory, let parts = splitTmp(path, name: name, o) {
                     findings += parts
                     continue
@@ -52,6 +54,74 @@ enum Rules {
             }
         }
         return findings
+    }
+
+    /// A recording Instruments or xctrace leaves in the temp folder: a `.trace` bundle or a
+    /// `.ktrace` file.
+    static func isInstrumentsTrace(name: String, type: FileAttributeType) -> Bool {
+        (type == .typeDirectory && name.hasSuffix(".trace")) || (type == .typeRegular && name.hasSuffix(".ktrace"))
+    }
+
+    /// How long a recording sits untouched before it is safe to remove.
+    static let traceIdleSeconds: TimeInterval = 24 * 3600
+
+    /// Instruments and xctrace recordings in the temp folder are cache: safe once untouched for
+    /// 24 hours and no running xctrace or Instruments holds a file in them. Nothing is hashed;
+    /// what holds them comes from lsof on those two programs alone.
+    static func instrumentsTraces(_ o: Options) -> [Finding] {
+        let uid = getuid()
+        var traces: [(path: String, newest: Date?)] = []
+        for dir in o.tmpDirs {
+            for path in Files.children(dir.path) {
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                      (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == uid,
+                      let type = attrs[.type] as? FileAttributeType,
+                      isInstrumentsTrace(name: (path as NSString).lastPathComponent, type: type) else { continue }
+                traces.append((path, type == .typeDirectory ? Files.newest(path, depth: 3) : Files.modified(path)))
+            }
+        }
+        guard !traces.isEmpty else { return [] }
+        let held = tracerOpenFiles()
+        return traces.map { trace($0.path, newest: $0.newest, held: held, now: o.now) }
+    }
+
+    /// The finding for one recording. `held` is what running tracers hold open (`tracerOpenFiles`),
+    /// nil when that could not be read.
+    static func trace(_ path: String, newest: Date?, held: [(pid: Int32, command: String, path: String)]?,
+                      now: Date) -> Finding {
+        let idle = newest.map { now.timeIntervalSince($0) } ?? 0
+        let days = max(0, Int(idle / 86400))
+        var finding = Finding(category: .caches, path: path, ageDays: days, tier: .safe,
+                              reason: "Instruments recording untouched for \(days) days", action: .delete)
+        if held == nil {
+            finding.tier = .review
+            finding.reason = "Instruments recording; what xctrace and Instruments hold open could not be read"
+        } else if let holder = held?.first(where: { Files.contains(path, $0.path) }) {
+            finding.tier = .review
+            finding.reason = "held open by \(holder.command) (process \(holder.pid))"
+        } else if idle < traceIdleSeconds {
+            finding.tier = .review
+            finding.reason = "Instruments recording written within the last 24 hours"
+        }
+        return finding
+    }
+
+    /// Files running xctrace and Instruments processes hold open; empty when none runs, nil when
+    /// lsof failed.
+    static func tracerOpenFiles() -> [(pid: Int32, command: String, path: String)]? {
+        let run = Shell.run("/usr/sbin/lsof", ["-nP", "-c", "xctrace", "-c", "Instruments", "-Fpcn"], timeout: 15)
+        guard run.status == 0 || run.status == 1 else { return nil }
+        var found: [(pid: Int32, command: String, path: String)] = []
+        var pid: Int32 = 0, command = ""
+        for line in run.output.split(separator: "\n") {
+            switch line.first {
+            case "p": pid = Int32(line.dropFirst()) ?? 0
+            case "c": command = String(line.dropFirst())
+            case "n" where line.dropFirst().hasPrefix("/"): found.append((pid, command, String(line.dropFirst())))
+            default: continue
+            }
+        }
+        return found
     }
 
     /// What removing a linked worktree would lose, or nil when it would lose nothing.
