@@ -67,7 +67,8 @@ hundredths.
  "diskFreeBytes":442381631488,"diskFloorBytes":21474836480,
  "toolchains":[{"name":"rustc","version":"rustc 1.99.1 (abc 2026-10-30)"}],
  "running":[{"job":"j-1763240000-7","holder":"agent:builder-a","label":"cargo test",
-             "class":"gate","threads":8,"memoryBytes":6442450944,"forSecs":340}],
+             "class":"gate","threads":8,"memoryBytes":6442450944,"forSecs":340,
+             "releasedSecs":0}],
  "waiting":[{"holder":"agent:builder-b","label":"cargo build","class":"batch","threads":8,
              "reason":"14 of 24 threads free; it needs 16","forSecs":20}],
  "leases":[{"id":"j-1763240000-7-lane","holder":"agent:builder-a","kind":"cache",
@@ -90,7 +91,7 @@ hundredths.
 | `outsideThreads` | Load the daemon did not admit, in whole threads, as admission counts it | worked out |
 | `diskFreeBytes`, `diskFloorBytes` | Free disk where the daemon keeps its files, and the owner's floor | measured; declared |
 | `toolchains` | Each toolchain found, with its version line as the tool prints it, at most 16 | measured |
-| `running` | Admitted work: its job, holder, label, class, threads, `memoryBytes` and seconds running, at most 64 | measured |
+| `running` | Admitted work: its job, holder, label, class, threads (its grant), `memoryBytes`, seconds running, and `releasedSecs`: for how long it has given its threads back while it waits (`local-v1.md`, rule 46), at least 1 while it has, 0 while it holds them. At most 64 | measured |
 | `waiting` | Work in line, in order, with the reason in plain words, at most 64 | measured |
 | `leases` | Live leases: id, holder, kind, mode, paths, end, at most 256 | measured |
 | `unreadableLeases` | How many lease files cannot be read | measured |

@@ -41,6 +41,12 @@ impl Machine {
             .env("PRESSROOM_HOME", home)
             .env("PRESSROOM_TEST_LOAD", "0")
             .env("PRESSROOM_TEST_REPORT_SECS", "1")
+            // A job gives its threads back after this many quiet seconds (rule 46); a test
+            // that wants it sooner writes `quiet-secs` in the home.
+            .env(
+                "PRESSROOM_TEST_QUIET_SECS",
+                fs::read_to_string(home.join("quiet-secs")).unwrap_or_else(|_| "3600".into()),
+            )
             .env("PRESSROOM_TEST_SENDER_SECS", "2")
             .env("SECRET_IN_THE_DAEMONS_ENV", "must-not-reach-the-sender")
             .stderr(Stdio::null())
@@ -197,8 +203,9 @@ fn a_job_runs_within_what_it_was_given() {
         "{target}"
     );
     assert!(Path::new(target).parent().unwrap().is_dir());
-    // Nothing is left behind.
-    assert!(m.status().contains("\"running\":[]"));
+    // Nothing is left behind, once the daemon has read the job's end (the client can exit
+    // first).
+    m.wait_for("the job gone", |s| s.contains("\"running\":[]"));
     assert_eq!(text(&m.cmd(&["leases"]).stdout), "no live leases");
 }
 
@@ -2593,3 +2600,169 @@ fn a_held_slot_is_trimmed_around_the_work_tree_of_the_job_holding_it() {
     let _ = long.wait();
 }
 
+
+/// A machine that offers one thread, where a job quiet for two seconds gives it back.
+fn quiet_machine(name: &str) -> Machine {
+    Machine::start_with(name, |home| {
+        fs::write(home.join("quiet-secs"), "2").unwrap();
+        ONE_THREAD.to_string()
+    })
+}
+
+fn wait_path(path: &Path, secs: u64) {
+    let until = Instant::now() + Duration::from_secs(secs);
+    while !path.exists() {
+        assert!(Instant::now() < until, "{} never appeared", path.display());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The 12 December queue: a Codex session held four threads for 54 minutes, 33 of them
+/// with nothing running, and a 13-second check waited 22 minutes behind it. A session that
+/// says it waits gives its threads back at once; the check runs; the session's next build
+/// waits in line for them, as new work would (rules 46 and 47).
+#[test]
+fn a_session_waiting_on_review_gives_its_threads_back() {
+    let m = Machine::start("idle", ONE_THREAD);
+    let released = m.home.join("released");
+    let checked = m.home.join("checked");
+    let session = format!(
+        "{BIN} idle --for review && touch {r}; \
+         while [ ! -f {c} ]; do sleep 0.1; done; \
+         {BIN} run --label inner -- sh -c 'echo inner ran'",
+        r = released.display(),
+        c = checked.display()
+    );
+    let outer = m
+        .command(&["run", "--label", "session", "--", "sh", "-c", &session])
+        .env("PRESSROOM_HOME", &m.home)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_path(&released, 20);
+    m.wait_for("the session shown as released", |s| {
+        s.contains("\"released\":{") && s.contains("\"why\":\"review\"")
+    });
+    // The machine's one thread is free while the session waits: the check starts at once.
+    let check = m
+        .command(&[
+            "run",
+            "--label",
+            "check",
+            "--",
+            "sh",
+            "-c",
+            &format!("touch {}; sleep 2", checked.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{}", text(&check.stderr));
+    assert!(!text(&check.stderr).contains("waiting"), "{}", text(&check.stderr));
+    let out = outer.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("inner ran"));
+    // The build inside the session waited for the check to hand the thread back.
+    let err = text(&out.stderr);
+    assert!(err.contains("gave back 1 threads (review)"), "{err}");
+    assert!(
+        err.contains("gave its threads back while it waited; taking them again"),
+        "{err}"
+    );
+    let log = events(&m);
+    let at = |needle: &str| log.find(needle).unwrap_or_else(|| panic!("{needle} in {log}"));
+    assert!(at("\"event\":\"released\"") < at("\"label\":\"check\""), "{log}");
+    assert!(log.contains("\"event\":\"took_back\""), "{log}");
+    assert!(log.contains("a run inside it needs them"), "{log}");
+}
+
+/// Nobody has to say anything: a job quiet for its quiet time, with nothing inside it
+/// running, gives its threads back on its own; working again, it stays given back and what
+/// it uses counts as outside load (rule 46).
+#[test]
+fn a_quiet_job_gives_its_threads_back_on_its_own() {
+    let m = quiet_machine("quiet");
+    let go = m.home.join("go");
+    let session = format!(
+        "while [ ! -f {g} ]; do sleep 0.2; done; {spin}",
+        g = go.display(),
+        spin = spinner(2, 6)
+    );
+    let outer = m
+        .command(&["run", "--label", "session", "--", "sh", "-c", &session])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    m.wait_for("the quiet session released", |s| {
+        session_field(s, "chargedThreads") == Some("0") && s.contains("\"released\":{")
+    });
+    let check = m
+        .command(&["run", "--label", "check", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{}", text(&check.stderr));
+    assert!(!text(&check.stderr).contains("waiting"), "{}", text(&check.stderr));
+    // Working again, it stays given back, charged nothing.
+    fs::write(&go, "").unwrap();
+    m.wait_for("the working session measured, still given back", |s| {
+        session_field(s, "useThreads")
+            .and_then(|u| u.parse::<f64>().ok())
+            .is_some_and(|u| u > 0.0)
+            && session_field(s, "chargedThreads") == Some("0")
+            && s.contains("\"released\":{")
+    });
+    let out = outer.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(events(&m).contains("\"why\":\"quiet for "), "{}", events(&m));
+}
+
+/// A field of the running job labelled `session` in a status line.
+fn session_field<'a>(status: &'a str, field: &str) -> Option<&'a str> {
+    let at = status.find("\"label\":\"session\"")?;
+    let rest = &status[at..];
+    let rest = &rest[rest.find(&format!("\"{field}\":"))? + field.len() + 3..];
+    Some(&rest[..rest.find([',', '}'])?])
+}
+
+/// `idle` gives back only a job with nothing inside it working, and only one that runs.
+#[test]
+fn idle_is_refused_while_a_run_inside_works_or_for_no_job() {
+    let m = Machine::start("idle-refused", ONE_THREAD);
+    let out = m.command(&["idle", "--job", "j-1-1"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("no running job j-1-1"), "{}", text(&out.stderr));
+    let session = format!("{BIN} run --label inner -- sleep 2 & sleep 0.7; {BIN} idle --for review; wait");
+    let out = m
+        .command(&["run", "--label", "session", "--", "sh", "-c", &session])
+        .env("PRESSROOM_HOME", &m.home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("a run inside it is still working"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+/// A session that gave its thread back and works again: a run inside it takes the thread
+/// back without its own work counted twice, here at once (rule 46).
+#[test]
+fn a_run_inside_a_working_released_session_is_not_counted_twice() {
+    let m = Machine::start("idle-twice", ONE_THREAD);
+    let session = format!(
+        "{BIN} idle --for review; ({spin}) & sleep 3; {BIN} run --label inner -- echo inner ran; wait",
+        spin = spinner(2, 5)
+    );
+    let out = m
+        .command(&["run", "--label", "session", "--", "sh", "-c", &session])
+        .env("PRESSROOM_HOME", &m.home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("inner ran"));
+    let err = text(&out.stderr);
+    assert!(!err.contains("taking them again"), "{err}");
+    assert!(events(&m).contains("a run inside it needs them"), "{}", events(&m));
+}

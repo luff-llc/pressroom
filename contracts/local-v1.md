@@ -204,7 +204,8 @@ holding 12 threads between them put a laptop's load average at 385.
     the outer job's threads, and gets its own lane and leases as usual. It holds nothing
     itself; the outer job's hold holds it. So a whole tool run, `pressroom run -- codex
     exec …`, is one job: the builds the tool starts through pressroom inside it neither
-    wait for the machine nor take more of it. If the outer job ends first, the daemon
+    wait for the machine nor take more of it, except once that job has given its threads
+    back (rule 46): then the first of them waits until they are free to take them again. If the outer job ends first, the daemon
     makes each run inside it a job of its own at that moment, charged, holding a device
     slot if it asked for one; its `run` sees the outer `run` gone within a twentieth of a
     second and holds it from then on by stopping. A `PRESSROOM_JOB` that names no running
@@ -415,6 +416,53 @@ that copies another).
     a `stopped` event. The reply lists the IDs of newly stopped requests, including
     waiters. It acknowledges the stop request while job termination is in progress.
 
+## Giving threads back while waiting
+
+Added 2026-12-13. In the 24 hours to 13 December the MacBook ran 301 jobs; 56 waited longer
+than they ran, and a 13-second check waited 22 minutes. The longest waits were behind two
+Codex sessions run as one job each (rule 26), each holding four threads for 54 and 76
+minutes; for 33 and 25 of those minutes nothing ran inside them. A session is long; what it
+holds of the machine is short.
+
+46. **Quiet work gives its threads back.** A running job that is not inside another, whose
+    `run` measured it under half a thread (`QUIET_THREADS`) with no `run` inside it, at
+    every measurement for a minute (`QUIET_SECS`), gives its threads back. Only a
+    measurement moves it: a job whose use cannot be measured never gives them back on its
+    own. From then on admission (rule 24) charges it no threads, and the memory it
+    measures (its grant's memory until it is measured). What it uses counts as load
+    pressroom did not admit (rule 2), as a build started outside pressroom would: first
+    against the threads the machine keeps back, then against the offer. Its hold (rule
+    23) stays at its grant. Working again does not by itself give the threads back to
+    it. A gap of more than ten seconds between measurements starts the quiet minute over.
+    Counted as outside load, its work is judged as rule 2 judges any: by the processor
+    in use less what admitted work is charged, or by the load average where use cannot be
+    measured. So a grant its holder is not using hides as much of it, and runnable
+    threads beyond the processors count in full.
+
+    A `run` inside it (rule 26) takes them back. That `run` does not start at once: it waits
+    until what its job will be charged holding its grant (rule 24), less what it is charged
+    now, fits, all of it (the hold is the whole grant), with what its job uses taken out of
+    the outside load (it is about to be charged instead) when it was measured in the last
+    ten seconds; memory it does not add need not fit; until the person's `hold` (rule 19)
+    ends; and for the device slot when it asks for one its job does not hold. It waits
+    behind no one, since its job held these before it gave them back, and holds up no one:
+    work that fits starts past it. A request rule 4 refuses is refused. It says `<job> gave
+    its threads back while it waited; taking them again: <why>`. Once it has started, its
+    job holds its grant again and the `run` is part of it as rule 26 says.
+
+    The daemon writes `released` (`job`, `holder`, `threads`, `why`) and `took_back` (the
+    same) to `events.log`. `status` shows, on each running job, `chargedThreads` and
+    `released` (`since`, `forSecs`, `why`, or null), and the report to Galley
+    `releasedSecs`.
+47. **Saying so.** `pressroom idle [--for WHAT] [--job ID]` (job: `PRESSROOM_JOB`) gives
+    the job's threads back at once, with `WHAT` (at most 120 bytes; default `waiting`) as
+    its reason: for review, for instructions, for a phone. It is refused when no such job
+    runs, for a `run` inside another job, for a job being stopped (rules 44 and 45), and
+    while any `run` inside the job runs (`a run inside it is still working: …`). Said
+    again, it keeps when the threads were given back and takes the new reason. The reply's
+    `released` is how many threads it freed now. The job takes its threads back as rule 46
+    says. An agent's harness allows it as `press idle` (agent rule A9a).
+
 ## Lease file
 
 ```json
@@ -450,6 +498,7 @@ One JSON object per line. The first line from the client names an `op`.
 | `release` | `id` | `{"ok":true,"existed"}` |
 | `delete-begin` | `holder`, `paths` (one), `ttlSecs`, optional `pid` | `{"ok":true,"id","expires"}`, or refused with the reason |
 | `delete-end` | `id` | `{"ok":true,"existed"}` |
+| `idle` | `job`, optional `for` (rule 47) | `{"ok":true,"job","released","why"}`: the job, the threads freed now, and why |
 | `person-says` | `mode` (`hold`, `give` or `auto`), `forSecs` (whole, 60 to 604800; only for `hold` and `give`), optional `holder` | `{"ok":true,"mode","until"}`; `until` is null for `auto` |
 
 ### What `status` answers
@@ -477,7 +526,7 @@ snapshot either, it exits 69.
 | `cleaner` | Null, or `{"needBytes","forSecs"}` while the cleaner runs (rules 38 and 39) |
 | `toolchains` | `[{"name","version"}]`, for `rustc`, `cargo`, `bun`, `node` and `xcode`: the first copy that answers, on the daemon's PATH, then in `/opt/homebrew/bin`, `/usr/local/bin`, and under the home folder `.local/bin`, `.cargo/bin`, `.local/share/mise/shims`, `.bun/bin`, and the newest `.rustup/toolchains/*/bin` and `.nvm/versions/node/*/bin` |
 | `managed` | The managed folders |
-| `running` | `[{"job","holder","label","class","threads","memoryGb","lane","pid","forSecs","useThreads","useMemoryGb","over","held","heldSecs","means","device","within","line","commit"}]`; `lane`, `pid`, `useThreads`, `useMemoryGb`, `means`, `within`, `line` and `commit` may be null. `useThreads` and `useMemoryGb` are what it was last measured to use (rule 24); `over` flags it; `held` is whether it was being held back at the last measure; `means` is how it is held: `scope`, `stop`, `measure` (measured only), or `within` (by its outer job) |
+| `running` | `[{"job","holder","label","class","threads","memoryGb","lane","pid","forSecs","useThreads","useMemoryGb","over","held","heldSecs","means","device","within","chargedThreads","released","line","commit"}]`; `lane`, `pid`, `useThreads`, `useMemoryGb`, `means`, `within`, `line` and `commit` may be null. `useThreads` and `useMemoryGb` are what it was last measured to use (rule 24); `over` flags it; `held` is whether it was being held back at the last measure; `means` is how it is held: `scope`, `stop`, `measure` (measured only), or `within` (by its outer job); `chargedThreads` is what admission counts against it, and `released` is null or `{"since","forSecs","why"}` while it has given its threads back (rule 46) |
 | `cap`, `deviceSlots`, `devicesInUse` | The `cap` setting, and the device slots (rule 27) and how many are taken |
 | `waiting` | `[{"job","holder","label","class","threads","reason","forSecs","line","commit"}]`, in the order they will be admitted; `line` and `commit` may be null |
 | `leases` | Live leases, each as its lease file |

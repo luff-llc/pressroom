@@ -9,7 +9,7 @@ struct CapacityView: View {
         VStack(alignment: .leading, spacing: 10) {
             MeterRow(
                 title: "Threads",
-                value: Double(status.usedThreads + status.outsideLoad),
+                value: Double(status.usedThreads + status.outsideInOffer),
                 total: Double(status.offeredThreads),
                 detail: threadsDetail,
                 note: outsideNote

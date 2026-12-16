@@ -60,6 +60,9 @@ A8. Some options are the owner's and refused (exit 64): under `disk clean`, `--a
     `--max-booted` and `--pool-max`. An option is refused as `--opt`, `--opt=value` and,
     for `--kind cache`, `--kind=cache`.
 A9. `press allowlist [--json]` and `press help` read nothing and change nothing.
+A9a. `press idle [--for WHAT] [--job ID]`, passed on unchanged: the caller's job gives its
+     threads back while it waits (local rule 47). It removes nothing and runs nothing, and
+     it can only give capacity back: a run inside the job takes it again once it is free.
 
 **What is never in the table.**
 
