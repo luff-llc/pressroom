@@ -456,6 +456,11 @@ One JSON object per line. The first line from the client names an `op`.
 
 One object. Numbers in GB may have fractions; seconds are whole.
 
+`pressroom status` waits 4 seconds for the daemon. When it gets no answer in time it shows the
+daemon's last snapshot (`status.json` in the pressroom home, refreshed every 30 seconds and on
+every answered status) with `stale: true` and `snapshotAgeSecs`, and says so first. With no
+snapshot either, it exits 69.
+
 | Field | |
 |---|---|
 | `protocol` | `pressroom.local/1` |

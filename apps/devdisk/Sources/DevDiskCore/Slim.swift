@@ -13,7 +13,7 @@ enum Slim {
     static let profile = """
     {
       "name": "luff",
-      "description": "LUFF app tests: passkeys and associated domains (swcd, akd), push for live sync (apsd), StoreKit purchases (store daemons, AMS, passd, financed). Keychain (securityd), AuthenticationServices and networking are not managed by simslim and stay on.",
+      "description": "LUFF app tests: passkeys and associated domains (swcd, akd), push for live sync (apsd), StoreKit purchases (store daemons, AMS, passd, financed), Home Screen widgets and Live Activities (chronod, liveactivitiesd, and navd, without which the stock Maps widget floods the log). Keychain (securityd), AuthenticationServices and networking are not managed by simslim and stay on.",
       "keep": [
         "com.apple.swcd",
         "com.apple.akd",
@@ -24,7 +24,10 @@ enum Slim {
         "com.apple.amsengagementd",
         "com.apple.amsondevicestoraged",
         "com.apple.passd",
-        "com.apple.financed"
+        "com.apple.financed",
+        "com.apple.chronod",
+        "com.apple.liveactivitiesd",
+        "com.apple.navd"
       ]
     }
 

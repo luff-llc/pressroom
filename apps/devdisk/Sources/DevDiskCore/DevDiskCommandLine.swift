@@ -1,7 +1,7 @@
 import Foundation
 
 public enum DevDiskCommandLine {
-    public static let version = "0.11.15"
+    public static let version = "0.11.16"
 
     static let usage = """
     devdisk \(version): explain and reclaim disk space used by local development
@@ -173,15 +173,34 @@ public enum DevDiskCommandLine {
                 if json { emit(status) } else { print(([status.summary] + stale).joined(separator: "\n")) }
                 return 0
             }
-            let plan = RoomPlan.plan(need: need, floor: floor ?? RoomPlan.floor(home: options.home), volume: status,
-                                     scanOptions: scanOptions) {
-                Scanner.scan(options)
+            // A short answer comes within the status budget, whatever is slow: the scan gets most
+            // of it, and the lane estimate and owner names share what is left.
+            let started = Date()
+            let wall: TimeInterval? = (budget ?? statusBudget) > 0 ? (budget ?? statusBudget) : nil
+            var scanning = options
+            scanning.budget = wall.map { $0 * 0.6 }
+            let left = { wall.map { max(1, $0 - Date().timeIntervalSince(started)) } ?? 900 }
+            var plan = RoomPlan.plan(need: need, floor: floor ?? RoomPlan.floor(home: options.home), volume: status,
+                                     scanOptions: scanOptions, wall: wall.map { $0 * 0.75 }) {
+                Scanner.scan(scanning)
+            }
+            if !plan.unclaimed.isEmpty, let found = within(min(left() / 2, 8), { (Owners.current(), Owners.jobs(home: options.home)) }) {
+                for index in plan.unclaimed.indices {
+                    plan.unclaimed[index].owner = Owners.likely(plan.unclaimed[index].path, processes: found.0, jobs: found.1)
+                }
             }
             if json { emit(plan) } else {
                 printRoom(plan, status)
-                if !plan.enough, let lanes = Rules.pruneLanes(need: plan.shortfallBytes, apply: false), lanes.bytes > 0 {
-                    print("Pressroom's free lane slots could give \(formatBytes(lanes.bytes)) more; "
-                          + "`devdisk clean --need \(formatBytes(plan.shortfallBytes)) --apply` prunes them after the safe findings.")
+                if !plan.enough {
+                    let timeout = left()
+                    let estimate = within(timeout) { Rules.pruneLanes(need: plan.shortfallBytes, apply: false, timeout: timeout) }
+                    if let lanes = estimate ?? nil, lanes.bytes > 0 {
+                        print("Pressroom's free lane slots could give \(formatBytes(lanes.bytes)) more; "
+                              + "`devdisk clean --need \(formatBytes(plan.shortfallBytes)) --apply` prunes them after the safe findings.")
+                    } else if estimate == nil {
+                        print("Pressroom's lane estimate gave no answer within the \(Int(wall ?? 0))s budget; "
+                              + "`devdisk clean --need \(formatBytes(plan.shortfallBytes)) --apply` still prunes free lane slots.")
+                    }
                 }
                 stale.forEach { print($0) }
             }
@@ -331,6 +350,9 @@ public enum DevDiskCommandLine {
         }
     }
 
+    /// How long a short `status --need` takes at most, unless --budget says otherwise.
+    static let statusBudget: TimeInterval = 20
+
     static func printRoom(_ plan: RoomPlan, _ status: VolumeStatus) {
         print(status.summary)
         let room = plan.freeBytes - plan.floorBytes
@@ -339,6 +361,20 @@ public enum DevDiskCommandLine {
             return
         }
         print("Not enough room for \(formatBytes(plan.needBytes)): \(formatBytes(max(0, room))) above the \(formatBytes(plan.floorBytes)) floor, short by \(formatBytes(plan.shortfallBytes)).")
+        defer {
+            if !plan.unclaimed.isEmpty { print("Big output written today that nothing claims:") }
+            for item in plan.unclaimed {
+                print("  \(formatBytes(item.bytes)) written today at \(item.path): "
+                      + (item.owner.map { "likely \($0), which can claim it with `press disk claim`" } ?? "unclaimed"))
+            }
+            if plan.unfinished == ["scan"] {
+                print("The scan was cut short: it gave nothing within the budget, so what could be cleaned is unknown. "
+                      + "`press disk scan` lists everything.")
+            } else if !plan.unfinished.isEmpty {
+                print("The scan was cut short (left out: \(plan.unfinished.joined(separator: ", "))): more may be cleanable; "
+                      + "`press disk scan` lists everything.")
+            }
+        }
         guard !plan.findings.isEmpty else {
             print("No safe findings to clean; see `press disk scan` for review items.")
             return
