@@ -1178,6 +1178,19 @@ final class DevDiskTests: XCTestCase {
         }
         XCTAssertFalse(short.enough)
         XCTAssertEqual(short.shortfallBytes, 2 * gb)
+        // The gate on 16 Dec: 22.4 GB free, 30.8 GB counting purgeable, the MacBook's 20 GB floor.
+        // 12 GB is short by 1.2 GB because of the floor, not because purgeable went uncounted.
+        let gate = VolumeStatus(totalBytes: 926 * gb, freeBytes: 224 * gb / 10, freeIncludingPurgeableBytes: 308 * gb / 10, pressure: "critical")
+        let twelve = RoomPlan.plan(need: 12 * gb, floor: 20 * gb, volume: gate) {
+            ScanReport(volume: gate, roots: [], findings: [], totals: [:], belowMinimum: [:], sizesFromCache: 0, seconds: 0)
+        }
+        XCTAssertEqual(twelve.freeBytes, 308 * gb / 10, "purgeable counts")
+        XCTAssertEqual(twelve.shortfallBytes, 12 * gb - (308 * gb / 10 - 20 * gb))
+        XCTAssertTrue(RoomPlan.plan(need: 10 * gb, floor: 20 * gb, volume: gate) {
+            XCTFail("no scan when there is room")
+            return ScanReport(volume: gate, roots: [], findings: [], totals: [:], belowMinimum: [:], sizesFromCache: 0, seconds: 0)
+        }.enough,
+                      "10 GB fits only because purgeable counts: 22.4 - 20 alone is 2.4")
         // A volume that reports no purgeable figure goes by what is free now.
         let plain = VolumeStatus(totalBytes: 460 * gb, freeBytes: 18 * gb, freeIncludingPurgeableBytes: 0, pressure: "critical")
         XCTAssertEqual(plain.roomBytes, 18 * gb)
@@ -2100,6 +2113,49 @@ final class DevDiskTests: XCTestCase {
 
     /// A link inside a claimed folder that points outside it is removed as a link: what it points
     /// to stays, wherever it is.
+    /// An owner finishes part of its own claim: the named paths go by the claim's rules, several in
+    /// one call, and the claim stays. Another's lease inside, a link out, and anything inside a
+    /// claimed worktree stay.
+    func testFinishingAPathInsideAClaimLeavesTheClaim() throws {
+        var o = try options([.tmp])
+        o.activity = Activity()
+        let store = try claimStore(o)
+        let build = try make("tmp/part-build")
+        let a = try make("tmp/part-build/a")
+        let b = try make("tmp/part-build/b")
+        let leasedByOther = try make("tmp/part-build/c")
+        let outside = try make("tmp/elsewhere-part/keep", file: "precious.txt")
+        _ = try Claims.claim([build], kind: .build, holder: "devdisk:p", ttl: 3600, store: store)
+        _ = try store.add(leasedByOther, kind: .build, holder: "another-tool", ttl: 3600)
+        try fm.createSymbolicLink(atPath: build + "/out", withDestinationPath: outside)
+
+        let dry = try Claims.finish(owner: "p", apply: false, options: o, store: store, selection: .paths([a, b]))
+        XCTAssertEqual(dry.map(\.outcome), ["would-remove", "would-remove"], dry.map(\.detail).joined(separator: "; "))
+        let results = try Claims.finish(owner: "p", apply: true, options: o, store: store,
+                                        selection: .paths([a, b, leasedByOther, build + "/out", "/nowhere/x"]))
+        XCTAssertEqual(results.map(\.outcome), ["removed", "removed", "kept", "kept", "kept"], results.map(\.detail).joined(separator: "; "))
+        XCTAssertFalse(fm.fileExists(atPath: a))
+        XCTAssertFalse(fm.fileExists(atPath: b))
+        XCTAssertTrue(fm.fileExists(atPath: leasedByOther), "another owner's lease inside stays")
+        XCTAssertTrue(results[2].detail.contains("another-tool"))
+        XCTAssertTrue(fm.fileExists(atPath: outside + "/precious.txt"), "a link never carries a removal out of the claim")
+        XCTAssertTrue(results[4].detail.contains("not inside a claim"))
+        XCTAssertTrue(fm.fileExists(atPath: build), "the claimed folder stays")
+        XCTAssertEqual(Claims.live(store).filter { $0.holder.hasPrefix("devdisk:p") }.count, 1, "and so does its claim")
+
+        // Inside a claimed worktree nothing goes but the whole worktree, through git.
+        let repo = try make("tmp/part-origin", file: "a.txt")
+        git("init", "-q", "-b", "main", in: repo)
+        git("add", "a.txt", in: repo)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init", in: repo)
+        let wt = base.appendingPathComponent("tmp/part-wt").path
+        git("worktree", "add", "-q", "--detach", wt, in: repo)
+        XCTAssertEqual(ClaimCommand.run("claim", [wt, "--kind", "worktree", "--owner", "p"], store: store), 0)
+        let inWorktree = try Claims.finish(owner: "p", apply: true, options: o, store: store, selection: .paths([wt + "/a.txt"]))
+        XCTAssertEqual(inWorktree.map(\.outcome), ["kept"])
+        XCTAssertTrue(fm.fileExists(atPath: wt + "/a.txt"))
+    }
+
     func testALinkOutOfAClaimedFolderIsNeverFollowed() throws {
         var o = try options([.tmp])
         o.activity = Activity()

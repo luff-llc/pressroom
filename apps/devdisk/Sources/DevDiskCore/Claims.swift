@@ -201,22 +201,40 @@ public enum Claims {
 
     static func finish(owner: String, apply: Bool, options o: Options, store: ClaimStore,
                        selection: Selection, afterRemoval: (([String]) -> Void)? = nil) throws -> [FinishResult] {
+        // What runs and what is pinned are read before the claim lock: on a loaded machine the
+        // process list takes seconds, and every claim on the machine would wait behind it.
+        let activity = o.activity ?? Activity.current(home: o.home)
+        let index = Protection.InUseIndex(activity)
+        let pins = o.pins ?? Pins.load(o)
+        // The owner's worktrees are judged before the lock too: git can take seconds on each.
+        var worktreeStates: [String: Rules.WorktreeState] = [:]
+        if apply {
+            let worktrees = live(store).filter { selection.takes($0, owner: owner) && claimKind(of: $0) == .worktree }
+                .map { real($0.paths[0]) }
+            for (path, state) in zip(worktrees, parallelMap(worktrees) { path -> Rules.WorktreeState? in
+                Rules.linkedWorktreeRepository(path).map { Rules.worktreeState(worktree: path, repo: $0) }
+            }) {
+                if let state { worktreeStates[path] = state }
+            }
+        }
         func finishClaims() -> [FinishResult] {
             // One claim per folder: the owner's others on it end with it (a claim taken twice).
             var folders: Set<String> = []
             let mine = live(store).filter { selection.takes($0, owner: owner) }
                 .filter { folders.insert(PressroomLeases.pathKey($0.paths[0])).inserted }
-            let activity = o.activity ?? Activity.current(home: o.home)
             if let unreadable = activity.unreadable {
                 return mine.compactMap { claim in
                     claimKind(of: claim).map { FinishResult(path: claim.paths[0], kind: $0, outcome: "kept",
                                                             detail: "\(unreadable), so nothing can be known to be unused") }
                 }
             }
-            let index = Protection.InUseIndex(activity)
-            let pins = o.pins ?? Pins.load(o)
             // Innermost first, with current leases checked separately for each path.
-            return mine.sorted { $0.paths[0].count > $1.paths[0].count }.compactMap { claim in
+            // Named paths that are claims themselves, read before any of them is removed.
+            var claimNames: Set<String> = []
+            if case .paths(let named) = selection {
+                claimNames = Set(named.filter { n in mine.contains { PressroomLeases.pathKey($0.paths[0]) == PressroomLeases.pathKey(n) } })
+            }
+            let whole = mine.sorted { $0.paths[0].count > $1.paths[0].count }.compactMap { claim -> FinishResult? in
                 guard let kind = claimKind(of: claim) else { return nil }
                 // A worktree claimed through a link before claims recorded the real folder is judged,
                 // and removed, where it really is; the link that named it goes once it points nowhere.
@@ -288,7 +306,9 @@ public enum Claims {
                 let repo: String?
                 if kind == .worktree {
                     guard let linked = Rules.linkedWorktreeRepository(path) else { return result("kept", "not a linked git worktree") }
-                    if case .unsaved(let unsaved) = Rules.worktreeState(worktree: path, repo: linked) {
+                    // Judged before the lock; with --apply, removeWorktree looks again under it just
+                    // before git removes it.
+                    if case .unsaved(let unsaved) = worktreeStates[path] ?? Rules.worktreeState(worktree: path, repo: linked) {
                         return result("kept", "worktree has " + unsaved)
                     }
                     repo = linked
@@ -339,6 +359,64 @@ public enum Claims {
                     return result("removed", detail)
                 } catch {
                     return restore("failed", error.localizedDescription)
+                }
+            }
+            guard case .paths(let named) = selection else { return whole }
+            return whole + insideClaims(named.filter { !claimNames.contains($0) }, index: index, pins: pins)
+        }
+
+        /// Paths named inside a claim the owner holds, not claims of their own: each is removed by the
+        /// rules its claim would be, and the claim stays. Nothing another owner leases or pins goes, a
+        /// worktree goes only through git, and nothing inside a claimed worktree goes at all.
+        func insideClaims(_ named: [String], index: Protection.InUseIndex, pins: Pins) -> [FinishResult] {
+            let owned = live(store).filter { Selection.all.takes($0, owner: owner) && claimKind(of: $0) != nil }
+            let ownIDs = Set(owned.map(\.id))
+            return named.compactMap { given -> FinishResult? in
+                let key = PressroomLeases.pathKey(given)
+                if owned.contains(where: { PressroomLeases.pathKey($0.paths[0]) == key }) { return nil }
+                guard let parent = owned.filter({ Files.contains(PressroomLeases.pathKey($0.paths[0]), key) })
+                    .max(by: { $0.paths[0].count < $1.paths[0].count }), let kind = claimKind(of: parent) else {
+                    return FinishResult(path: given, kind: .scratch, outcome: "kept", detail: "not inside a claim this owner holds")
+                }
+                func result(_ outcome: String, _ detail: String) -> FinishResult {
+                    FinishResult(path: given, kind: kind, outcome: outcome, detail: detail)
+                }
+                // Links resolved, it must still be inside its claim: a link never carries a removal out of it.
+                let path = real(given)
+                guard Files.contains(real(parent.paths[0]), path), path != real(parent.paths[0]) else {
+                    return result("kept", "it resolves to \(path), outside the claim on \(parent.paths[0])")
+                }
+                guard FileManager.default.fileExists(atPath: path) else { return result("gone", "already removed; the claim on \(parent.paths[0]) stays") }
+                if kind == .worktree {
+                    return result("kept", "inside the claimed worktree \(parent.paths[0]): only the whole worktree leaves, through git")
+                }
+                if let by = pins.pinnedBy(path) { return result("kept", "pinned by \(by)") }
+                let finding = Finding(category: .tmp, path: path, tier: .safe, reason: "", action: .delete)
+                if let why = Cleaner.refusal(finding, o) { return result("kept", why) }
+                if let pattern = Protection.exclusion(for: path, o) { return result("kept", "protected by the exclusion list (\(pattern))") }
+                if let why = Claims.blocker(path, except: ownIDs, store.live(), index) { return result("kept", why) }
+                if let why = Protection.inUse(finding, index) ?? Protection.scheduledUse(finding, index, o) { return result("kept", why) }
+                if kind != .cache {
+                    guard let recorded = recordedIdentity(parent.holder), identity(parent.paths[0]) == recorded else {
+                        return result("kept", "\(parent.paths[0]) is not the folder that was claimed (it was moved or replaced)")
+                    }
+                }
+                if let repo = Rules.linkedWorktreeRepository(path) {
+                    if case .unsaved(let unsaved) = Rules.worktreeState(worktree: path, repo: repo) {
+                        return result("kept", "worktree has " + unsaved)
+                    }
+                    guard apply else { return result("would-remove", "clean worktree of \(repo); the claim on \(parent.paths[0]) stays") }
+                    let removed = Rules.removeWorktree(path, repo: repo)
+                    return removed.ok ? result("removed", "git worktree remove; \(removed.detail); the claim on \(parent.paths[0]) stays")
+                        : result(removed.detail.hasPrefix("kept") ? "kept" : "failed", removed.detail)
+                }
+                if let why = Rules.gitSees(path) { return result("kept", why) }
+                guard apply else { return result("would-remove", "inside the \(kind.rawValue) claim on \(parent.paths[0]), which stays") }
+                do {
+                    try FileManager.default.removeItem(atPath: path)
+                    return result("removed", "inside the \(kind.rawValue) claim on \(parent.paths[0]), which stays")
+                } catch {
+                    return result("failed", error.localizedDescription)
                 }
             }
         }
@@ -427,7 +505,15 @@ struct ClaimStore {
         let descriptor = open(folder.appendingPathComponent("devdisk-claims.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw ClaimError("cannot open the claim lock") }
         defer { close(descriptor) }
-        guard flock(descriptor, LOCK_EX) == 0 else { throw ClaimError("cannot take the claim lock") }
+        if flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            // Another devdisk holds it; say so when it is slow, so a long wait is never a mystery.
+            let started = Date()
+            guard flock(descriptor, LOCK_EX) == 0 else { throw ClaimError("cannot take the claim lock") }
+            trace("waited for the claim lock", since: started)
+            if Date().timeIntervalSince(started) > 5 {
+                FileHandle.standardError.write(Data("devdisk: waited \(Int(Date().timeIntervalSince(started)))s for another devdisk's claim lock\n".utf8))
+            }
+        }
         return try body()
     }
 
@@ -489,7 +575,9 @@ enum ClaimCommand {
         Give up claims on these paths now, mid-session. Removes nothing, ever: the files stay.
     devdisk finish [<path>...] [--owner ID | --hook] [--scope NAME | --all] [--apply] [--json]
         Remove what the owner claimed (only the named paths, when given): build and scratch folders, and worktrees that are clean and
-        merged or pushed. A dry run unless --apply. With no scope, finishes the owner's
+        merged or pushed. A dry run unless --apply. A named path inside one of the owner's build,
+        scratch or cache claims goes by the same rules and the claim stays; inside a claimed
+        worktree nothing goes but the whole worktree. With no scope, finishes the owner's
         unscoped claims. --all includes every scope. --hook reads the owner from a Claude Code
         SessionEnd hook on standard input and includes every scope.
         A build or scratch claim holding any git repository is kept. The daemon prunes builds made from what it removes when it
