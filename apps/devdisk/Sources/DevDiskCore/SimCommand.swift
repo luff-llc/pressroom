@@ -6,7 +6,7 @@ enum SimCommand {
 
     USAGE
       devdisk sim status  [--json]
-      devdisk sim acquire --owner <id> --device-type <name> [--runtime <name>] [--boot] [--ttl 1h]
+      devdisk sim acquire --owner <id> --device-type <name> [--runtime <name>] [--boot] [--stock] [--ttl 1h]
                           [--wait [--timeout 30]] [--json]
       devdisk sim renew   (--lease <id> | --owner <id>) [--ttl 1h]
       devdisk sim release (--lease <id> | --udid <udid> | --owner <id> [--all]) [--erase] [--keep-booted]
@@ -47,6 +47,12 @@ enum SimCommand {
     reap     releases leases whose simulator has been idle (see below), shuts down unleased
              simulators booted longer than --idle, and deletes temporary (name contains temp/tmp)
              or unbootable ones. A dry run unless --apply is given.
+
+    SLIM OR STOCK
+      A lease is slim (simslim's LUFF profile) unless --stock, or DEVDISK_SIM_SLIM=0, asks for
+      stock. acquire and run prefer a free device already in that state and turn one over only
+      while it is shut down and nobody holds it; a booted device is never turned. Every slim and
+      unslim is logged: `devdisk sim status --history <device>` shows a device's.
 
     LEASES
       A lease lasts --ttl, or $DEVDISK_SIM_TTL, default 1h; `renew` extends it.
@@ -124,6 +130,8 @@ enum SimCommand {
         var owner: String?, deviceType: String?, runtime: String?, udid: String?, leaseID: String?
         var json = false, boot = false, apply = false, erase = false, keepBooted = false, all = false
         var wait: TimeInterval?
+        var flavor = Slim.defaultFlavor, history: String?
+        let slimLog = SlimLog(url: store.url.deletingLastPathComponent().appendingPathComponent("sim-slim.log"))
 
         func fail(_ message: String) -> Int32 {
             FileHandle.standardError.write(Data("devdisk: \(message)\n".utf8))
@@ -135,6 +143,11 @@ enum SimCommand {
             switch flag {
             case "--json": json = true
             case "--boot": boot = true
+            case "--stock": flavor = .stock
+            case "--slim": flavor = .slim
+            case "--history":
+                guard let device = value() else { return fail("--history needs a device name or UDID") }
+                history = device
             case "--apply": apply = true
             case "--erase": erase = true
             case "--keep-booted": keepBooted = true
@@ -183,6 +196,16 @@ enum SimCommand {
         do {
             switch verb {
             case "status":
+                if let history {
+                    let entries = slimLog.entries(for: history)
+                    if json { emit(entries); return 0 }
+                    if entries.isEmpty { print("no slim or unslim recorded for \(history)"); return 0 }
+                    let format = ISO8601DateFormatter()
+                    for e in entries {
+                        print("\(format.string(from: e.at))  \(e.name)  \(e.from) -> \(e.to)\(e.ok ? "" : " (failed)")  \(e.owner)  \(e.reason)")
+                    }
+                    return 0
+                }
                 let devices = SimHost.devices()
                 let processes = SimHost.processes()
                 let usage = SimPlanner.usage(psOutput: processes ?? "")
@@ -238,7 +261,8 @@ enum SimCommand {
                     var device: SimDevice
                     func choose() -> Result<SimDevice?, Refusal> {
                         switch SimPlanner.pick(devices: devices, leases: leases, owner: owner, deviceType: resolved.type,
-                                               runtime: resolved.runtime, limits: limits, now: now, inUse: inUse) {
+                                               runtime: resolved.runtime, limits: limits, now: now, inUse: inUse,
+                                               want: flavor, flavor: Slim.state) {
                         case .reuse(let d):
                             return .success(d)
                         case .create(let name):
@@ -269,6 +293,21 @@ enum SimCommand {
                         case .success(let d?): device = d
                         case .success(nil): return .failure(Refusal(error: "pool-full", message: "no pooled \(deviceType) simulator is free", holders: [], unownedBooted: []))
                         }
+                    }
+                    // Slim or stock is part of the request. A shut-down device in the other state is
+                    // turned over now, before anyone holds it; a slim lease that boots is slimmed as
+                    // it boots instead, which saves a boot.
+                    let haveSlimslim = Slim.tool() != nil
+                    let want: SimFlavor = flavor == .slim && !haveSlimslim ? .stock : flavor
+                    if flavor == .slim, !haveSlimslim, Slim.state(device) == SimFlavor.stock.rawValue {
+                        slimLog.append(.init(device: device, from: "stock", to: .slim, owner: owner,
+                                             reason: "slim lease, but simslim is not installed: handed out stock", ok: false))
+                    }
+                    if !device.isBooted, !(boot && want == .slim),
+                       !Slim.turn(device, to: want, owner: owner, reason: "\(want.rawValue) lease", timeout: limits.bootTimeout, log: slimLog) {
+                        return .failure(Refusal(error: "turn-failed",
+                                                message: "simslim could not turn \(device.name) \(want.rawValue); see `devdisk sim status --history \(device.name)`",
+                                                holders: [], unownedBooted: []))
                     }
                     if boot, !device.isBooted {
                         var reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
@@ -318,10 +357,13 @@ enum SimCommand {
                             let booting = device
                             let booted = SimPlanner.bootWithRetry(
                                 boot: {
-                                    // Slim first; whatever simslim did, the same wait for SpringBoard
-                                    // decides. If it failed, the device boots stock.
-                                    if !Slim.boot(booting, timeout: limits.bootTimeout) {
-                                        _ = SimHost.simctl("shutdown", booting.udid)
+                                    // A slim lease is slimmed as it boots; the same wait for SpringBoard
+                                    // decides either way. A slim boot that failed is not handed out stock.
+                                    if want == .slim, booting.runtime.contains("iOS") {
+                                        guard Slim.boot(booting, owner: owner, timeout: limits.bootTimeout, log: slimLog) else {
+                                            _ = SimHost.simctl("shutdown", booting.udid)
+                                            return false
+                                        }
                                     }
                                     return SimHost.bootAndWait(booting, timeout: limits.bootTimeout)
                                 },

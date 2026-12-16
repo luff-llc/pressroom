@@ -161,6 +161,88 @@ final class DevDiskTests: XCTestCase {
         Lease(owner: owner, kind: .simulator, id: udid, createdAt: Date(), expiresAt: Date().addingTimeInterval(hours * 3600))
     }
 
+    /// A lease asks for slim or stock. acquire prefers a free device already in that state,
+    /// turns over only a shut-down one, never a booted one, and logs every turn.
+    func testALeaseGetsTheSlimOrStockItAskedFor() throws {
+        let root = base.appendingPathComponent("overrides").path
+        let saved = Slim.overrideRoot
+        Slim.overrideRoot = root
+        defer { Slim.overrideRoot = saved }
+        func setState(_ udid: String, slim: Bool) {
+            let folder = root + "/com.apple.CoreSimulator.SimDevice.\(udid)"
+            try? fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+            let entries = Dictionary(uniqueKeysWithValues: (0..<(slim ? 150 : 0)).map { ("com.apple.d\($0)", true) })
+            let data = try! PropertyListSerialization.data(fromPropertyList: entries, format: .xml, options: 0)
+            try! data.write(to: URL(fileURLWithPath: folder + "/disabled.plist"))
+        }
+        // simslim stand-in: `on` writes a slim override store, `off` a stock one.
+        var calls: [[String]] = []
+        let simslim: Slim.Runner = { arguments, _ in
+            calls.append(arguments)
+            setState(arguments[1], slim: arguments[0] == "on")
+            return 0
+        }
+        let log = SlimLog(url: base.appendingPathComponent("sim-slim.log"))
+        let slim = device("devdisk-iPhone-18-Pro-1", "U1")
+        let stock = device("devdisk-iPhone-18-Pro-2", "U2")
+        setState("U1", slim: true)
+        setState("U2", slim: false)
+
+        // A stock lease on a slim device ends up stock; a slim lease on a stock device ends up slim.
+        XCTAssertTrue(Slim.turn(slim, to: .stock, owner: "gate", reason: "stock lease", timeout: 60, log: log, run: simslim))
+        XCTAssertEqual(Slim.state(slim), "stock")
+        XCTAssertEqual(calls.last?.prefix(2), ["off", "U1"])
+        XCTAssertTrue(calls.last?.contains("--preserve-boot-state") ?? false, "left shut down")
+        XCTAssertTrue(Slim.turn(stock, to: .slim, owner: "taupe", reason: "slim lease", timeout: 60, log: log, run: simslim))
+        XCTAssertEqual(Slim.state(stock), "slim")
+        XCTAssertEqual(calls.last?.prefix(2), ["on", "U2"])
+
+        // Already in the wanted state: nothing runs, nothing is logged.
+        let before = calls.count
+        XCTAssertTrue(Slim.turn(stock, to: .slim, owner: "taupe", reason: "slim lease", timeout: 60, log: log, run: simslim))
+        XCTAssertEqual(calls.count, before)
+
+        // A booted device is never turned, whatever is asked.
+        var running = slim
+        running.state = "Booted"
+        XCTAssertFalse(Slim.turn(running, to: .slim, owner: "x", reason: "slim lease", timeout: 60, log: log, run: simslim))
+        XCTAssertEqual(calls.count, before)
+        XCTAssertEqual(Slim.state(slim), "stock")
+
+        // The log: device, from, to, owner, reason; by name or UDID.
+        let entries = log.entries()
+        XCTAssertEqual(entries.map { "\($0.name) \($0.from)->\($0.to) \($0.owner) \($0.reason) \($0.ok)" }, [
+            "devdisk-iPhone-18-Pro-1 slim->stock gate stock lease true",
+            "devdisk-iPhone-18-Pro-2 stock->slim taupe slim lease true",
+        ])
+        XCTAssertEqual(log.entries(for: "devdisk-iphone-18-pro-1").count, 1)
+        XCTAssertEqual(log.entries(for: "U2").map(\.to), ["slim"])
+
+        // pick prefers a free device already in the wanted state, booted first, and never hands out
+        // a booted one in the other state.
+        var limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
+        limits.poolMax = 3
+        let flavors = ["A": "slim", "B": "stock", "C": "stock"]
+        let a = device("devdisk-iPhone-18-Pro-1", "A", state: "Booted")
+        let b = device("devdisk-iPhone-18-Pro-2", "B")
+        let c = device("devdisk-iPhone-18-Pro-3", "C", state: "Booted")
+        func pick(_ devices: [SimDevice], _ want: SimFlavor) -> String {
+            switch SimPlanner.pick(devices: devices, leases: [], owner: "me", deviceType: "T.iPhone-18-Pro", runtime: "R.iOS-27-0",
+                                   limits: limits, now: Date(), want: want, flavor: { flavors[$0.udid] }) {
+            case .reuse(let d): return d.udid
+            case .create(let name): return "create " + name
+            case .full: return "full"
+            }
+        }
+        XCTAssertEqual(pick([a, b, c], .stock), "C", "booted and stock")
+        XCTAssertEqual(pick([a, b], .stock), "B", "shut down and stock before turning anything")
+        XCTAssertEqual(pick([a, b, c], .slim), "A")
+        XCTAssertEqual(pick([b, c], .slim), "B", "a shut-down stock device can be turned; the booted one cannot")
+        XCTAssertEqual(pick([a], .stock), "create devdisk-iPhone-18-Pro-2", "the only free device is booted slim: make one")
+        limits.poolMax = 1
+        XCTAssertEqual(pick([a], .stock), "full", "or wait, at the cap")
+    }
+
     func testPickReusesPoolBeforeCreating() {
         var limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
         limits.poolMax = 2

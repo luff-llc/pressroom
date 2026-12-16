@@ -130,16 +130,25 @@ public enum SimPlanner {
         leases.filter { $0.kind == .simulator && $0.expiresAt > now }
     }
 
+    /// `flavor` says whether a device is "slim" or "stock" (nil: it has no such state); with
+    /// `want`, a free device already in that state comes first, booted before shut down, then a
+    /// shut-down one acquire can turn over. A booted free device in the other state is never
+    /// handed out: it cannot be turned over while it runs.
     public static func pick(devices: [SimDevice], leases: [Lease], owner: String, deviceType: String,
-                            runtime: String, limits: SimLimits, now: Date, inUse: Set<String> = []) -> Pick {
+                            runtime: String, limits: SimLimits, now: Date, inUse: Set<String> = [],
+                            want: SimFlavor? = nil, flavor: (SimDevice) -> String? = { _ in nil }) -> Pick {
         let live = active(leases, now: now)
         let pool = devices.filter { $0.isPooled && $0.isAvailable && $0.deviceType == deviceType && $0.runtime == runtime }
         // Every acquire is a lease of its own: an owner that already holds a device gets another one,
         // so two runs under one owner never share a simulator (and one's release cannot end the other's).
         // A device something is using now is never handed out, leased or not.
         let free = pool.filter { d in !live.contains { $0.id == d.udid } && !inUse.contains(d.udid) }
+        func matches(_ d: SimDevice) -> Bool { want.map { w in flavor(d).map { $0 == w.rawValue } ?? true } ?? true }
         // A booted free device is already warm; prefer it over booting another.
-        if let device = free.first(where: \.isBooted) ?? free.first { return .reuse(device) }
+        if let device = free.first(where: { $0.isBooted && matches($0) }) ?? free.first(where: { !$0.isBooted && matches($0) })
+            ?? free.first(where: { !$0.isBooted }) {
+            return .reuse(device)
+        }
         if pool.count >= limits.poolMax {
             return .full(holders: live.filter { lease in pool.contains { $0.udid == lease.id } })
         }
