@@ -556,11 +556,14 @@ pub struct Prune<'a> {
     pub as_json: bool,
     pub holder: &'a str,
     pub inside: bool,
+    /// Bytes still needed: a lane loses no more than this, whatever its budget. None: down to
+    /// the budget.
+    pub need: Option<u64>,
 }
 
 impl<'a> Prune<'a> {
     pub fn daemon(holder: &'a str) -> Self {
-        Self { only: None, apply: true, as_json: false, holder, inside: true }
+        Self { only: None, apply: true, as_json: false, holder, inside: true, need: None }
     }
 }
 
@@ -628,9 +631,12 @@ pub fn prune_for_need(
     configured: Option<u64>,
     ask_daemon: &dyn Fn(&Value) -> Result<Value, String>,
 ) -> u64 {
-    let steps = std::iter::once(configured).chain(NEED_STEPS_GB.iter().map(|gb| Some(gb * GB)));
+    let steps = std::iter::once((configured, false)).chain(NEED_STEPS_GB.iter().map(|gb| (Some(gb * GB), true)));
     let mut freed = 0;
-    for budget in steps {
+    for (budget, lowered) in steps {
+        // Below its budget a lane gives only what is needed: the rest is builds in use.
+        let left = if options.apply { need.saturating_sub(freed) } else { need };
+        let options = Prune { need: lowered.then_some(left), ..options };
         let this = prune_with(layout, options, None, &[], budget, true, ask_daemon);
         // Applied, the steps add up; dry, each is measured from the same lanes.
         freed = if options.apply { freed + this } else { freed.max(this) };
@@ -654,7 +660,7 @@ pub fn prune_with(
     short: bool,
     ask_daemon: &dyn Fn(&Value) -> Result<Value, String>,
 ) -> u64 {
-    let Prune { only, apply, as_json, holder, inside } = options;
+    let Prune { only, apply, as_json, holder, inside, need } = options;
     let quiet = short || inside;
     let store = Store::new(layout.leases());
     let live = store.live(now());
@@ -674,6 +680,9 @@ pub fn prune_with(
         let duplicate = lane::is_copy(&copies, &folder.path);
         let lane_budget = lane::budget(budget, &folder.path, total_disk, duplicate);
         for (k, path) in paths.iter().enumerate() {
+            if need.is_some_and(|need| freed_all >= need) {
+                break;
+            }
             let normal = lease::normalise(path, Path::new("/"));
             // Rule 41 visits one slot at a time. All slots still count towards the budget.
             if slot.is_some_and(|s| s != normal.as_path()) {
@@ -736,8 +745,10 @@ pub fn prune_with(
             );
             let mut prunable = vec![false; all.len()];
             prunable[0] = true;
+            let total: u64 = all.iter().map(|s| s.bytes).sum();
+            let floor = need.map_or(0, |need| total.saturating_sub(need.saturating_sub(freed_all)));
             let ask_plan = prune::Ask {
-                budget: Some(lane_budget),
+                budget: Some(lane_budget.max(floor)),
                 protect: job.as_ref().map(|(tree, _)| tree.as_path()),
                 given_up,
                 gone: &prune::is_gone,

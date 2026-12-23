@@ -139,9 +139,12 @@ public enum Cleaner {
                     result.detail = "kept simulator because its leases could not be checked"
                 }
             case .command(let argv):
-                let run = Shell.run(argv[0], Array(argv.dropFirst()))
+                let run = Shell.run(argv[0], Array(argv.dropFirst()), includeStderr: true)
                 result.outcome = run.status == 0 ? "removed" : "failed"
-                if run.status != 0 { result.detail = "`\(argv.joined(separator: " "))` exited \(run.status)" }
+                if run.status != 0 {
+                    let said = run.output.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(300)
+                    result.detail = "`\(argv.joined(separator: " "))` exited \(run.status)" + (said.isEmpty ? "" : ": \(said)")
+                }
             case .none:
                 result.outcome = "skipped"
             }
@@ -189,7 +192,8 @@ public enum Cleaner {
 
     private static func log(_ result: CleanResult, home: URL) {
         let url = home.appendingPathComponent("Library/Logs/devdisk.log")
-        let line = "\(ISO8601DateFormatter().string(from: Date())) \(result.outcome) \(result.bytes) \(result.path)\n"
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(result.outcome) \(result.bytes) \(result.path)"
+            + (result.outcome == "failed" ? " (\(result.detail))" : "") + "\n"
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let handle = try? FileHandle(forWritingTo: url) {
             handle.seekToEndOfFile()

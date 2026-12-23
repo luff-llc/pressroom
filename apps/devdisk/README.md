@@ -169,12 +169,12 @@ seven days. Claim the same path again with the same owner and scope to renew it.
 one scope or `--all` for every scope. Kept paths retain their claims.
 
 A folder of reusable entries, such as a CI runner's worktrees or build caches, takes a
-cache claim: `devdisk claim DIR --kind cache --keep-days 3 --ttl 3650d`. The folder stays
-claimed; each direct child counts as used at the newer of its mtime and a `.devdisk-used`
+cache claim: `devdisk claim DIR --kind cache --keep-days 3`. The folder stays claimed until
+`devdisk release DIR`, whatever session claimed it; each direct child counts as used at the newer of its mtime and a `.devdisk-used`
 stamp inside it (`touch DIR/ENTRY/.devdisk-used` when reusing one). A child unused for more
 than the keep-days, not leased by a running job and, if it is a git worktree, clean with its
 commit merged or pushed (for a bare mirror, on one of its branches), is safe for
-`devdisk clean`. `finish` only drops a cache claim. Never claim copies that cannot be
+`devdisk clean`. `finish` leaves the claim standing. Never claim copies that cannot be
 fetched again as cache.
 
 Upgrading from devdisk 0.9, in this order, once per machine:

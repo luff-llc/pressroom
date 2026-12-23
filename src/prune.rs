@@ -28,7 +28,7 @@ pub const ORIGINS: &str = "pressroom-origins.json";
 pub const SIZE: &str = "pressroom-size";
 
 /// How much of one set's files is searched for its origin, at most.
-const SEARCH_BYTES: u64 = 512 << 20;
+const SEARCH_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -81,6 +81,8 @@ pub enum Why {
     Copy,
     /// A dependency no build left in its slot is built on.
     Unneeded,
+    /// Over budget, and no work tree can be read from it.
+    Untraced,
 }
 
 impl Why {
@@ -91,6 +93,7 @@ impl Why {
             Why::Unused => "unused",
             Why::Copy => "copy",
             Why::Unneeded => "unneeded",
+            Why::Untraced => "untraced",
         }
     }
 }
@@ -183,7 +186,7 @@ fn unneeded(slots: &[Slot], prunable: &[bool], taken: &HashSet<(usize, usize)>) 
 }
 
 /// Rule 33. `slots` is every slot of one lane; only those `prunable` say lose anything.
-/// Sets with no origin are picked only as dependencies nothing left uses.
+/// A dependency is picked only once nothing left uses it.
 pub fn plan(slots: &[Slot], prunable: &[bool], ask: &Ask) -> Vec<Pick> {
     let mut picks: Vec<Pick> = Vec::new();
     let mut taken: HashSet<(usize, usize)> = HashSet::new();
@@ -267,12 +270,14 @@ pub fn plan(slots: &[Slot], prunable: &[bool], ask: &Ask) -> Vec<Pick> {
         return picks;
     }
 
-    // Whole origins, the least recently used first; never the asker's own.
-    let mut last: HashMap<PathBuf, u64> = HashMap::new();
+    // Then whole origins and, one at a time, the builds no origin can be read from (linked
+    // binaries, incremental folders and stripped libraries often name none), the least recently
+    // used first; never the asker's own origin.
+    let mut last: HashMap<&Path, u64> = HashMap::new();
     for slot in slots {
         for set in &slot.sets {
             if let Some(origin) = &set.origin {
-                let at = last.entry(origin.clone()).or_insert(0);
+                let at = last.entry(origin).or_insert(0);
                 *at = (*at).max(set.newest);
             }
         }
@@ -286,26 +291,42 @@ pub fn plan(slots: &[Slot], prunable: &[bool], ask: &Ask) -> Vec<Pick> {
             }
         }
     }
-    let mut origins: Vec<(u64, PathBuf)> = last
-        .into_iter()
-        .filter(|(origin, _)| !ask.protect.is_some_and(|p| related(origin, p)))
-        .map(|(origin, at)| (at, origin))
-        .collect();
-    origins.sort();
-    for (_, origin) in origins {
+    let mut by_origin: HashMap<&Path, Vec<(usize, usize)>> = HashMap::new();
+    let mut groups: Vec<(u64, Why, Vec<(usize, usize)>)> = Vec::new();
+    for (si, i, set) in candidates() {
+        if taken.contains(&(si, i)) {
+            continue;
+        }
+        match &set.origin {
+            Some(o) if ask.protect.is_some_and(|p| related(o, p)) => {}
+            Some(o) => by_origin.entry(o).or_default().push((si, i)),
+            None if set.dependency => {}
+            None => groups.push((set.newest, Why::Untraced, vec![(si, i)])),
+        }
+    }
+    groups.extend(by_origin.into_iter().map(|(o, sets)| (last[o], Why::Unused, sets)));
+    groups.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
+    // What a build leaves unneeded is looked for after each origin, and after this many
+    // untraced builds: the look reads the whole slot, and there can be thousands.
+    const UNTRACED_BATCH: usize = 100;
+    let mut since = 0;
+    for (_, why, sets) in groups {
         if !over(total) {
             break;
         }
-        let sets: Vec<(usize, usize)> = candidates()
-            .filter(|(_, _, set)| set.origin.as_deref() == Some(origin.as_path()))
-            .map(|(si, i, _)| (si, i))
-            .collect();
         for (si, i) in sets {
-            take(&mut picks, &mut taken, &mut total, si, i, Why::Unused);
+            take(&mut picks, &mut taken, &mut total, si, i, why);
         }
-        for (si, i) in unneeded(slots, prunable, &taken) {
-            take(&mut picks, &mut taken, &mut total, si, i, Why::Unneeded);
+        since += 1;
+        if why == Why::Unused || since >= UNTRACED_BATCH {
+            since = 0;
+            for (si, i) in unneeded(slots, prunable, &taken) {
+                take(&mut picks, &mut taken, &mut total, si, i, Why::Unneeded);
+            }
         }
+    }
+    for (si, i) in unneeded(slots, prunable, &taken) {
+        take(&mut picks, &mut taken, &mut total, si, i, Why::Unneeded);
     }
     picks
 }
@@ -857,6 +878,7 @@ pub fn scan(slot: &Path, known: &Known) -> Slot {
         // Crate name → sources its `.d` files name, for the incremental folders below.
         let mut crate_sources: HashMap<String, Vec<String>> = HashMap::new();
         let mut unit_sets = Vec::new();
+        let mut read_before: HashSet<String> = HashSet::new();
         for (name, fingerprint) in names(&profile.join(".fingerprint")) {
             let Some(hash) = unit_hash(&name) else {
                 continue;
@@ -901,11 +923,12 @@ pub fn scan(slot: &Path, known: &Known) -> Slot {
                     }
                 }
             }
-            // An origin read before is kept; one not found is looked for again, so a
-            // better search finds what an older one missed.
+            // What was read before stands while the files are unchanged, a miss too: looking
+            // again reads every file of the set, and a full lane has thousands.
             let origin = match known.get(&name) {
-                Some((origin, at)) if *at == newest && !origin.is_empty() => {
-                    Some(PathBuf::from(origin))
+                Some((origin, at)) if *at == newest => {
+                    read_before.insert(name.clone());
+                    (!origin.is_empty()).then(|| PathBuf::from(origin))
                 }
                 // Only a workspace's own crates name their sources relatively; a registry
                 // or git dependency names them in full and belongs to no one worktree.
@@ -943,8 +966,8 @@ pub fn scan(slot: &Path, known: &Known) -> Slot {
             let (bytes, newest) = measure(&dir);
             let set_name = format!("{}/incremental/{name}", rel(&profile));
             let origin = match known.get(&set_name) {
-                Some((origin, at)) if *at == newest && !origin.is_empty() => {
-                    Some(PathBuf::from(origin))
+                Some((origin, at)) if *at == newest => {
+                    (!origin.is_empty()).then(|| PathBuf::from(origin))
                 }
                 _ => crate_sources.get(&krate).and_then(|sources| {
                     let mut sources = sources.clone();
@@ -973,7 +996,10 @@ pub fn scan(slot: &Path, known: &Known) -> Slot {
         }
         // A test or binary whose own files name no tree takes the tree of the incremental
         // folder its objects came from.
-        for unit in unit_sets.iter_mut().filter(|u| u.origin.is_none() && !u.dependency) {
+        for unit in unit_sets
+            .iter_mut()
+            .filter(|u| u.origin.is_none() && !u.dependency && !read_before.contains(&u.name))
+        {
             unit.origin = incremental_named(&unit.paths).and_then(|inc| incremental_origin.get(&inc).cloned());
         }
         sets.extend(unit_sets);
@@ -1417,7 +1443,7 @@ mod tests {
     }
 
     #[test]
-    fn origins_are_read_as_rustc_writes_them_and_a_miss_is_looked_for_again() {
+    fn origins_are_read_as_rustc_writes_them_and_a_miss_stands_until_the_files_change() {
         let slot = temp("origins");
         build(&slot, "/work/colophon-wt/c", "00000000000000c1", "0cccccccccccc", "");
         let d = slot.join("target/debug");
@@ -1432,16 +1458,17 @@ mod tests {
             b"crates/colophon-ffi/src/lib.rs\x00/elsewhere/entirely\x00",
         );
         let first = scan(&slot, &Known::new());
-        // An earlier search that found nothing is not taken as the answer.
-        let missed: Known = first
-            .sets
-            .iter()
-            .map(|set| (set.name.clone(), (String::new(), set.newest)))
-            .collect();
-        for scanned in [first, scan(&slot, &missed)] {
+        // A search that found nothing is not made again while the files are as they were, and is
+        // once they change.
+        let missed = |newest: u64| -> Known {
+            first.sets.iter().map(|set| (set.name.clone(), (String::new(), set.newest + newest))).collect()
+        };
+        let here = Some(Path::new("/work/colophon-wt/c"));
+        for (known, origin) in [(Known::new(), here), (missed(0), None), (missed(1), here)] {
+            let scanned = scan(&slot, &known);
             for name in ["debug/colophon-ffi-00000000000000c1", "debug/incremental/colophon_ffi-0cccccccccccc"] {
                 let set = scanned.sets.iter().find(|s| s.name == name).unwrap();
-                assert_eq!(set.origin.as_deref(), Some(Path::new("/work/colophon-wt/c")), "{name}");
+                assert_eq!(set.origin.as_deref(), origin, "{name}");
             }
         }
         let _ = fs::remove_dir_all(&slot);
@@ -1629,6 +1656,43 @@ mod tests {
         let picked = plan_for(&[scanned], Some(0), None, &[]);
         assert!(!picked.iter().any(|(n, _)| n.contains("serde")));
         let _ = fs::remove_dir_all(&slot);
+    }
+
+    #[test]
+    fn over_budget_builds_with_no_origin_go_too_the_oldest_first() {
+        let set = |name: &str, origin: Option<&str>, newest: u64, own: Option<u64>, deps: &[u64]| Set {
+            kind: Kind::Unit,
+            name: name.into(),
+            key: name.into(),
+            origin: origin.map(PathBuf::from),
+            paths: vec![],
+            bytes: 10,
+            newest,
+            dependency: own.is_some(),
+            own,
+            deps: deps.to_vec(),
+        };
+        let slot = Slot {
+            bytes: 50,
+            sets: vec![
+                set("recent", None, 400, None, &[]),
+                set("tree", Some("/work/colophon-wt/a"), 200, None, &[]),
+                set("oldest", None, 100, None, &[7]),
+                set("mine", Some("/work/colophon-wt/me"), 50, None, &[]),
+                set("serde", None, 10, Some(7), &[]),
+            ],
+            ..Slot::default()
+        };
+        let mine = Path::new("/work/colophon-wt/me");
+        let picked = |budget| plan_for(std::slice::from_ref(&slot), Some(budget), Some(mine), &[]);
+        assert!(picked(50).is_empty());
+        // The oldest goes, and the dependency only it was built on.
+        let first = [("oldest".to_string(), "untraced"), ("serde".to_string(), "unneeded")];
+        assert_eq!(picked(40), first);
+        // By last use, whether or not the origin is known; the asking job's own tree stays.
+        let all: Vec<String> = picked(0).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(all, ["oldest", "recent", "serde", "tree"]);
+        assert!(!picked(20).iter().any(|(name, _)| name == "recent"));
     }
 
     #[test]

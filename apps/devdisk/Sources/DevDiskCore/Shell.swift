@@ -47,6 +47,9 @@ enum Shell {
         process.standardInput = stdin ?? FileHandle.nullDevice
         do { try process.run() } catch { return ShellResult(status: 127, output: "") }
         if let stdin, let input {
+            // A tool that ends before it has read everything (one stopped at its timeout, on a
+            // busy machine) must fail the write, not kill devdisk with SIGPIPE.
+            _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
             // Written on its own thread, so a tool that answers as it reads cannot block us.
             Thread.detachNewThread {
                 try? stdin.fileHandleForWriting.write(contentsOf: input)

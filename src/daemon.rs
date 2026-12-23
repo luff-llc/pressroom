@@ -182,6 +182,9 @@ struct Shared {
     store: Store,
 }
 
+/// Room the cleaner is asked for beyond what is needed (rule 38).
+const CLEAN_SPARE: u64 = 5 * GB;
+
 impl Shared {
     /// Keep the line in `line.json`, in order, so a daemon that replaces this one gives each
     /// waiting `run` back its place when it rejoins (rule 22).
@@ -247,7 +250,9 @@ impl Shared {
                 ("freedBytes", n64(pruned)),
                 ("secs", n64(started.elapsed().as_secs())),
             ]);
-            let still = need.saturating_sub(pruned);
+            // Devdisk's safe findings cost nobody anything, so it is asked for room to spare:
+            // freeing the exact shortfall leaves the disk at the floor, short again at once.
+            let still = need.saturating_add(CLEAN_SPARE).saturating_sub(pruned);
             let mut freed = pruned;
             if let (Some(program), true) = (program, still > 0) {
                 let (cleaned, exit) = crate::cleaner::run(&program, &shared.layout.home, still);

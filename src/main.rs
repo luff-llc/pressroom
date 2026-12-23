@@ -413,7 +413,7 @@ fn main() {
             }
             client::prune(
                 &layout,
-                client::Prune { only: only.as_deref(), apply, as_json, holder: &holder, inside: false },
+                client::Prune { only: only.as_deref(), apply, as_json, holder: &holder, inside: false, need: None },
                 &origins,
                 budget,
                 need,
