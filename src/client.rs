@@ -676,7 +676,10 @@ pub fn prune_with(
         if only.is_some_and(|o| o != name && o != folder.repo) {
             continue;
         }
-        let paths = prune::slots(&folder.path);
+        // The least recently used slot loses builds first: a job takes the lowest free slot, so
+        // the others served only work that ran side by side.
+        let mut paths = prune::slots(&folder.path);
+        paths.sort_by_cached_key(|p| prune::read_uses(p).into_values().max().unwrap_or(0));
         let duplicate = lane::is_copy(&copies, &folder.path);
         let lane_budget = lane::budget(budget, &folder.path, total_disk, duplicate);
         for (k, path) in paths.iter().enumerate() {

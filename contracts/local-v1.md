@@ -359,7 +359,7 @@ that copies another).
     being freed and for how long, then what was freed, how much is still needed and when
     the next check is.
 40. Before the cleaner, the daemon prunes its own lanes, as `prune --apply` does (rules 33
-    and 34): one free slot at a time, each under a `prune` lease (holder `pressroom:disk`),
+    and 34): one free slot at a time, the least recently used first, each under a `prune` lease (holder `pressroom:disk`),
     skipping a slot a job or lease holds. Disk being short, older builds go whatever the
     budget; whole worktrees' builds go only over the lane's budget (rule 33). It records
     `lanes_pruned` with `needBytes`, `freedBytes` and `secs`, then runs the cleaner for
