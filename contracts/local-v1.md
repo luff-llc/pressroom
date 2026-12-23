@@ -273,8 +273,10 @@ each, and for each version of it, long after the worktree is gone.
 
 32. **What a slot holds.** A slot's build output is made of sets, each left by one build:
     a Cargo unit (its `.fingerprint/<package>-<hash>` folder and every file in `deps`,
-    `examples` and `build` that carries the hash) or one `incremental/<crate>-<id>`
-    folder. A set's origin is the workspace folder it was built from, read from its own
+    `examples` and `build` that carries the hash), one `incremental/<crate>-<id>`
+    folder, or the object files one build of a library crate left in `deps` with no hash in
+    their names (`<crate>.<unit>.<build>.rcgu.o`). Target folders inside the target
+    (`apple/<triple>/...`) are read too. A set's origin is the workspace folder it was built from, read from its own
     files: the `.d` file names the sources relative to the workspace, and the compiled
     output names them with the workspace in front. A set built from a registry or git
     dependency, or whose origin cannot be read, or whose origin would be fewer than three

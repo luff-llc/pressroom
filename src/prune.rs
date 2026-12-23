@@ -434,21 +434,33 @@ pub fn size_on_disk(path: &Path) -> u64 {
 }
 
 /// The folders under a target that Cargo builds a profile in: those with a `.fingerprint`.
+/// Scripts put whole target folders inside the target (`target/apple/<triple>/<triple>/release`),
+/// so they are looked for a few folders down; a profile holds no other.
 fn profiles(target: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for (_, a) in names(target) {
-        if a.join(".fingerprint").is_dir() {
-            out.push(a.clone());
-        }
-        if a.is_dir() {
-            for (_, b) in names(&a) {
-                if b.join(".fingerprint").is_dir() {
-                    out.push(b);
-                }
+    fn look(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+        for (_, path) in names(dir) {
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            if path.join(".fingerprint").is_dir() {
+                out.push(path);
+            } else if depth > 1 {
+                look(&path, depth - 1, out);
             }
         }
     }
+    let mut out = Vec::new();
+    look(target, 4, &mut out);
     out
+}
+
+/// The crate and build of an object file with no unit hash,
+/// `<crate>.<codegen unit>.<build>.rcgu.o`: a crate built as a dynamic or static library gets
+/// its output names without the hash, and each build leaves a new set of these beside the last.
+fn unhashed_object(file: &str) -> Option<(&str, &str)> {
+    let mut parts = file.strip_suffix(".rcgu.o")?.split('.');
+    let (krate, _unit, build) = (parts.next()?, parts.next()?, parts.next()?);
+    (parts.next().is_none() && !krate.is_empty() && !build.is_empty()).then_some((krate, build))
 }
 
 /// The sources a `.d` file names, as written: `crates/x/src/lib.rs` first.
@@ -868,10 +880,13 @@ pub fn scan(slot: &Path, known: &Known) -> Slot {
         };
         // Everything in deps, examples and build that carries a unit's hash.
         let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut unhashed: HashMap<(String, String), Vec<PathBuf>> = HashMap::new();
         for dir in ["deps", "examples", "build"] {
             for (name, path) in names(&profile.join(dir)) {
                 if let Some(hash) = unit_hash(&name) {
                     by_hash.entry(hash.to_string()).or_default().push(path);
+                } else if let Some((krate, build)) = unhashed_object(&name) {
+                    unhashed.entry((krate.into(), build.into())).or_default().push(path);
                 }
             }
         }
@@ -1003,6 +1018,26 @@ pub fn scan(slot: &Path, known: &Known) -> Slot {
             unit.origin = incremental_named(&unit.paths).and_then(|inc| incremental_origin.get(&inc).cloned());
         }
         sets.extend(unit_sets);
+        for ((krate, build), paths) in unhashed {
+            let (mut bytes, mut newest) = (0, 0);
+            for p in &paths {
+                let (b, n) = measure(p);
+                bytes += b;
+                newest = newest.max(n);
+            }
+            sets.push(Set {
+                kind: Kind::Unit,
+                name: format!("{}/{krate}.{build}", rel(&profile)),
+                key: krate,
+                origin: None,
+                paths,
+                bytes,
+                newest,
+                dependency: false,
+                own: None,
+                deps: Vec::new(),
+            });
+        }
     }
     Slot {
         bytes: size_on_disk(slot),
@@ -1693,6 +1728,34 @@ mod tests {
         let all: Vec<String> = picked(0).into_iter().map(|(name, _)| name).collect();
         assert_eq!(all, ["oldest", "recent", "serde", "tree"]);
         assert!(!picked(20).iter().any(|(name, _)| name == "recent"));
+    }
+
+    #[test]
+    fn nested_targets_and_objects_with_no_hash_are_builds_too() {
+        let slot = temp("nested");
+        let nested = "target/apple/aarch64-apple-ios/aarch64-apple-ios/release";
+        put(&slot.join(nested).join(".fingerprint/forme-00000000000000a1/lib-forme"), b"x");
+        put(&slot.join(nested).join("deps/libforme-00000000000000a1.rlib"), &[1; 9000]);
+        let debug = slot.join("target/debug");
+        fs::create_dir_all(debug.join(".fingerprint")).unwrap();
+        for build in ["06dignz", "15asw4j"] {
+            for unit in ["0aaa", "0bbb"] {
+                put(&debug.join(format!("deps/forme_ffi.{unit}.{build}.rcgu.o")), &[2; 9000]);
+            }
+        }
+        put(&debug.join("deps/libforme_ffi.a"), &[3; 9000]);
+        let mut found: Vec<(String, usize)> =
+            scan(&slot, &Known::new()).sets.into_iter().map(|s| (s.name, s.paths.len())).collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                (format!("{}/forme-00000000000000a1", &nested[7..]), 2),
+                ("debug/forme_ffi.06dignz".to_string(), 2),
+                ("debug/forme_ffi.15asw4j".to_string(), 2),
+            ]
+        );
+        let _ = fs::remove_dir_all(&slot);
     }
 
     #[test]
