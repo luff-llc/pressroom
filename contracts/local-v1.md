@@ -273,14 +273,17 @@ each, and for each version of it, long after the worktree is gone.
 
 32. **What a slot holds.** A slot's build output is made of sets, each left by one build:
     a Cargo unit (its `.fingerprint/<package>-<hash>` folder and every file in `deps`,
-    `examples` and `build` that carries the hash) or one `incremental/<crate>-<id>`
-    folder. A set's origin is the workspace folder it was built from, read from its own
+    `examples` and `build` that carries the hash), one `incremental/<crate>-<id>`
+    folder, or the object files one build of a library crate left in `deps` with no hash in
+    their names (`<crate>.<unit>.<build>.rcgu.o`). Target folders inside the target
+    (`apple/<triple>/...`) are read too. A set's origin is the workspace folder it was built from, read from its own
     files: the `.d` file names the sources relative to the workspace, and the compiled
     output names them with the workspace in front. A set built from a registry or git
     dependency, or whose origin cannot be read, or whose origin would be fewer than three
     folders deep, has none. A registry or git dependency's unit is kept for the units of
     its slot built on it (each unit's fingerprint names those of the units it was built
-    on); any other set with no origin is never pruned. Each `run` given a lane records in the
+    on). An origin, or that none was found, is read once and stands while the set's files
+    are unchanged. Each `run` given a lane records in the
     slot's `pressroom-uses.json` the work tree it ran in and when. Pressroom's records in a
     slot (`pressroom-uses.json`, `pressroom-origins.json`, `pressroom-size`) are left alone
     when unchanged and rewritten in place, so keeping them never makes the slot look
@@ -296,16 +299,17 @@ each, and for each version of it, long after the worktree is gone.
     - while the lane's slots together hold more than `lane_budget_gb`: first older builds,
       oldest first (a unit with the same origin, package, target, profile, features and
       flags as a newer one in any slot; an incremental folder older than another of the
-      same crate and origin); then all the sets of one origin at a time, the least
-      recently used first (its latest use recorded in any slot, else its newest file),
-      never the origin of the job that asks. It stops once the lane is within budget.
+      same crate and origin); then, the least recently used first, all the sets of one
+      origin at a time (its latest use recorded in any slot, else its newest file), never
+      the origin of the job that asks, and each set no origin can be read from (its newest
+      file; "untraced"). It stops once the lane is within budget. Were untraced sets kept,
+      they would be all that is left in a lane, and no budget could hold.
     Every lane has a budget: `lane_budget_gb`, else the default (15 GB a slot, at most a
     tenth of the disk). A lane that is the same repository's under another spelling of
     its toolchain, or `default` beside a named Rust toolchain (rule 31), has a budget of
     zero, and a free slot of it goes whole, records and all, then the slot folder, then
     the lane folder if it is empty: a copy has nothing a named lane does not rebuild. A
-    lane named for a task keeps its own budget. Otherwise the slot itself, and sets with
-    no origin other than unneeded dependencies, stay.
+    lane named for a task keeps its own budget. Otherwise the slot itself stays.
 34. **A slot is pruned only while held**: by the job it was given, before its command
     starts (rule 35), or by `pressroom prune --apply`, which asks the daemon for a `prune`
     lease on one free slot at a time (`prune-begin`, under the lock admission gives slots
@@ -327,7 +331,7 @@ each, and for each version of it, long after the worktree is gone.
 it reads only, and needs no daemon, unless `--apply`. `--budget-gb` stands in for
 `lane_budget_gb`, to see what a budget would do. With `--json`, `[{"slot","lane","sizeGb",
 "heldBy","noOriginGb","wouldFreeGb" or "freedGb","error","picks":[{"why","origin","gb",
-"sets"}]}]`, `why` being `gone`, `older`, `unused`, `unneeded` or `copy` (a whole slot of a lane
+"sets"}]}]`, `why` being `gone`, `older`, `unused`, `untraced`, `unneeded` or `copy` (a whole slot of a lane
 that copies another).
 
 **Disk admission and cleanup.**
@@ -341,7 +345,8 @@ that copies another).
 38. When configured, the daemon runs `CLEANER clean --need BYTES --budget 300s --apply --json` directly,
     with `PRESSROOM_HOME` pointing to this daemon's home. It runs one cleaner at a time,
     in the background outside the admission lock, and kills it after 15 minutes. `BYTES`
-    is the shortfall left after the lane prune (rule 40). The daemon reads `freedBytes` from the cleaner's JSON output and
+    is the shortfall left after the lane prune (rule 40), plus 5 GB: safe findings cost
+    nothing to lose, and a disk left at its floor is short again at once. The daemon reads `freedBytes` from the cleaner's JSON output and
     measures free disk again. Each run records `cleaner_ran` with `needBytes`, `freedBytes`,
     `exit` and `secs`. With no cleaner set and no devdisk beside `pressroom`, work waits for room.
 39. Work that disk alone holds back triggers the cleaner when it first waits, then again
@@ -354,14 +359,14 @@ that copies another).
     being freed and for how long, then what was freed, how much is still needed and when
     the next check is.
 40. Before the cleaner, the daemon prunes its own lanes, as `prune --apply` does (rules 33
-    and 34): one free slot at a time, each under a `prune` lease (holder `pressroom:disk`),
+    and 34): one free slot at a time, the least recently used first, each under a `prune` lease (holder `pressroom:disk`),
     skipping a slot a job or lease holds. Disk being short, older builds go whatever the
     budget; whole worktrees' builds go only over the lane's budget (rule 33). It records
     `lanes_pruned` with `needBytes`, `freedBytes` and `secs`, then runs the cleaner for
     what is still short, if anything. This happens with no cleaner configured too. Slots
     that jobs hold are trimmed around their work trees (rule 42). Still short after the
     cleaner, it prunes the same way with every lane's budget lowered in turn (10, 5, 2,
-    then 0 GB) until the rest is free, and records `lanes_pruned_below_budget`. The cleaner
+    then 0 GB) until the rest is free, taking no more than the rest from any lane, and records `lanes_pruned_below_budget`. The cleaner
     runs with `PRESSROOM_CLEANER=1` so it does not ask for lanes itself; run on its own,
     `devdisk clean --need N --apply` asks for whatever its safe findings leave short with
     `pressroom prune --need-gb N --apply`, which sends the daemon `room` with `needBytes`:

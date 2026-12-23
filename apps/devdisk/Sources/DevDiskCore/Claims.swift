@@ -28,6 +28,9 @@ public struct FinishResult: Codable, Sendable {
 public enum Claims {
     static let prefix = "devdisk:"
     public static let defaultTTL: TimeInterval = 7 * 86400
+    /// A cache claim is a rule for a folder, not a hold on work in progress, so it stands until
+    /// released: ten years, the longest lease Pressroom gives.
+    public static let cacheTTL: TimeInterval = 3650 * 86400
 
     /// The caller's owner id: `--owner`, else `$DEVDISK_OWNER`, else the agent session id.
     public static func defaultOwner(_ env: [String: String] = ProcessInfo.processInfo.environment) -> String? {
@@ -244,6 +247,9 @@ public enum Claims {
                     FinishResult(path: path, kind: kind, outcome: outcome, detail: detail)
                 }
                 if kind == .cache {
+                    // The folder outlives the session that claimed it, and its entries are only
+                    // cleaned while the claim stands: a session ending does not end it.
+                    guard case .paths = selection else { return result("kept", "a cache claim stands until released") }
                     guard apply else { return result("would-release", "cache folder stays; only the claim ends") }
                     do { try store.release(claim.id); return result("released", "cache folder stays; the claim ended") }
                     catch { return result("failed", error.localizedDescription) }
@@ -566,7 +572,8 @@ enum ClaimCommand {
         A cache claim keeps the folder and judges its direct children: each counts as used at the
         newer of its mtime and a `.devdisk-used` stamp inside it (`touch DIR/.devdisk-used` when
         reusing one). A child unused for more than --keep-days, not leased by a job, and, if it is
-        a git worktree, clean and pushed, is safe for `devdisk clean`.
+        a git worktree, clean and pushed, is safe for `devdisk clean`. It stands until released
+        (other claims last 7 days), and a session's `finish` leaves it.
         A subagent shares its session's id: it claims with --scope (or $DEVDISK_SCOPE), and
         finishes only that scope.
     devdisk claims [--owner ID] [--json]       list live claims
@@ -591,7 +598,7 @@ enum ClaimCommand {
         var args = arguments
         var paths: [String] = []
         var owner = Claims.defaultOwner()
-        var kind = ClaimKind.build, ttl = Claims.defaultTTL, apply = false, json = false, hook = false
+        var kind = ClaimKind.build, givenTTL: TimeInterval?, apply = false, json = false, hook = false
         var keepDays: Int?
         var scope = ProcessInfo.processInfo.environment["DEVDISK_SCOPE"].flatMap { $0.isEmpty ? nil : $0 }
         var all = false
@@ -614,7 +621,7 @@ enum ClaimCommand {
                 keepDays = parsed
             case "--ttl":
                 guard let parsed = value().flatMap(parseDuration), parsed.isFinite, parsed > 0 else { return fail("--ttl needs a duration such as 7d") }
-                ttl = parsed
+                givenTTL = parsed
             case "--scope":
                 guard let raw = value(), !raw.isEmpty else { return fail("--scope needs a name") }
                 scope = raw
@@ -655,6 +662,7 @@ enum ClaimCommand {
                 // finish removes only when clean and merged or pushed.
                 let worktrees = kind == .build ? paths.filter { Rules.linkedWorktreeRepository($0) != nil } : []
                 let others = paths.filter { !worktrees.contains($0) }
+                let ttl = givenTTL ?? (kind == .cache ? Claims.cacheTTL : Claims.defaultTTL)
                 var added: [(ClaimKind, ClaimStore.Receipt)] = []
                 if !worktrees.isEmpty {
                     added += try Claims.claim(worktrees, kind: .worktree, holder: holder, ttl: ttl, store: store).map { (.worktree, $0) }

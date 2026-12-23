@@ -741,7 +741,10 @@ enum Rules {
                 let platform = SimulatorRuntimes.platform(runtime["platformIdentifier"] as? String)
                 let version = SimulatorRuntimes.version(runtime["version"] as? String ?? "")
                 let runtimeID = runtime["runtimeIdentifier"] as? String ?? ""
-                if runtime["deletable"] as? Bool == true, !sdks.isEmpty,
+                // A runtime kept as a restore image: simctl unregisters it, then fails to remove the
+                // image, which only the system may touch (seen 23 December 2026, iOS 27.1).
+                let restoreImage = (runtime["path"] as? String)?.contains("/AssetData/Restore/") ?? false
+                if runtime["deletable"] as? Bool == true, !sdks.isEmpty, !restoreImage,
                    SimulatorRuntimes.superseded(version: version, newest: newest[platform] ?? version,
                                                 xcodeNeeds: sdks[platform] ?? [], active: activeRuntimes.contains(runtimeID)) {
                     let name = runtimeID.split(separator: ".").last.map(String.init) ?? identifier
@@ -756,7 +759,7 @@ enum Rules {
                 let name = (runtime["runtimeIdentifier"] as? String)?.split(separator: ".").last.map(String.init) ?? identifier
                 let used = age(runtime["lastUsedAt"])
                 let devices = usedBy[runtime["runtimeIdentifier"] as? String ?? ""] ?? []
-                let deletable = runtime["deletable"] as? Bool == true
+                let deletable = runtime["deletable"] as? Bool == true && !restoreImage
                 // No lastUsedAt means simctl has no record, not that the runtime is unused.
                 let stale = deletable && ((used ?? 0) >= o.simulatorDays || devices.isEmpty)
                 let users = devices.isEmpty ? "no simulator uses it"
@@ -767,11 +770,23 @@ enum Rules {
                     bytes: (runtime["sizeBytes"] as? NSNumber)?.int64Value ?? 0, ageDays: used,
                     tier: stale ? .review : .info,
                     reason: stale ? "simulator runtime \(name), \(users); unused for \(simulatorAge(used)); re-download is several GB"
-                                  : "simulator runtime \(name), \(users)",
+                                  : "simulator runtime \(name), \(users)"
+                                      + (restoreImage ? "; kept: simctl fails partway through removing a runtime stored this way" : ""),
                     action: stale ? .command(["xcrun", "simctl", "runtime", "delete", identifier]) : .none))
             }
+            findings += strayRuntimeImages(registered: runtimes.values.compactMap { $0["path"] as? String }, o)
         }
         return findings
+    }
+
+    /// Runtime images on disk that simctl does not list: what a removal that stopped partway
+    /// leaves. Nothing else on the machine reports them, and only the system can remove them.
+    static func strayRuntimeImages(registered: [String], assets: String = "/System/Library/AssetsV2", _ o: Options) -> [Finding] {
+        Files.children(assets).filter { $0.hasSuffix("SimulatorRuntime") }.flatMap(Files.children)
+            .filter { asset in asset.hasSuffix(".asset") && !registered.contains { Files.contains(asset, $0) } }
+            .map { Finding(category: .simulators, path: $0, ageDays: Files.ageDays($0, now: o.now), tier: .info,
+                           reason: "simulator runtime image that simctl no longer lists: a removal that stopped partway, or a download under way; only macOS can remove it",
+                           action: .none) }
     }
 
     /// A device folder simctl does not list, with no device.plist and nothing but empty folders

@@ -2374,9 +2374,9 @@ sleep 30
     });
     m.wait_for("cleaner timed out", |s| s.contains("\"cleaner\":null") && s.contains("devdisk freed 0 MB"));
     let args = fs::read_to_string(m.home.join("cleaner-args")).unwrap();
-    assert_eq!(args, "clean\n--need\n1073741824\n--budget\n300s\n--apply\n--json\n");
+    assert_eq!(args, "clean\n--need\n6442450944\n--budget\n300s\n--apply\n--json\n");
     let events = fs::read_to_string(m.home.join("events.log")).unwrap();
-    assert!(events.contains("\"event\":\"cleaner_ran\",\"needBytes\":1073741824,\"freedBytes\":0,\"exit\":137"), "{events}");
+    assert!(events.contains("\"event\":\"cleaner_ran\",\"needBytes\":6442450944,\"freedBytes\":0,\"exit\":137"), "{events}");
 }
 
 #[test]

@@ -2415,9 +2415,30 @@ final class DevDiskTests: XCTestCase {
         XCTAssertNotNil(o.pressroom?.covering(cache), "the folder itself stays claimed")
 
         let done = try Claims.finish(owner: "ci", apply: true, options: o, store: store, selection: .all)
-        XCTAssertEqual(done.map(\.outcome), ["released"])
+        XCTAssertEqual(done.map(\.outcome), ["kept"], "a session ending leaves the rule for its cache standing")
         XCTAssertTrue(fm.fileExists(atPath: stale), "finish never removes a cache folder")
+        XCTAssertEqual(Claims.live(store).map { $0.paths[0] }, [cache])
+        let named = try Claims.finish(owner: "ci", apply: true, options: o, store: store, selection: .paths([cache]))
+        XCTAssertEqual(named.map(\.outcome), ["released"])
         XCTAssertTrue(Claims.live(store).isEmpty)
+    }
+
+    /// A tool that stops reading early (git stopped at its timeout) once killed the whole cleaner.
+    func testAToolThatDoesNotReadItsInputDoesNotEndDevdisk() {
+        let result = Shell.run("/usr/bin/true", [], input: Data(count: 8 << 20))
+        XCTAssertEqual(result.status, 0)
+        usleep(200_000) // the writing thread meets the closed pipe
+    }
+
+    func testARuntimeImageLeftByAFailedRemovalIsReported() throws {
+        let o = try options([.simulators])
+        let assets = base.appendingPathComponent("AssetsV2").path
+        let kept = assets + "/com_apple_MobileAsset_iOSSimulatorRuntime/aa.asset"
+        let stray = assets + "/com_apple_MobileAsset_iOSSimulatorRuntime/bb.asset"
+        for path in [kept, stray] { try fm.createDirectory(atPath: path + "/AssetData/Restore", withIntermediateDirectories: true) }
+        let found = Rules.strayRuntimeImages(registered: [kept + "/AssetData"], assets: assets, o)
+        XCTAssertEqual(found.map(\.path), [stray])
+        XCTAssertEqual(found.first?.tier, .info)
     }
 
     /// The mini's CI cache: `~/luff-ci/wt/<repo>-<sha>` are detached worktrees of bare mirrors in
