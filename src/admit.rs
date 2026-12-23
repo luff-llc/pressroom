@@ -881,3 +881,110 @@ mod tests {
         }
     }
 }
+
+/// A job gives its threads back while it waits (rule 46): for review, for instructions, for
+/// a phone, for anything that is not this machine. Under this many threads of measured use,
+/// with no `run` inside it, it counts as quiet.
+pub const QUIET_THREADS: f64 = 0.5;
+/// Quiet this long, it gives its threads back on its own.
+pub const QUIET_SECS: u64 = 60;
+
+/// Whether a running job holds its grant (rule 46).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Hands {
+    /// It holds its grant.
+    #[default]
+    Holding,
+    /// It holds its grant, and has been quiet since `since`.
+    Quiet { since: u64 },
+    /// It gave its threads back at `since`, and says why. Only admission gives them back
+    /// to it (a `run` inside it, rule 46); until then it is charged what it uses.
+    Released { since: u64, why: String },
+}
+
+impl Hands {
+    pub fn released(&self) -> bool {
+        matches!(self, Hands::Released { .. })
+    }
+
+    /// The next state, from a measurement just taken of what the job uses (`None`: its
+    /// `run` could not measure it) and whether any `run` inside it runs. A job whose use cannot be measured
+    /// holds its grant: fail towards keeping. A job that gave its threads back keeps them
+    /// given back; what it uses is charged (`charge_hands`).
+    pub fn next(&self, used_threads: Option<f64>, inner: bool, at: u64, quiet_secs: u64) -> Hands {
+        if self.released() {
+            return self.clone();
+        }
+        match used_threads {
+            Some(used) if !inner && used < QUIET_THREADS => match self {
+                Hands::Quiet { since } if at.saturating_sub(*since) >= quiet_secs => {
+                    Hands::Released {
+                        since: at,
+                        why: format!("quiet for {}", secs_said(at.saturating_sub(*since))),
+                    }
+                }
+                Hands::Quiet { .. } => self.clone(),
+                _ => Hands::Quiet { since: at },
+            },
+            _ => Hands::Holding,
+        }
+    }
+}
+
+/// What one running job is charged (rules 24 and 46): a job that gave its threads back is
+/// charged no threads (what it uses counts as load pressroom did not admit, rule 2), and the
+/// memory it was last measured to use, its grant's memory until it is measured.
+pub fn charge_hands(
+    hands: &Hands,
+    granted_threads: u32,
+    granted_memory: u64,
+    used: Option<(f64, u64)>,
+) -> (u32, u64) {
+    match hands {
+        Hands::Released { .. } => (0, used.map_or(granted_memory, |u| u.1)),
+        _ => charge(granted_threads, granted_memory, used),
+    }
+}
+
+/// Seconds said for a person: "45 s", "3 min", "2 h".
+pub fn secs_said(secs: u64) -> String {
+    match secs {
+        0..=119 => format!("{secs} s"),
+        120..=7199 => format!("{} min", secs / 60),
+        _ => format!("{} h", secs / 3600),
+    }
+}
+
+#[cfg(test)]
+mod hands {
+    use super::*;
+
+    #[test]
+    fn quiet_for_its_time_gives_back_and_only_admission_takes_back() {
+        let h = Hands::Holding.next(Some(0.1), false, 100, QUIET_SECS);
+        assert_eq!(h, Hands::Quiet { since: 100 });
+        assert_eq!(h.next(Some(0.1), false, 159, QUIET_SECS), h);
+        let r = h.next(Some(0.1), false, 160, QUIET_SECS);
+        assert!(r.released());
+        // Working again, it stays given back; what it uses is outside load (rule 2).
+        assert!(r.next(Some(3.0), false, 170, QUIET_SECS).released());
+        assert_eq!(charge_hands(&r, 4, 8 * GB, Some((2.2, GB))), (0, GB));
+    }
+
+    #[test]
+    fn work_inside_it_or_use_it_cannot_measure_keeps_it_holding() {
+        let q = Hands::Quiet { since: 0 };
+        assert_eq!(q.next(Some(0.0), true, 1000, QUIET_SECS), Hands::Holding);
+        assert_eq!(q.next(None, false, 1000, QUIET_SECS), Hands::Holding);
+        assert_eq!(Hands::Holding.next(Some(0.6), false, 1000, QUIET_SECS), Hands::Holding);
+    }
+
+    #[test]
+    fn a_released_job_is_charged_its_memory_only() {
+        let r = Hands::Released { since: 0, why: "review".into() };
+        assert_eq!(charge_hands(&r, 4, 8 * GB, Some((0.1, GB))), (0, GB));
+        assert_eq!(charge_hands(&r, 4, 8 * GB, None), (0, 8 * GB));
+        assert_eq!(charge_hands(&r, 4, 8 * GB, Some((9.0, GB))), (0, GB));
+        assert_eq!(charge_hands(&Hands::Holding, 4, 8 * GB, Some((0.1, GB))), (4, 8 * GB));
+    }
+}

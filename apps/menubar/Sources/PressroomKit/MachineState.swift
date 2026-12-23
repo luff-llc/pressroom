@@ -35,8 +35,15 @@ public enum MachineState: String, Sendable, Equatable {
 extension MachineStatus {
     public var diskBelowFloor: Bool { diskFreeGb < diskFloorGb }
 
-    /// Threads free for new work now: the offer less what is admitted and outside load.
-    public var freeThreads: Int { max(0, offeredThreads - usedThreads - outsideLoad) }
+    /// Threads free for new work now, as the daemon admits (rule 2): what is left of the
+    /// offer, and never more than what is left of the machine, so outside load comes first
+    /// out of the threads kept back.
+    public var freeThreads: Int {
+        max(0, min(offeredThreads - usedThreads, threads - usedThreads - outsideLoad))
+    }
+
+    /// Outside load that reaches past the threads kept back into the offer (rule 2).
+    public var outsideInOffer: Int { max(0, outsideLoad - (threads - offeredThreads)) }
 
     /// Why nothing more would start, in plain words, or nil.
     public var needsYouWhy: String? {

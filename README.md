@@ -97,6 +97,21 @@ of its grant. `status` shows what each job really uses against what it was given
 one job however many builds the tool starts. A job that runs an emulator or simulator
 says `--device`; one runs at a time. Rules 23 to 28 of the contract.
 
+## Long sessions, short reservations
+
+A job that waits on something that is not this machine gives its threads back. Quiet for a
+minute (under half a thread, nothing started inside it through `pressroom run`), it is
+charged only what it uses, and other work starts in its place; `status` says so. Its next
+`pressroom run` takes them back once they are free, waiting behind no one and holding up
+no one. A session that knows it waits says so now:
+
+```sh
+press idle --for review          # or: pressroom idle --for instructions
+```
+
+So `pressroom run -- codex exec …` is fine for a whole session: it holds the machine
+only while it works. Rules 46 and 47.
+
 ## Disk admission and leases
 
 `run --disk-gb` declares what a job will write above the free-space floor. Pressroom asks
