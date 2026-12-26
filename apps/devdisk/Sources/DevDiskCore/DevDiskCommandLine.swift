@@ -212,12 +212,8 @@ public enum DevDiskCommandLine {
             let scan = Where.scan(root, depth: whereDepth, budget: budget ?? 60)
             let url = Where.snapshotURL(root: root, home: options.home)
             let previous = Where.load(url)
-            // Each scan is saved; a cut-short scan only adds what it measured to the last one.
-            var saved = WhereSnapshot(root: root, at: Date(), sizes: scan.sizes)
-            if !scan.finished, let previous {
-                saved.sizes = previous.sizes.merging(scan.sizes) { _, new in new }
-            }
-            Where.save(saved, to: url)
+            // Each scan is saved; one cut short only adds the folders it finished.
+            Where.save(WhereSnapshot(root: root, at: Date(), sizes: scan.sizes, depth: whereDepth, previous: previous), to: url)
             let note = scan.finished ? nil
                 : "not finished: the \(Int(budget ?? 60))s budget ran out, so sizes marked + are lower bounds (raise --budget to finish)"
             if growth {
@@ -228,10 +224,11 @@ public enum DevDiskCommandLine {
                 }
                 let rows = Where.growth(from: previous, to: scan.sizes, minimum: minimum)
                 if json { emit(rows) } else {
-                    let since = formatDuration(Date().timeIntervalSince(previous.at))
-                    var lines = ["grew by \(formatBytes(minimum)) or more in the last \(since) (scan took \(scan.seconds)s):"]
+                    var lines = ["grew by \(formatBytes(minimum)) or more since each was last measured (scan took \(scan.seconds)s):"]
                     if rows.isEmpty { lines.append("  nothing") } else { Where.printGrowth(rows, root: root, out: &lines) }
-                    if let note { lines.append(note) }
+                    if !scan.finished {
+                        lines.append("not finished: the \(Int(budget ?? 60))s budget ran out; folders it did not finish are not compared (raise --budget to finish)")
+                    }
                     Swift.print(lines.joined(separator: "\n"))
                 }
                 return 0
@@ -264,7 +261,9 @@ public enum DevDiskCommandLine {
             request.categories = categories
             // Paths can belong to any category, so only narrow the scan when none were named.
             if request.paths.isEmpty { options.categories = categories }
-            options.minBytes = min(options.minBytes, request.paths.isEmpty ? options.minBytes : 0)
+            // A thousand small leftovers fill a disk as well as one large one, so a clean that takes
+            // everything safe looks below the size a scan lists.
+            options.minBytes = request.paths.isEmpty ? (allSafe && !minGiven ? 10 << 20 : options.minBytes) : 0
             let before = VolumeStatus.read()
             let report = Scanner.scan(options)
             if !report.unfinished.isEmpty {

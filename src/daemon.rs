@@ -118,7 +118,12 @@ struct State {
     cleaner: Option<Cleaning>,
     /// One worker per lane. While it runs, later releases leave their reservations here.
     trimming: HashMap<PathBuf, Vec<(PathBuf, String)>>,
-    cleaned_below_floor: bool,
+    /// The last run while below the floor, by its end: when, and the free disk then (rule 39).
+    cleaned_below_floor: Option<(u64, u64)>,
+    /// Whether the low-disk warning was given since the disk was last at its floor (rule 39).
+    warned_low: bool,
+    /// Free disk over the last hour, oldest first, at most one a minute: how fast it goes.
+    disk_hour: std::collections::VecDeque<(u64, u64)>,
     /// How many jobs have ended since the daemon started: an end can free disk.
     ended: u64,
     toolchains: Vec<(String, String)>,
@@ -161,7 +166,15 @@ impl State {
             self.disk_sample = sample;
             self.measured.disk_free = free;
             if free >= self.config.limits.disk_floor {
-                self.cleaned_below_floor = false;
+                self.cleaned_below_floor = None;
+                self.warned_low = false;
+            }
+            let at = now();
+            if self.disk_hour.back().is_none_or(|(last, _)| at >= last + 60) {
+                self.disk_hour.push_back((at, free));
+            }
+            while self.disk_hour.front().is_some_and(|(first, _)| first + 3600 < at) {
+                self.disk_hour.pop_front();
             }
         }
     }
@@ -184,6 +197,8 @@ struct Shared {
 
 /// Room the cleaner is asked for beyond what is needed (rule 38).
 const CLEAN_SPARE: u64 = 5 * GB;
+/// Seconds before the disk still being below its floor is reason to clean again (rule 39).
+const BELOW_FLOOR_AGAIN: u64 = 3600;
 
 impl Shared {
     /// Keep the line in `line.json`, in order, so a daemon that replaces this one gives each
@@ -218,9 +233,55 @@ impl Shared {
             .limits
             .disk_floor
             .saturating_sub(state.measured.disk_free);
-        if need > 0 && !state.cleaned_below_floor {
+        // Again only when it can find more: the disk lost another GB, or an hour's age on what
+        // was too recent.
+        let due = state.cleaned_below_floor.is_none_or(|(at, free)| {
+            state.measured.disk_free.saturating_add(admit::CLEAN_MOVE) <= free
+                || now() >= at + BELOW_FLOOR_AGAIN
+        });
+        if need > 0 && due {
             self.start_cleaner(state, need, None);
         }
+    }
+
+    /// Half the floor left: cleaning is not keeping up, so tell someone, once, before work and
+    /// whatever else lives on this disk starts to fail (rule 39).
+    fn warn_low(self: &Arc<Self>, state: &mut State) {
+        let (free, floor) = (state.measured.disk_free, state.config.limits.disk_floor);
+        if state.warned_low || floor == 0 || free > floor / 2 {
+            return;
+        }
+        state.warned_low = true;
+        let (secs, lost) = state.disk_hour.front().map_or((0, 0), |(at, then)| {
+            (now().saturating_sub(*at), then.saturating_sub(free))
+        });
+        self.event(vec![
+            ("event", s("disk_low")),
+            ("freeBytes", n64(free)),
+            ("floorBytes", n64(floor)),
+            ("lostBytes", n64(lost)),
+            ("overSecs", n64(secs)),
+        ]);
+        let Some(program) = state.config.disk_alert.clone() else {
+            return;
+        };
+        let mut text = format!(
+            "{} is low on disk: {} free, floor {}",
+            state.config.name,
+            admit::bytes(free),
+            admit::bytes(floor)
+        );
+        if lost > 0 {
+            text.push_str(&format!(", {} less than {} ago", admit::bytes(lost), ago(secs)));
+        }
+        text.push_str(". `press disk status` there says what can go.");
+        let shared = self.clone();
+        std::thread::spawn(move || {
+            let exit = crate::cleaner::alert(&program, &text);
+            if exit != 0 {
+                shared.event(vec![("event", s("disk_alert_failed")), ("exit", n(exit))]);
+            }
+        });
     }
 
     fn start_cleaner(self: &Arc<Self>, state: &mut State, need: u64, waiter: Option<u64>) {
@@ -232,7 +293,7 @@ impl Shared {
         let started = Instant::now();
         state.cleaner = Some(Cleaning { need, started });
         if state.measured.disk_free < state.config.limits.disk_floor {
-            state.cleaned_below_floor = true;
+            state.cleaned_below_floor = Some((now(), state.measured.disk_free));
         }
         let shared = self.clone();
         std::thread::spawn(move || {
@@ -286,6 +347,9 @@ impl Shared {
                 let mut state = shared.lock();
                 state.measure_disk(free, sample);
                 state.cleaner = None;
+                if state.cleaned_below_floor.is_some() {
+                    state.cleaned_below_floor = Some((now(), state.measured.disk_free));
+                }
                 let mark = admit::Cleaned {
                     freed,
                     at: now(),
@@ -410,6 +474,7 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
         admit::bytes(budget.memory),
         socket.display()
     );
+    let disk_free = measured.disk_free;
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
             config,
@@ -417,7 +482,9 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
             disk_sample: Instant::now(),
             cleaner: None,
             trimming: HashMap::new(),
-            cleaned_below_floor: false,
+            cleaned_below_floor: None,
+            warned_low: false,
+            disk_hour: [(now(), disk_free)].into(),
             ended: 0,
             toolchains: machine::toolchains(),
             os: machine::os(),
@@ -452,6 +519,7 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
             fresh.disk_free = state.measured.disk_free;
             state.measured = fresh;
             ticker.clean_below_floor(&mut state);
+            ticker.warn_low(&mut state);
             let at = now();
             if state.person.is_some() && state.said(at) == Said::Nothing {
                 let ended = state.person.take();

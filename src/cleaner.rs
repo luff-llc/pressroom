@@ -32,6 +32,37 @@ pub fn run(program: &Path, home: &Path, need: u64) -> (u64, i32) {
     }
 }
 
+/// Run the machine owner's `disk_alert` program with the warning as its one argument, for at
+/// most a minute. Returns its exit code.
+pub fn alert(program: &Path, text: &str) -> i32 {
+    let child = Command::new(program)
+        .arg(text)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("pressroom: disk_alert: {error}");
+            return 127;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code().unwrap_or(1),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                const SIGKILL: i32 = 9;
+                cap::sys::kill(-(child.id() as i32), SIGKILL);
+                let _ = child.wait();
+                return 128 + SIGKILL;
+            }
+        }
+    }
+}
+
 /// A Homebrew upgrade unlinks the old keg before it links the new one, so for a moment the
 /// cleaner's path is missing. Wait out that gap instead of failing the run.
 fn wait_for(program: &Path, limit: Duration) -> bool {

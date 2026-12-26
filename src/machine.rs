@@ -76,6 +76,8 @@ pub struct Config {
     pub managed: Vec<PathBuf>,
     pub grace_secs: u64,
     pub cleaner: Option<PathBuf>,
+    /// Run with one line of text when disk is low (rule 39).
+    pub disk_alert: Option<PathBuf>,
     /// Where to send the report (contracts/report-v1.md), if anywhere.
     pub galley: Option<Galley>,
     /// How a running job is held (rule 23).
@@ -160,6 +162,7 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
             .collect(),
         grace_secs: 24 * 3600,
         cleaner: None,
+        disk_alert: None,
         galley: None,
         cap: Cap::Hold,
         cap_memory_at_offer: true,
@@ -274,6 +277,13 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
                     return Err(bad("cleaner must be an absolute path to a program"));
                 }
                 config.cleaner = Some(program.to_path_buf());
+            }
+            "disk_alert" => {
+                let program = Path::new(value);
+                if !program.is_absolute() || program.parent().is_none() {
+                    return Err(bad("disk_alert must be an absolute path to a program"));
+                }
+                config.disk_alert = Some(program.to_path_buf());
             }
             "managed" => {
                 let dir = Path::new(value);

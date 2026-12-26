@@ -37,7 +37,7 @@ devdisk clean --need 4G --apply --json  # oldest safe findings first, enough to 
 devdisk clean --path /private/tmp/old-review-clone --allow-review --apply
 devdisk status --need 4G       # room for a job writing 4 GB above pressroom's floor? if not, what to clean
 devdisk where ~ --min-size 3G  # size tree that opens every folder over 3 GB, rule or no rule
-devdisk where --growth          # folders that grew since the last `where` (each scan is saved); 60 s budget by default
+devdisk where --growth          # folders that grew, each since it was last fully measured; 60 s budget by default
 devdisk hidden                 # in use on the volume minus everything readable: root-only space, Spotlight
 devdisk claim <path> --kind build   # mark what this session created; `devdisk finish --all --apply` removes it
 devdisk finish <path> --apply  # remove one claimed path now (a dry run without --apply)
@@ -52,7 +52,10 @@ submitted with `pressroom run --disk-gb 4 -- …` waits for disk, or free space 
 the floor, Pressroom asks devdisk to free the shortfall. `devdisk clean --need SIZE`
 selects the oldest safe findings across categories until their measured sizes cover SIZE
 in bytes or units such as `4G`. Use `--apply` to remove them. With `--json`, the report
-includes `freedBytes` and the result for each finding.
+includes `freedBytes` and the result for each finding. While the disk stays below the floor,
+Pressroom asks again after losing another 1 GB, or after an hour. Set
+`disk_alert = /absolute/path/to/program` there to be told, once, when half the floor is left:
+the program gets one line of text.
 
 `where` and `hidden` answer "what is taking the space" when no rule knows about it. `hidden`
 walks the whole Data volume (a couple of minutes) and compares it with what APFS reports in
@@ -82,7 +85,7 @@ everything. Tiers and ages are always computed fresh.
 | `xcode` | DerivedData, superseded device-support symbols (newest per device is kept), archives, caches. |
 | `simulators` | Simulator devices and runtimes, removed through `xcrun simctl`. |
 | `caches` | npm, bun, Gradle, Cargo, CocoaPods, Homebrew, pip, Yarn, SwiftPM, `~/.cache`. |
-| `browsers` | Chrome's leftover `code_sign_clone` copies. |
+| `browsers` | Copies of itself a Chromium browser left when it was killed (`code_sign_clone`), over an hour old and with no browser still running from them. |
 | `agents` | Codex, Claude, Gemini and Cursor transcripts and worktrees; OpenClaw scratch files, spent runtimes, rollback snapshots and idle browser profiles. Projects under `~/.openclaw/workspace/projects` are scanned like any other root. |
 | `models` | LM Studio, oMLX, Ollama and Hugging Face model stores. |
 | `containers` | Docker, OrbStack, Colima, Lima, Android emulator images. |

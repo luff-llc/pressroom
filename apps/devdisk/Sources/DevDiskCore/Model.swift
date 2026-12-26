@@ -77,7 +77,10 @@ public struct Options: Sendable {
     /// A clean worktree whose commits are merged or pushed, with no pin and no lease, is safe
     /// once idle this long: a superseded pin checkout, say. Removal is `git worktree remove` (A17).
     public var worktreeDays = 3
-    public var simulatorDays = 30
+    /// A named simulator nobody leases is listed for review after this long unused.
+    public var simulatorDays = 7
+    /// A simulator runtime, a download of several GB, after this long.
+    public var runtimeDays = 30
     public var maxDepth = 7
     /// Paths and globs that are never offered for removal.
     public var excludes: [String] = []

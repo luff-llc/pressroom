@@ -19,17 +19,46 @@ public struct WhereScan: Sendable {
     public var sizes: [String: Int64]
 }
 
-/// One saved scan, to compare the next against (`where --growth`).
+/// The last complete size of every folder measured, to compare the next scan against
+/// (`where --growth`). A scan that ran out of time adds only the folders it finished, so each
+/// folder carries the time it was measured.
 public struct WhereSnapshot: Codable, Sendable {
+    public struct Folder: Codable, Sendable, Equatable {
+        public var bytes: Int64
+        public var at: Date
+        /// Whether its subfolders were recorded with it: only then is one missing here new.
+        public var listed: Bool
+    }
     public var root: String
-    public var at: Date
-    public var sizes: [String: Int64]
+    public var folders: [String: Folder]
+
+    /// A scan of `root` to `depth` levels, on top of what `previous` knew.
+    init(root: String, at: Date, sizes: [String: Int64], depth: Int, previous: WhereSnapshot? = nil) {
+        self.root = root
+        let base = root.split(separator: "/").count
+        folders = sizes.reduce(into: [:]) { folders, entry in
+            let level = entry.key.split(separator: "/").count - base
+            folders[entry.key] = Folder(bytes: entry.value, at: at, listed: level < depth)
+        }
+        // Shortest first: a folder gone since the last scan goes with everything under it.
+        var gone: Set<String> = []
+        for (path, old) in (previous?.folders ?? [:]).sorted(by: { $0.key.count < $1.key.count }) where folders[path] == nil {
+            let parent = (path as NSString).deletingLastPathComponent
+            if gone.contains(parent) || (folders[parent]?.at == at && folders[parent]?.listed == true) {
+                gone.insert(path)
+            } else {
+                folders[path] = old
+            }
+        }
+    }
 }
 
 public struct WhereGrowth: Codable, Sendable {
     public var path: String
     public var before: Int64
     public var after: Int64
+    /// When `before` was measured.
+    public var since: Date
     public var grew: Int64 { after - before }
 }
 
@@ -159,16 +188,17 @@ public enum Where {
         try? encoder.encode(snapshot).write(to: url, options: .atomic)
     }
 
-    /// Folders that grew by at least `minimum` between two scans. Only folders both scans
-    /// measured completely are compared; a folder new since the last scan counts from zero
-    /// when its parent was measured then.
+    /// Folders that grew by at least `minimum` since they were last measured. Only complete
+    /// sizes are compared; a folder new since then counts from zero when its parent's
+    /// subfolders were recorded then.
     public static func growth(from before: WhereSnapshot, to after: [String: Int64], minimum: Int64) -> [WhereGrowth] {
         after.compactMap { path, bytes in
-            let old: Int64
-            if let known = before.sizes[path] { old = known }
-            else if before.sizes[(path as NSString).deletingLastPathComponent] != nil { old = 0 }
-            else { return nil }
-            return bytes - old >= minimum ? WhereGrowth(path: path, before: old, after: bytes) : nil
+            let old: Int64, since: Date
+            if let known = before.folders[path] { (old, since) = (known.bytes, known.at) }
+            else if let parent = before.folders[(path as NSString).deletingLastPathComponent], parent.listed {
+                (old, since) = (0, parent.at)
+            } else { return nil }
+            return bytes - old >= minimum ? WhereGrowth(path: path, before: old, after: bytes, since: since) : nil
         }.sorted { $0.path < $1.path }
     }
 
@@ -183,14 +213,15 @@ public enum Where {
         }
     }
 
-    static func printGrowth(_ rows: [WhereGrowth], root: String, out: inout [String]) {
+    static func printGrowth(_ rows: [WhereGrowth], root: String, now: Date = Date(), out: inout [String]) {
         let base = root.split(separator: "/").count
         for row in rows {
             let level = row.path.split(separator: "/").count - base
             let name = level == 0 ? row.path : (row.path as NSString).lastPathComponent
             out.append("+\(formatBytes(row.grew))".padding(toLength: 10, withPad: " ", startingAt: 0)
                        + "\(formatBytes(row.after).padding(toLength: 9, withPad: " ", startingAt: 0)) "
-                       + String(repeating: "  ", count: max(0, level)) + name)
+                       + String(repeating: "  ", count: max(0, level)) + name
+                       + "  in \(formatDuration(now.timeIntervalSince(row.since)))")
         }
     }
 }

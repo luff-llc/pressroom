@@ -79,6 +79,13 @@ public enum Cleaner {
                 return result
             }
             guard request.apply else { return result }
+            // Two cleaners can run at once: what the other took is not a failure.
+            var info = stat()
+            if finding.action == .delete, lstat(finding.path, &info) != 0, errno == ENOENT {
+                result.outcome = "skipped"
+                result.detail = "already gone"
+                return result
+            }
             // A job may have started since the scan, so pressroom's leases are read again for every path.
             let leases = options.pressroom ?? PressroomLeases.load(from: pressroomFolder)
             if let refusal = refusal(finding, options) ?? leases.refusal(finding.path).map({ "skipped: " + $0 }) {

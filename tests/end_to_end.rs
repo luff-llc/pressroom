@@ -2411,7 +2411,55 @@ printf '{"freedBytes":1048576,"results":[]}\n'
     set_free(20);
     m.wait_for("floor reached again", |s| s.contains("\"diskFreeGb\":20,"));
     set_free(19);
-    m.wait_for("another cleanup after a new crossing", |_| count() == 3);
+    m.wait_for("another cleanup after a new crossing", |s| count() == 3 && s.contains("\"cleaner\":null"));
+    set_free(18);
+    m.wait_for("another cleanup after losing a further GB", |_| count() == 4);
+}
+
+#[test]
+fn half_the_floor_left_is_told_once_until_the_floor_is_reached_again() {
+    let m = Machine::start_with("disk-low", |home| {
+        fs::create_dir(home.join("bin")).unwrap();
+        executable(&home.join("bin/df"),
+            "#!/bin/sh\necho header\nprintf 'disk 0 0 %s 0 /\\n' \"$(cat \"$PRESSROOM_HOME/free-kb\")\"\n");
+        fs::write(home.join("free-kb"), (15u64 << 20).to_string()).unwrap();
+        let alert = home.join("alert");
+        executable(
+            &alert,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n",
+                home.join("told").display()
+            ),
+        );
+        format!(
+            "{WORKER}disk_floor_gb = 20\ndisk_alert = {}\n",
+            alert.display()
+        )
+    });
+    let told = || fs::read_to_string(m.home.join("told")).unwrap_or_default();
+    let set_free = |gb: u64| {
+        let next = m.home.join("next-free");
+        fs::write(&next, (gb << 20).to_string()).unwrap();
+        fs::rename(next, m.home.join("free-kb")).unwrap();
+    };
+    m.wait_for("below the floor", |s| s.contains("\"diskFreeGb\":15,"));
+    assert_eq!(told(), "", "below the floor alone is the cleaner's work");
+    set_free(9);
+    m.wait_for("told", |_| told().lines().count() == 1);
+    assert!(
+        told().contains("is low on disk: 9.0 GB free, floor 20.0 GB, 6.0 GB less than"),
+        "{}",
+        told()
+    );
+    let events = fs::read_to_string(m.home.join("events.log")).unwrap();
+    assert!(events.contains("\"event\":\"disk_low\",\"freeBytes\":9663676416,\"floorBytes\":21474836480,\"lostBytes\":6442450944"), "{events}");
+    set_free(5);
+    m.wait_for("lower still", |s| s.contains("\"diskFreeGb\":5,"));
+    set_free(20);
+    m.wait_for("floor reached", |s| s.contains("\"diskFreeGb\":20,"));
+    assert_eq!(told().lines().count(), 1);
+    set_free(8);
+    m.wait_for("told again", |_| told().lines().count() == 2);
 }
 
 #[test]

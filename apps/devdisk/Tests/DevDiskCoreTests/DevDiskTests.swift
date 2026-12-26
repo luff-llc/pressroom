@@ -2293,6 +2293,75 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(finding?.action, .command(["git", "-C", "/repos/main", "worktree", "remove", wt]))
     }
 
+    func testAScanCutShortNeverLooksLikeGrowth() {
+        let monday = Date(timeIntervalSince1970: 2_000_000_000), tuesday = monday.addingTimeInterval(86400)
+        let gb: Int64 = 1 << 30
+        // Monday's scan ran out of time: /r and /r/big are unknown, /r/small and its folders known.
+        let first = WhereSnapshot(root: "/r", at: monday, sizes: ["/r/small": gb, "/r/small/a": gb, "/r/small/a/x": gb], depth: 3)
+        let whole: [String: Int64] = ["/r": 9 * gb, "/r/big": 6 * gb, "/r/big/new": 6 * gb, "/r/small": 3 * gb,
+                                      "/r/small/a": gb, "/r/small/a/x": gb, "/r/small/b": 2 * gb, "/r/small/a/x/deep": gb]
+        let grew = Where.growth(from: first, to: whole, minimum: 1)
+        XCTAssertEqual(grew.map(\.path), ["/r/small", "/r/small/b"], "what Monday never measured is not growth")
+        XCTAssertEqual(grew.last?.before, 0, "new inside a folder whose subfolders were listed")
+
+        // Tuesday's was cut short too: what it did not finish keeps Monday's size and Monday's time.
+        let second = WhereSnapshot(root: "/r", at: tuesday, sizes: ["/r/small/a": 2 * gb], depth: 3, previous: first)
+        XCTAssertEqual(second.folders["/r/small"]?.at, monday)
+        XCTAssertEqual(second.folders["/r/small/a"]?.at, tuesday)
+        XCTAssertNil(second.folders["/r/small/a/x"], "gone when its parent was listed again")
+        XCTAssertEqual(Where.growth(from: second, to: ["/r/small": 2 * gb], minimum: 1).first?.since, monday)
+    }
+
+    func testAnOwnerGivesBackItsBuildFolderUnderAnExcludedParent() throws {
+        var o = try options([.tmp])
+        let store = try claimStore(o)
+        let mine = try make("tmp/sessions/me/build")
+        let named = try make("tmp/sessions/me/named")
+        let holding = try make("tmp/sessions/me/holding")
+        let parent = (((mine as NSString).deletingLastPathComponent) as NSString).deletingLastPathComponent
+        o.excludes = [parent, named, holding + "/keep"]
+        o.activity = Activity()
+        _ = try Claims.claim([mine, named, holding], kind: .build, holder: Claims.holder("a", scope: nil), ttl: 3600, store: store)
+        XCTAssertNotNil(Protection.exclusion(for: mine, o), "devdisk still never offers it on its own")
+        let done = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .all)
+        XCTAssertEqual(done.filter { $0.outcome == "removed" }.map(\.path), [mine])
+        XCTAssertTrue(fm.fileExists(atPath: named), "a line that names the folder keeps it")
+        XCTAssertTrue(fm.fileExists(atPath: holding), "and so does one that names something inside it")
+        // Another owner's claim is not one to give back.
+        let theirs = try make("tmp/sessions/me/theirs")
+        _ = try Claims.claim([theirs], kind: .build, holder: Claims.holder("b", scope: nil), ttl: 3600, store: store)
+        XCTAssertEqual(try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .paths([theirs])).filter { $0.outcome == "removed" }.count, 0)
+        XCTAssertTrue(fm.fileExists(atPath: theirs))
+    }
+
+    func testLeftoverBrowserCopiesAreSafeUnlessTheirBrowserRuns() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let ps = "  02:00:05 /Applications/Brave Browser.app/Contents/MacOS/Brave Browser --headless=new\n 03:00:00 /usr/bin/ssh x\n"
+        let starts = Rules.appStarts(psOutput: ps, now: now)
+        XCTAssertEqual(starts.count, 1)
+        func tier(_ ago: TimeInterval, _ starts: [Date]?) -> Tier {
+            Rules.browserClone("/x/X/com.brave.Browser.code_sign_clone/code_sign_clone.a", born: now.addingTimeInterval(-ago), starts: starts, now: now).tier
+        }
+        XCTAssertEqual(tier(7200, starts), .info, "made as the running browser started")
+        XCTAssertEqual(tier(10_800, starts), .safe, "its browser is gone")
+        XCTAssertEqual(tier(600, starts), .info, "made within the hour")
+        XCTAssertEqual(tier(10_800, nil), .info, "with no process list nothing is known to be unused")
+    }
+
+    func testANamedSimulatorLeftUnusedIsOnlyEverForReview() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let device: [String: Any] = ["udid": "L", "name": "My iPhone", "state": "Shutdown",
+                                   "lastUsedAt": ISO8601DateFormatter().string(from: now.addingTimeInterval(-8 * 86400))]
+        func left(_ d: [String: Any], leased: Set<String> = [], driven: Set<String>? = [], seen: [String: Date] = [:]) -> Bool {
+            Rules.ownerlessDevice(d, leased: leased, driven: driven, seen: seen, now: now, days: 7)
+        }
+        XCTAssertTrue(left(device))
+        XCTAssertFalse(left(device, leased: ["L"]))
+        XCTAssertFalse(left(device, driven: ["L"]))
+        XCTAssertFalse(left(device, driven: nil), "no process list, nothing known to be idle")
+        XCTAssertFalse(left(device, seen: ["L": now.addingTimeInterval(-86400)]))
+    }
+
     func testWhereRecordsSizesAndShowsWhatGrew() throws {
         try make("home/data/logs/app", file: "a.bin")
         try make("home/data/logs/app/deep/deeper", file: "b.bin")
@@ -2305,7 +2374,7 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(first.sizes[root + "/data"], (first.sizes[root + "/data/logs"] ?? 0) + (first.sizes[root + "/data/cache"] ?? 0))
 
         let url = base.appendingPathComponent("state/where.json")
-        Where.save(WhereSnapshot(root: root, at: Date(), sizes: first.sizes), to: url)
+        Where.save(WhereSnapshot(root: root, at: Date(), sizes: first.sizes, depth: 4), to: url)
         let before = try XCTUnwrap(Where.load(url))
         fm.createFile(atPath: root + "/data/logs/app/grown.bin", contents: Data(count: 1 << 20))
         try make("home/data/logs/new", file: "n.bin")
