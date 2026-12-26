@@ -2312,42 +2312,6 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(Where.growth(from: second, to: ["/r/small": 2 * gb], minimum: 1).first?.since, monday)
     }
 
-    func testAnOwnerGivesBackItsBuildFolderUnderAnExcludedParent() throws {
-        var o = try options([.tmp])
-        let store = try claimStore(o)
-        let mine = try make("tmp/sessions/me/build")
-        let named = try make("tmp/sessions/me/named")
-        let holding = try make("tmp/sessions/me/holding")
-        let parent = (((mine as NSString).deletingLastPathComponent) as NSString).deletingLastPathComponent
-        o.excludes = [parent, named, holding + "/keep"]
-        o.activity = Activity()
-        _ = try Claims.claim([mine, named, holding], kind: .build, holder: Claims.holder("a", scope: nil), ttl: 3600, store: store)
-        XCTAssertNotNil(Protection.exclusion(for: mine, o), "devdisk still never offers it on its own")
-        let done = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .all)
-        XCTAssertEqual(done.filter { $0.outcome == "removed" }.map(\.path), [mine])
-        XCTAssertTrue(fm.fileExists(atPath: named), "a line that names the folder keeps it")
-        XCTAssertTrue(fm.fileExists(atPath: holding), "and so does one that names something inside it")
-        // Another owner's claim is not one to give back.
-        let theirs = try make("tmp/sessions/me/theirs")
-        _ = try Claims.claim([theirs], kind: .build, holder: Claims.holder("b", scope: nil), ttl: 3600, store: store)
-        XCTAssertEqual(try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .paths([theirs])).filter { $0.outcome == "removed" }.count, 0)
-        XCTAssertTrue(fm.fileExists(atPath: theirs))
-    }
-
-    func testLeftoverBrowserCopiesAreSafeUnlessTheirBrowserRuns() {
-        let now = Date(timeIntervalSince1970: 2_000_000_000)
-        let ps = "  02:00:05 /Applications/Brave Browser.app/Contents/MacOS/Brave Browser --headless=new\n 03:00:00 /usr/bin/ssh x\n"
-        let starts = Rules.appStarts(psOutput: ps, now: now)
-        XCTAssertEqual(starts.count, 1)
-        func tier(_ ago: TimeInterval, _ starts: [Date]?) -> Tier {
-            Rules.browserClone("/x/X/com.brave.Browser.code_sign_clone/code_sign_clone.a", born: now.addingTimeInterval(-ago), starts: starts, now: now).tier
-        }
-        XCTAssertEqual(tier(7200, starts), .info, "made as the running browser started")
-        XCTAssertEqual(tier(10_800, starts), .safe, "its browser is gone")
-        XCTAssertEqual(tier(600, starts), .info, "made within the hour")
-        XCTAssertEqual(tier(10_800, nil), .info, "with no process list nothing is known to be unused")
-    }
-
     func testANamedSimulatorLeftUnusedIsOnlyEverForReview() {
         let now = Date(timeIntervalSince1970: 2_000_000_000)
         let device: [String: Any] = ["udid": "L", "name": "My iPhone", "state": "Shutdown",

@@ -309,35 +309,6 @@ enum Protection {
         return nil
     }
 
-    /// The exclusion that keeps an owner from giving back a build or scratch folder it claimed when
-    /// it was made. A line over a parent folder guards what others keep there, not the owner's own
-    /// output; one that names the folder itself, or something inside it, still keeps it.
-    static func exclusionNaming(_ path: String, _ o: Options) -> String? {
-        let parent = (path as NSString).deletingLastPathComponent
-        guard let pattern = exclusion(for: path, o) else { return nil }
-        // Judged without the lines that already cover the parent folder.
-        var narrower = o
-        narrower.excludes = o.excludes.filter { line in
-            guard !line.hasPrefix("!") else { return true }
-            var alone = o
-            alone.excludes = [line]
-            return !covers(line, parent, alone)
-        }
-        return exclusion(for: path, narrower) == nil ? nil : pattern
-    }
-
-    /// Whether `pattern` protects `path` because it matches it or a folder above it, not because
-    /// it names something inside.
-    private static func covers(_ pattern: String, _ path: String, _ o: Options) -> Bool {
-        guard exclusion(for: path, o) != nil else { return false }
-        var cursor = path
-        while cursor != "/", !cursor.isEmpty {
-            if cursor == pattern || fnmatch(pattern, cursor, 0) == 0 { return true }
-            cursor = (cursor as NSString).deletingLastPathComponent
-        }
-        return false
-    }
-
     /// Reads one path or glob per line; `#` starts a comment and `~` means the home folder.
     static func loadExcludes(home: URL) -> [String] {
         let url = home.appendingPathComponent(".config/devdisk/exclude")
