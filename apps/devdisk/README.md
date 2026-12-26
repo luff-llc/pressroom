@@ -34,6 +34,7 @@ devdisk scan --category tmp --category xcode --json
 devdisk clean --all-safe       # dry run of everything in the safe tier
 devdisk clean --all-safe --apply
 devdisk clean --need 4G --apply --json  # oldest safe findings first, enough to cover 4 GB
+devdisk clean --need 8G --category caches --apply  # the same from caches and build lanes only; simulators stay
 devdisk clean --path /private/tmp/old-review-clone --allow-review --apply
 devdisk status --need 4G       # room for a job writing 4 GB above pressroom's floor? if not, what to clean
 devdisk where ~ --min-size 3G  # size tree that opens every folder over 3 GB, rule or no rule
@@ -51,7 +52,9 @@ Set `cleaner = /absolute/path/to/devdisk` in `~/.pressroom/machine.conf`. When a
 submitted with `pressroom run --disk-gb 4 -- …` waits for disk, or free space falls below
 the floor, Pressroom asks devdisk to free the shortfall. `devdisk clean --need SIZE`
 selects the oldest safe findings across categories until their measured sizes cover SIZE
-in bytes or units such as `4G`. Use `--apply` to remove them. With `--json`, the report
+in bytes or units such as `4G`, then asks Pressroom to prune free build lanes for the rest.
+`--category` limits it to the categories named; the lanes count as `caches`. A path named
+with `--path` that is kept is listed with the reason. Use `--apply` to remove them. With `--json`, the report
 includes `freedBytes` and the result for each finding. While the disk stays below the floor,
 Pressroom asks again after losing another 1 GB, or after an hour. Set
 `disk_alert = /absolute/path/to/program` there to be told, once, when half the floor is left:

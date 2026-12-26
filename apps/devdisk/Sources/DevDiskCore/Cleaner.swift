@@ -40,7 +40,7 @@ public enum Cleaner {
         let chosen = findings.filter { finding in
             guard finding.action != .none, finding.tier != .info else { return false }
             let named = paths.contains(URL(fileURLWithPath: finding.path).standardizedFileURL.path)
-            let selected = request.needBytes != nil || named || request.categories.contains(finding.category)
+            let selected = named || request.categories.contains(finding.category)
             let eligible = finding.tier == .safe || (request.needBytes == nil && request.allowReview)
             return selected && eligible && seen.insert(finding.path).inserted
         }
@@ -62,6 +62,19 @@ public enum Cleaner {
         })
     }
 
+    /// The named paths a clean will not take, each with why, so naming one never fails silently.
+    static func kept(_ findings: [Finding], _ request: CleanRequest) -> [CleanResult] {
+        let standard = { (path: String) in URL(fileURLWithPath: path).standardizedFileURL.path }
+        let chosen = Set(select(findings, request).map { standard($0.path) })
+        return request.paths.compactMap { path in
+            let path = standard(path)
+            guard !chosen.contains(where: { $0 == path || Files.contains($0, path) }) else { return nil }
+            let finding = findings.first { standard($0.path) == path }
+            return CleanResult(path: path, bytes: finding?.bytes ?? 0, tier: finding?.tier ?? .info, outcome: "skipped",
+                               detail: finding.map { "kept (\($0.tier.rawValue)): \($0.reason)" } ?? "not something a scan lists")
+        }
+    }
+
     /// Bytes the results freed (or would).
     static func freed(_ results: [CleanResult], apply: Bool) -> Int64 {
         results.filter { $0.outcome == (apply ? "removed" : "would-remove") }.reduce(0) { $0 + $1.bytes }
@@ -69,7 +82,7 @@ public enum Cleaner {
 
     public static func clean(_ findings: [Finding], _ request: CleanRequest, options: Options) -> [CleanResult] {
         let pressroomFolder = PressroomLeases.folder(home: options.home)
-        return select(findings, request).map { finding in
+        return kept(findings, request) + select(findings, request).map { finding in
             var result = CleanResult(path: finding.path, bytes: finding.bytes, tier: finding.tier,
                                      outcome: "would-remove", detail: finding.reason)
             // devdisk deletes nothing git can see; a linked worktree leaves through git instead.

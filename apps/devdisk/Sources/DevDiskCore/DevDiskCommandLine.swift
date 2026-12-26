@@ -43,7 +43,8 @@ public enum DevDiskCommandLine {
     SELECTION (clean)
       --category <name>     every safe finding in the category
       --all-safe            every safe finding in every category
-      --need <size>         oldest safe findings across categories until they cover the size
+      --need <size>         oldest safe findings until they cover the size, then free build lanes;
+                            with --category, only from those (lanes are in `caches`)
       --path <path>         one specific finding, exactly as scan printed it
       --allow-review        also remove review-tier findings that were selected
       --apply               actually remove; without it nothing is touched
@@ -248,11 +249,11 @@ public enum DevDiskCommandLine {
             if json { emit(report) } else { printScan(report, top: top) }
         case "clean":
             if let need {
-                guard categories.isEmpty, request.paths.isEmpty, !request.allowReview, !allSafe else {
-                    return fail("clean --need selects safe findings across all categories")
+                guard request.paths.isEmpty, !request.allowReview, !allSafe else {
+                    return fail("clean --need selects safe findings, in every category or those named with --category")
                 }
                 request.needBytes = need
-                allSafe = true
+                allSafe = categories.isEmpty
             }
             if allSafe { categories = Set(Category.allCases) }
             guard !categories.isEmpty || !request.paths.isEmpty else {
@@ -263,7 +264,7 @@ public enum DevDiskCommandLine {
             if request.paths.isEmpty { options.categories = categories }
             // A thousand small leftovers fill a disk as well as one large one, so a clean that takes
             // everything safe looks below the size a scan lists.
-            options.minBytes = request.paths.isEmpty ? (allSafe && !minGiven ? 10 << 20 : options.minBytes) : 0
+            options.minBytes = request.paths.isEmpty ? ((allSafe || need != nil) && !minGiven ? 10 << 20 : options.minBytes) : 0
             let before = VolumeStatus.read()
             let report = Scanner.scan(options)
             if !report.unfinished.isEmpty {
@@ -271,8 +272,9 @@ public enum DevDiskCommandLine {
             }
             var results = Cleaner.clean(report.findings, request, options: options)
             // Still short: Pressroom's lanes are rebuildable, so ask it to prune free slots for the
-            // rest (unless Pressroom is the one asking: it pruned them before it ran devdisk).
-            if let need = request.needBytes, ProcessInfo.processInfo.environment["PRESSROOM_CLEANER"] == nil,
+            // rest (unless Pressroom is the one asking: it pruned them before it ran devdisk). They are
+            // caches, so a clean limited to other categories leaves them alone.
+            if let need = request.needBytes, request.categories.contains(.caches), ProcessInfo.processInfo.environment["PRESSROOM_CLEANER"] == nil,
                let lanes = Rules.pruneLanes(need: need - Cleaner.freed(results, apply: request.apply), apply: request.apply) {
                 results.append(lanes)
             }

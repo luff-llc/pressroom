@@ -134,7 +134,8 @@ A17. devdisk deletes nothing git can see, except a clean linked worktree through
      working inside it, a build tool reading it, a LaunchAgent running from it, and, when
      its parent is a git checkout, a process or LaunchAgent at work in that project).
      Neither prunes pressroom's lanes; the daemon does when it needs room, including when
-     `clean --need --apply` is still short after its own findings and asks it for the rest
+     `clean --need --apply` is still short after its own findings and asks it for the rest,
+     unless `--category` limits it to others than `caches`
      (`prune --need-gb --apply` sends the daemon `room`; local rule 40). `sim release`
      shuts down and erases under the pool's lock. A shell that ran `press disk …` counts as
      carrying devdisk's own invocation only when its command is that and nothing else.

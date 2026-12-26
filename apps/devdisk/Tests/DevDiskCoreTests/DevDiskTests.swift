@@ -128,7 +128,7 @@ final class DevDiskTests: XCTestCase {
         request.paths = [precious]
         request.allowReview = true
         request.apply = true
-        XCTAssertTrue(Cleaner.clean(Scanner.scan(o).findings, request, options: o).isEmpty)
+        XCTAssertEqual(Cleaner.clean(Scanner.scan(o).findings, request, options: o).map(\.outcome), ["skipped"])
         XCTAssertTrue(fm.fileExists(atPath: precious))
     }
 
@@ -1364,10 +1364,29 @@ final class DevDiskTests: XCTestCase {
 
         var request = CleanRequest()
         request.needBytes = 5 * gb
+        request.categories = Set(Category.allCases)
         request.allowReview = true
         let results = Cleaner.clean(findings, request, options: Options())
         XCTAssertEqual(results.map(\.path), ["/old", "/newer", "/unknown"])
         XCTAssertEqual(CleanReport(results: results).freedBytes, 0, "dry runs free nothing")
+        request.categories = [.browsers]
+        XCTAssertEqual(Cleaner.clean(findings, request, options: Options()).map(\.path), ["/newer"],
+                       "a need limited to a category takes nothing from another")
+    }
+
+    func testANamedPathThatIsKeptSaysWhy() {
+        let findings = [
+            Finding(category: .simulators, path: "/sims/busy", bytes: 5, tier: .info, reason: "in use by a process", action: .none),
+            Finding(category: .tmp, path: "/tmp/mine", bytes: 5, tier: .review, reason: "used today", action: .delete),
+            Finding(category: .tmp, path: "/tmp/old", bytes: 5, tier: .safe, reason: "", action: .delete),
+        ]
+        var request = CleanRequest()
+        request.paths = ["/sims/busy", "/tmp/mine", "/tmp/old", "/tmp/unknown"]
+        let kept = Cleaner.kept(findings, request)
+        XCTAssertEqual(kept.map(\.path), ["/sims/busy", "/tmp/mine", "/tmp/unknown"])
+        XCTAssertEqual(kept.map(\.outcome), ["skipped", "skipped", "skipped"])
+        XCTAssertEqual(kept.map(\.detail), ["kept (info): in use by a process", "kept (review): used today",
+                                            "not something a scan lists"])
     }
 
     func testKeyedCacheKeepsNewestKeys() throws {
