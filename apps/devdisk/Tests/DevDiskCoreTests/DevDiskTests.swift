@@ -128,7 +128,7 @@ final class DevDiskTests: XCTestCase {
         request.paths = [precious]
         request.allowReview = true
         request.apply = true
-        XCTAssertTrue(Cleaner.clean(Scanner.scan(o).findings, request, options: o).isEmpty)
+        XCTAssertEqual(Cleaner.clean(Scanner.scan(o).findings, request, options: o).map(\.outcome), ["skipped"])
         XCTAssertTrue(fm.fileExists(atPath: precious))
     }
 
@@ -391,6 +391,20 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(Protection.apply([finding], o, activity: Activity()).first?.tier, .safe)
     }
 
+    func testLeftoverBrowserCopiesAreSafeUnlessTheirBrowserRuns() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let ps = "  02:00:05 /Applications/Brave Browser.app/Contents/MacOS/Brave Browser --headless=new\n 03:00:00 /usr/bin/ssh x\n"
+        let starts = Rules.appStarts(psOutput: ps, now: now)
+        XCTAssertEqual(starts.count, 1)
+        func tier(_ ago: TimeInterval, _ starts: [Date]?) -> Tier {
+            Rules.browserClone("/x/X/com.brave.Browser.code_sign_clone/code_sign_clone.a", born: now.addingTimeInterval(-ago), starts: starts, now: now).tier
+        }
+        XCTAssertEqual(tier(7200, starts), .info, "made as the running browser started")
+        XCTAssertEqual(tier(10_800, starts), .safe, "its browser is gone")
+        XCTAssertEqual(tier(600, starts), .info, "made within the hour")
+        XCTAssertEqual(tier(10_800, nil), .info, "with no process list nothing is known to be unused")
+    }
+
     func testIdleStockSimulatorsAreSafeToEraseAndNothingElse() {
         let now = Date(timeIntervalSince1970: 2_000_000_000)
         let iso = ISO8601DateFormatter()
@@ -503,7 +517,7 @@ final class DevDiskTests: XCTestCase {
                        "stock apps, devdisk itself and a shell that merely mentions a UDID are not use")
     }
 
-    func testLeftoverWidgetsAndPanelWatchersAreNotUseSoStraysAreReclaimed() {
+    func testLeftoverWidgetsAndPanelWatchersAreNotUseSoReapReclaimsThem() {
         // Seen 6 Dec 2026: three pooled simulators booted with no lease, held only by a Taupe widget
         // extension left running after its tests, and a Claude simulator panel's notifyutil watcher.
         let widget = "173264FC-8ECA-4915-8D11-E97ACE9B0361", watched = "B17399FE-1733-4748-B798-361370840239"
@@ -533,15 +547,12 @@ final class DevDiskTests: XCTestCase {
         let devices = [booted("devdisk-iPhone-18-Pro-1", widget), booted("devdisk-iPhone-17-Pro-1", watched),
                        booted("devdisk-iPhone-18-Pro-3", leased), booted("iPhone 18 Pro", "MINE")]
         let leases = [Lease(owner: "taupe-queue", kind: .simulator, id: leased, createdAt: now, expiresAt: now.addingTimeInterval(3600))]
-        XCTAssertEqual(SimPlanner.strays(devices: devices, leases: leases, inUse: inUse, now: now).map(\.udid), [widget, watched],
-                       "only unleased, unused pooled simulators are strays; a leased one and a non-pooled one never are")
-        // With nothing using it, a stray is still never taken while its lease is live.
-        XCTAssertEqual(SimPlanner.strays(devices: devices, leases: leases, inUse: [], now: now).map(\.udid), [widget, watched])
-
         let limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
         let usage = SimPlanner.usage(psOutput: ps)
         let reaped = SimPlanner.reap(devices: devices, usage: usage, leases: leases, limits: limits, now: now, inUse: inUse)
-        XCTAssertEqual(reaped.map(\.udid), [widget, watched], "reap shuts pooled strays down after the lease idle time")
+        XCTAssertEqual(reaped.map(\.udid), [widget, watched], "reap shuts unleased pooled devices down after the lease idle time")
+        // With nothing using it, a device is still never taken while its lease is live.
+        XCTAssertEqual(SimPlanner.reap(devices: devices, usage: usage, leases: leases, limits: limits, now: now).map(\.udid), [widget, watched])
     }
 
     func testIdleLeasesCountFromLastUse() {
@@ -640,17 +651,62 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(at16, [], "15 minutes with no driver: a leftover app alone no longer holds it")
         XCTAssertEqual(free(at16), [byName], "both are free to acquire again")
         XCTAssertNotNil(seen[gap], "the record stays while the leftover runs, so the grace never restarts")
-        XCTAssertNil(seen[byName], "an idle device's record goes")
-        let stray = SimPlanner.strays(devices: [SimDevice(udid: gap, name: names[gap]!, state: "Booted", runtime: "R", deviceType: "T",
-                                                          isAvailable: true, dataBytes: 0, lastUsedAt: nil)],
-                                      leases: [], inUse: at16, now: t0)
-        XCTAssertEqual(stray.map(\.udid), [gap], "and the stray rule may shut it down")
+        XCTAssertNotNil(seen[byName], "and while the device is booted")
+        _ = SimPlanner.inUse(SimUse(), leased: [], seen: &seen, now: t0.addingTimeInterval(961), grace: limits.strayGrace)
+        XCTAssertTrue(seen.isEmpty, "a device that is shut down has no record")
 
         // Apps seen for the first time get the whole grace; a lease's own apps are its use.
         var fresh: [String: Date] = [:]
-        XCTAssertEqual(SimPlanner.inUse(use, leased: [], seen: &fresh, now: t0, grace: 900), [gap])
+        XCTAssertEqual(SimPlanner.inUse(use, leased: [], seen: &fresh, now: t0, grace: 900), [byName, gap])
         XCTAssertEqual(SimPlanner.inUse(use, leased: [gap], seen: &fresh, now: t0.addingTimeInterval(5000), grace: 900), [gap])
         XCTAssertNil(fresh[gap], "a leased device keeps no unleased record")
+    }
+
+    /// 26 Dec: Taupe's check ended its lease while a log recorder still ran in the simulator, so
+    /// `release` left it running and forgot it was used. 58 seconds later another session's
+    /// acquire found it with no lease and no record, and shut it down.
+    func testASimulatorLeftRunningAtReleaseKeepsItsGrace() {
+        let udid = "173264FC-8ECA-4915-8D11-E97ACE9B0361"
+        let launchd = "100 1 2048 17:00 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(udid)/data/var/run/launchd_bootstrap.plist\n"
+        let recorder = "200 1 1024 16:00 /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl spawn \(udid) log stream --level debug\n"
+        let limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
+        let end = Date()
+        let driven = SimPlanner.use(psOutput: launchd + recorder).driven
+        XCTAssertEqual(SimPlanner.giveBack(udid, leased: [], driven: driven), .stillDriven)
+        XCTAssertEqual(SimPlanner.giveBack(udid, leased: [udid], driven: driven), .stillLeased)
+        XCTAssertEqual(SimPlanner.giveBack(udid, leased: [], driven: nil), .unknown)
+        XCTAssertEqual(SimPlanner.giveBack(udid, leased: [], driven: []), .free)
+        XCTAssertEqual(SimPlanner.GiveBack.unknown.seen(now: end, keptBooted: false), end)
+        XCTAssertNil(SimPlanner.GiveBack.free.seen(now: end, keptBooted: false))
+
+        // The recorder is gone too; the simulator is booted and nothing shows who had it.
+        let idle = SimPlanner.use(psOutput: launchd)
+        XCTAssertEqual(idle.booted, [udid])
+        XCTAssertTrue(idle.all.isEmpty)
+        let device = SimDevice(udid: udid, name: "devdisk-iPhone-18-Pro-1", state: "Booted", runtime: "R", deviceType: "T",
+                               isAvailable: true, dataBytes: 0, lastUsedAt: nil)
+        func reaped(_ inUse: Set<String>, _ now: Date) -> [String] {
+            SimPlanner.reap(devices: [device], usage: [udid: SimUsage(residentBytes: 1, processes: 1, bootedSeconds: 7200)],
+                            leases: [], limits: limits, now: now, inUse: inUse).map(\.udid)
+        }
+        // With the record release now leaves, and with none at all (a run that was killed, or one
+        // that booted the simulator without a lease), the first look keeps it.
+        let record = SimPlanner.GiveBack.stillDriven.seen(now: end, keptBooted: false)!
+        for start in [[udid: record], [:]] {
+            var seen = start
+            let soon = end.addingTimeInterval(58)
+            let first = SimPlanner.inUse(idle, leased: [], seen: &seen, now: soon, grace: limits.strayGrace)
+            XCTAssertEqual(first, [udid])
+            XCTAssertEqual(reaped(first, soon), [])
+            if case .reuse = SimPlanner.pick(devices: [device], leases: [], owner: "stockpea", deviceType: "T", runtime: "R",
+                                             limits: limits, now: soon, inUse: first) { XCTFail("nor is it handed to someone else") }
+            let later = soon.addingTimeInterval(901)
+            let after = SimPlanner.inUse(idle, leased: [], seen: &seen, now: later, grace: limits.strayGrace)
+            XCTAssertEqual(reaped(after, later), [udid], "unused for the whole grace, reap may shut it down")
+        }
+        // Kept booted on purpose: free for the next acquire at once.
+        var kept = [udid: SimPlanner.GiveBack.free.seen(now: end, keptBooted: true)!]
+        XCTAssertEqual(SimPlanner.inUse(idle, leased: [], seen: &kept, now: end, grace: limits.strayGrace), [])
     }
 
     func testWaitersForASimulatorAreServedInOrder() throws {
@@ -1308,10 +1364,29 @@ final class DevDiskTests: XCTestCase {
 
         var request = CleanRequest()
         request.needBytes = 5 * gb
+        request.categories = Set(Category.allCases)
         request.allowReview = true
         let results = Cleaner.clean(findings, request, options: Options())
         XCTAssertEqual(results.map(\.path), ["/old", "/newer", "/unknown"])
         XCTAssertEqual(CleanReport(results: results).freedBytes, 0, "dry runs free nothing")
+        request.categories = [.browsers]
+        XCTAssertEqual(Cleaner.clean(findings, request, options: Options()).map(\.path), ["/newer"],
+                       "a need limited to a category takes nothing from another")
+    }
+
+    func testANamedPathThatIsKeptSaysWhy() {
+        let findings = [
+            Finding(category: .simulators, path: "/sims/busy", bytes: 5, tier: .info, reason: "in use by a process", action: .none),
+            Finding(category: .tmp, path: "/tmp/mine", bytes: 5, tier: .review, reason: "used today", action: .delete),
+            Finding(category: .tmp, path: "/tmp/old", bytes: 5, tier: .safe, reason: "", action: .delete),
+        ]
+        var request = CleanRequest()
+        request.paths = ["/sims/busy", "/tmp/mine", "/tmp/old", "/tmp/unknown"]
+        let kept = Cleaner.kept(findings, request)
+        XCTAssertEqual(kept.map(\.path), ["/sims/busy", "/tmp/mine", "/tmp/unknown"])
+        XCTAssertEqual(kept.map(\.outcome), ["skipped", "skipped", "skipped"])
+        XCTAssertEqual(kept.map(\.detail), ["kept (info): in use by a process", "kept (review): used today",
+                                            "not something a scan lists"])
     }
 
     func testKeyedCacheKeepsNewestKeys() throws {
@@ -2293,6 +2368,61 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(finding?.action, .command(["git", "-C", "/repos/main", "worktree", "remove", wt]))
     }
 
+    func testAScanCutShortNeverLooksLikeGrowth() {
+        let monday = Date(timeIntervalSince1970: 2_000_000_000), tuesday = monday.addingTimeInterval(86400)
+        let gb: Int64 = 1 << 30
+        // Monday's scan ran out of time: /r and /r/big are unknown, /r/small and its folders known.
+        let first = WhereSnapshot(root: "/r", at: monday, sizes: ["/r/small": gb, "/r/small/a": gb, "/r/small/a/x": gb], depth: 3)
+        let whole: [String: Int64] = ["/r": 9 * gb, "/r/big": 6 * gb, "/r/big/new": 6 * gb, "/r/small": 3 * gb,
+                                      "/r/small/a": gb, "/r/small/a/x": gb, "/r/small/b": 2 * gb, "/r/small/a/x/deep": gb]
+        let grew = Where.growth(from: first, to: whole, minimum: 1)
+        XCTAssertEqual(grew.map(\.path), ["/r/small", "/r/small/b"], "what Monday never measured is not growth")
+        XCTAssertEqual(grew.last?.before, 0, "new inside a folder whose subfolders were listed")
+
+        // Tuesday's was cut short too: what it did not finish keeps Monday's size and Monday's time.
+        let second = WhereSnapshot(root: "/r", at: tuesday, sizes: ["/r/small/a": 2 * gb], depth: 3, previous: first)
+        XCTAssertEqual(second.folders["/r/small"]?.at, monday)
+        XCTAssertEqual(second.folders["/r/small/a"]?.at, tuesday)
+        XCTAssertNil(second.folders["/r/small/a/x"], "gone when its parent was listed again")
+        XCTAssertEqual(Where.growth(from: second, to: ["/r/small": 2 * gb], minimum: 1).first?.since, monday)
+    }
+
+    func testAnOwnerGivesBackItsBuildFolderUnderAnExcludedParent() throws {
+        var o = try options([.tmp])
+        let store = try claimStore(o)
+        let mine = try make("tmp/sessions/me/build")
+        let named = try make("tmp/sessions/me/named")
+        let holding = try make("tmp/sessions/me/holding")
+        let parent = (((mine as NSString).deletingLastPathComponent) as NSString).deletingLastPathComponent
+        o.excludes = [parent, named, holding + "/keep"]
+        o.activity = Activity()
+        _ = try Claims.claim([mine, named, holding], kind: .build, holder: Claims.holder("a", scope: nil), ttl: 3600, store: store)
+        XCTAssertNotNil(Protection.exclusion(for: mine, o), "devdisk still never offers it on its own")
+        let done = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .all)
+        XCTAssertEqual(done.filter { $0.outcome == "removed" }.map(\.path), [mine])
+        XCTAssertTrue(fm.fileExists(atPath: named), "a line that names the folder keeps it")
+        XCTAssertTrue(fm.fileExists(atPath: holding), "and so does one that names something inside it")
+        // Another owner's claim is not one to give back.
+        let theirs = try make("tmp/sessions/me/theirs")
+        _ = try Claims.claim([theirs], kind: .build, holder: Claims.holder("b", scope: nil), ttl: 3600, store: store)
+        XCTAssertEqual(try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .paths([theirs])).filter { $0.outcome == "removed" }.count, 0)
+        XCTAssertTrue(fm.fileExists(atPath: theirs))
+    }
+
+    func testANamedSimulatorLeftUnusedIsOnlyEverForReview() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let device: [String: Any] = ["udid": "L", "name": "My iPhone", "state": "Shutdown",
+                                   "lastUsedAt": ISO8601DateFormatter().string(from: now.addingTimeInterval(-8 * 86400))]
+        func left(_ d: [String: Any], leased: Set<String> = [], driven: Set<String>? = [], seen: [String: Date] = [:]) -> Bool {
+            Rules.ownerlessDevice(d, leased: leased, driven: driven, seen: seen, now: now, days: 7)
+        }
+        XCTAssertTrue(left(device))
+        XCTAssertFalse(left(device, leased: ["L"]))
+        XCTAssertFalse(left(device, driven: ["L"]))
+        XCTAssertFalse(left(device, driven: nil), "no process list, nothing known to be idle")
+        XCTAssertFalse(left(device, seen: ["L": now.addingTimeInterval(-86400)]))
+    }
+
     func testWhereRecordsSizesAndShowsWhatGrew() throws {
         try make("home/data/logs/app", file: "a.bin")
         try make("home/data/logs/app/deep/deeper", file: "b.bin")
@@ -2305,7 +2435,7 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(first.sizes[root + "/data"], (first.sizes[root + "/data/logs"] ?? 0) + (first.sizes[root + "/data/cache"] ?? 0))
 
         let url = base.appendingPathComponent("state/where.json")
-        Where.save(WhereSnapshot(root: root, at: Date(), sizes: first.sizes), to: url)
+        Where.save(WhereSnapshot(root: root, at: Date(), sizes: first.sizes, depth: 4), to: url)
         let before = try XCTUnwrap(Where.load(url))
         fm.createFile(atPath: root + "/data/logs/app/grown.bin", contents: Data(count: 1 << 20))
         try make("home/data/logs/new", file: "n.bin")

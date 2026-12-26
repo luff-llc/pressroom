@@ -34,6 +34,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `memory_reserve_gb` | a quarter of memory | Memory never offered |
 | `disk_floor_gb` | `20` | Free disk kept below what work may write (rule 37) |
 | `cleaner` | the `devdisk` beside `pressroom` | Absolute path to the disk cleanup program, normally devdisk (rules 38 and 39; agent-v1.md rule A15) |
+| `disk_alert` | | Absolute path of a program to run, with one line of text as its argument, when disk is low (rule 39) |
 | `grace_hours` | `24` | A path changed more recently than this is not removable |
 | `managed` | | A further folder a cleanup tool may touch. Repeatable. |
 | `cap` | `hold` | `hold`: a running job is held to its grant by the best means here (rule 23). `stop`: held by stopping, even where a scope would work. `measure`: its use is measured and charged (rule 24), not held. |
@@ -352,9 +353,14 @@ that copies another).
 39. Work that disk alone holds back triggers the cleaner when it first waits, then again
     only when something may have changed: free disk moved by 1 GB either way, or a job
     ended, and never sooner than two minutes after the last run; with no change, it looks
-    again after ten minutes. A measurement below the floor can also trigger one run, re-armed when a measurement
-    reaches the floor again. A run triggered by a job below the floor also counts for that
-    time below the floor.
+    again after ten minutes. A measurement below the floor also triggers a run, with no work
+    waiting, and another while it stays below: when free disk has fallen by a further 1 GB
+    since the last run ended, or an hour has passed. A run triggered by a job below the floor
+    counts as the last run.
+    **Low disk.** When a measurement finds half the floor or less free, the daemon records
+    `disk_low` with `freeBytes`, `floorBytes`, and `lostBytes` over `overSecs` (up to the last
+    hour), and runs `disk_alert`, if set, with one line saying so. Once, until a measurement
+    reaches the floor again. The program has a minute; a failure records `disk_alert_failed`.
     A disk wait shows how much it needs above the floor and how much is free, how much is
     being freed and for how long, then what was freed, how much is still needed and when
     the next check is.

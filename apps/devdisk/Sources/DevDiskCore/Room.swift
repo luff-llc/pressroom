@@ -64,6 +64,7 @@ public struct RoomPlan: Codable, Sendable {
             .prefix(5).map { Unclaimed(path: $0.path, bytes: $0.bytes, owner: nil) }
         var request = CleanRequest()
         request.needBytes = missing
+        request.categories = Set(Category.allCases)
         plan.findings = Cleaner.select(report.findings, request)
         plan.findingsBytes = plan.findings.reduce(0) { $0 + $1.bytes }
         plan.coverable = plan.findingsBytes >= missing

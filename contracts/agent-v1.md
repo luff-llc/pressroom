@@ -134,7 +134,8 @@ A17. devdisk deletes nothing git can see, except a clean linked worktree through
      working inside it, a build tool reading it, a LaunchAgent running from it, and, when
      its parent is a git checkout, a process or LaunchAgent at work in that project).
      Neither prunes pressroom's lanes; the daemon does when it needs room, including when
-     `clean --need --apply` is still short after its own findings and asks it for the rest
+     `clean --need --apply` is still short after its own findings and asks it for the rest,
+     unless `--category` limits it to others than `caches`
      (`prune --need-gb --apply` sends the daemon `room`; local rule 40). `sim release`
      shuts down and erases under the pool's lock. A shell that ran `press disk …` counts as
      carrying devdisk's own invocation only when its command is that and nothing else.
@@ -150,8 +151,8 @@ A17. devdisk deletes nothing git can see, except a clean linked worktree through
      the working folders of running processes (`lsof`) cannot be read, nothing is safe:
      `clean` offers nothing (not even for review), `finish` keeps every claim, `sim reap`
      stops, also when its second look just before acting fails, `sim release` leaves its
-     simulators running and unerased, and `sim acquire` hands out nothing and shuts no stray
-     down. lsof exiting 1 (some process unreadable) is an ordinary run; a timeout, a signal
+     simulators running and unerased, and `sim acquire` hands out nothing. `sim acquire`
+     never shuts down a simulator without a lease; only `sim reap --apply` does. lsof exiting 1 (some process unreadable) is an ordinary run; a timeout, a signal
      or no output is the failure. A simulator
      lease that cannot be saved is an error, never a success, and `sim run` fails when its
      command passed but a renewal or release did not. A pool device erased because it would
