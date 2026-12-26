@@ -391,6 +391,20 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(Protection.apply([finding], o, activity: Activity()).first?.tier, .safe)
     }
 
+    func testLeftoverBrowserCopiesAreSafeUnlessTheirBrowserRuns() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let ps = "  02:00:05 /Applications/Brave Browser.app/Contents/MacOS/Brave Browser --headless=new\n 03:00:00 /usr/bin/ssh x\n"
+        let starts = Rules.appStarts(psOutput: ps, now: now)
+        XCTAssertEqual(starts.count, 1)
+        func tier(_ ago: TimeInterval, _ starts: [Date]?) -> Tier {
+            Rules.browserClone("/x/X/com.brave.Browser.code_sign_clone/code_sign_clone.a", born: now.addingTimeInterval(-ago), starts: starts, now: now).tier
+        }
+        XCTAssertEqual(tier(7200, starts), .info, "made as the running browser started")
+        XCTAssertEqual(tier(10_800, starts), .safe, "its browser is gone")
+        XCTAssertEqual(tier(600, starts), .info, "made within the hour")
+        XCTAssertEqual(tier(10_800, nil), .info, "with no process list nothing is known to be unused")
+    }
+
     func testIdleStockSimulatorsAreSafeToEraseAndNothingElse() {
         let now = Date(timeIntervalSince1970: 2_000_000_000)
         let iso = ISO8601DateFormatter()

@@ -904,7 +904,7 @@ enum Rules {
     /// Findings listed whatever their size: a deleted simulator's empty folder (CoreDevice polls
     /// for it) and a device whose runtime is gone (a few MB each, but `simctl list` shows them all).
     static func listedWhateverSize(_ finding: Finding) -> Bool {
-        finding.reason.hasPrefix(orphanDeviceReason) || (finding.category == .simulators && finding.reason.hasSuffix(unusableDeviceReason))
+        finding.reason.hasPrefix(browserCloneReason) && finding.tier == .safe || finding.reason.hasPrefix(orphanDeviceReason) || (finding.category == .simulators && finding.reason.hasSuffix(unusableDeviceReason))
     }
 
     static func orphanDeviceFolder(_ path: String, known: Set<String>, now: Date) -> Finding? {
@@ -985,19 +985,16 @@ enum Rules {
     static let browserModelDays = 30
 
     static func browsers(_ o: Options) -> [Finding] {
-        // Chrome leaves a full copy of itself behind on every update: <user temp>/../X/com.google.Chrome.code_sign_clone
         var findings: [Finding] = []
         let chromeRunning = Shell.run("/usr/bin/pgrep", ["-x", "Google Chrome"]).status == 0
-        for tmp in o.tmpDirs {
-            let clones = tmp.deletingLastPathComponent().path + "/X/com.google.Chrome.code_sign_clone"
-            let sorted = Files.children(clones).sorted { (Files.modified($0) ?? .distantPast) > (Files.modified($1) ?? .distantPast) }
-            for (index, path) in sorted.enumerated() {
-                let live = chromeRunning && index == 0
-                findings.append(Finding(
-                    category: .browsers, path: path, ageDays: Files.ageDays(path, now: o.now), tier: live ? .info : .safe,
-                    reason: live ? "code-sign clone used by the running Chrome" : "leftover Chrome code-sign clone from an earlier launch",
-                    action: live ? .none : .delete))
-            }
+        // A browser copies itself to <user temp>/../X/<bundle id>.code_sign_clone at each launch and
+        // removes the copy when it quits; one that is killed (a headless run, say) leaves it.
+        let clones = o.tmpDirs.flatMap { tmp in
+            Files.children(tmp.deletingLastPathComponent().path + "/X").filter { $0.hasSuffix(".code_sign_clone") }
+        }.flatMap(Files.children)
+        if !clones.isEmpty {
+            let starts = appStarts(now: o.now)
+            findings += clones.map { browserClone($0, born: Files.born($0), starts: starts, now: o.now) }
         }
         let model = o.home.path + "/Library/Application Support/Google/Chrome/OptGuideOnDeviceModel"
         let modelAge = Files.ageDays(model, now: o.now)
@@ -1013,6 +1010,42 @@ enum Rules {
                 action: chromeRunning ? .none : .delete))
         }
         return findings
+    }
+
+    /// One browser copy. Its contents share the installed app's disk blocks, so what it takes is
+    /// its file records: counted as 1 MB, never as the app's size, which `clean --need` would
+    /// otherwise believe it had freed.
+    static func browserClone(_ path: String, born: Date?, starts: [Date]?, now: Date) -> Finding {
+        var finding = Finding(category: .browsers, path: path, bytes: 1 << 20,
+                              ageDays: born.map { max(0, Int(now.timeIntervalSince($0) / 86400)) }, tier: .safe,
+                              reason: browserCloneReason + " from an earlier launch", action: .delete)
+        func keep(_ why: String) {
+            finding.tier = .info
+            finding.action = .none
+            finding.reason = browserCloneReason + ", kept: " + why
+        }
+        guard let starts else { keep("the process list (ps) failed"); return finding }
+        guard let born, now.timeIntervalSince(born) >= 3600 else { keep("made within the hour"); return finding }
+        // The copy is made as its browser starts.
+        if starts.contains(where: { abs($0.timeIntervalSince(born)) <= 120 }) { keep("its browser still runs") }
+        return finding
+    }
+
+    static let browserCloneReason = "browser's code-sign copy"
+
+    /// When each running app's main process started, or nil when ps failed.
+    static func appStarts(now: Date) -> [Date]? {
+        let run = Shell.run("/bin/ps", ["-axo", "etime=,command="], timeout: 30)
+        guard run.status == 0, !run.output.isEmpty else { return nil }
+        return appStarts(psOutput: run.output, now: now)
+    }
+
+    static func appStarts(psOutput: String, now: Date) -> [Date] {
+        psOutput.split(separator: "\n").compactMap { line -> Date? in
+            let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            guard parts.count == 2, parts[1].contains(".app/Contents/MacOS/") else { return nil }
+            return now.addingTimeInterval(-SimPlanner.elapsedSeconds(String(parts[0])))
+        }
     }
 
     private static func fixed(_ o: Options, _ category: Category, _ items: [(String, Tier, String)]) -> [Finding] {
