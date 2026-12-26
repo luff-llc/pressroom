@@ -77,6 +77,8 @@ enum Guide {
     - For anything you are still using, claim it (`press disk claim`). The exclusion list
       `~/.config/devdisk/exclude` is the user's: use it only when asked. A `!path` line there
       makes an exception inside an excluded folder.
+      A line over a parent folder does not stop you finishing a build or scratch folder you
+      claimed there; a line that names the folder itself does.
 
     Cleaning up:
     - `press disk scan --json` lists findings with a `tier`. `safe` is regenerable and unused;

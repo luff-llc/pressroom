@@ -278,8 +278,9 @@ public enum Claims {
                 let finding = Finding(category: .tmp, path: path, tier: .safe, reason: "", action: .delete)
                 if let why = Cleaner.refusal(finding, o) { return result("kept", why) }
                 // The exclusion list keeps devdisk from choosing folders on its own. A worktree its owner
-                // claimed and now finishes leaves wherever it is, through git's own checks below.
-                if kind != .worktree, let pattern = Protection.exclusion(for: path, o) {
+                // claimed and now finishes leaves wherever it is, through git's own checks below, and
+                // build output it claimed leaves unless a line names it.
+                if kind != .worktree, let pattern = Protection.exclusionNaming(path, o) {
                     return result("kept", "protected by the exclusion list (\(pattern))")
                 }
                 let current = store.live()
@@ -404,7 +405,9 @@ public enum Claims {
                 if let by = pins.pinnedBy(path) { return result("kept", "pinned by \(by)") }
                 let finding = Finding(category: .tmp, path: path, tier: .safe, reason: "", action: .delete)
                 if let why = Cleaner.refusal(finding, o) { return result("kept", why) }
-                if let pattern = Protection.exclusion(for: path, o) { return result("kept", "protected by the exclusion list (\(pattern))") }
+                if let pattern = kind == .cache ? Protection.exclusion(for: path, o) : Protection.exclusionNaming(path, o) {
+                    return result("kept", "protected by the exclusion list (\(pattern))")
+                }
                 if let why = Claims.blocker(path, except: ownIDs, store.live(), index) { return result("kept", why) }
                 if let why = Protection.inUse(finding, index) ?? Protection.scheduledUse(finding, index, o) { return result("kept", why) }
                 if kind != .cache {
