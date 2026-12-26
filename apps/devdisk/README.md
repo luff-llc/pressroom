@@ -153,6 +153,10 @@ devdisk sim reap            # dry run; add --apply
   pooled device, read from the overrides CoreSimulator applies at the next boot.
 - Exit code 3 means no capacity. The output (and `--json`) lists the leases holding simulators
   and any booted without a lease, so a coordinator can ask the holder to release.
+- `acquire` never shuts down a simulator that has no lease. When those fill the boot limit it
+  names them and stops, or with `--wait` says so and keeps waiting; `sim reap --apply` is how you
+  say they can go. A booted simulator without a lease counts as in use for `$DEVDISK_SIM_GRACE`
+  (default 15m) after it was last driven or, with no record of it, after devdisk first saw it.
 - Leases last `--ttl`, or `$DEVDISK_SIM_TTL`, default 1h; `renew` extends one (`--lease`) or all of
   an owner's (`--owner`). They live in `~/.local/state/devdisk/leases.json`.
 - A lease whose simulator shows no use for `$DEVDISK_SIM_IDLE` (default 20m) is released by `reap`,

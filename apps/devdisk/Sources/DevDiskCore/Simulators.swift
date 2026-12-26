@@ -40,8 +40,8 @@ public struct SimLimits: Sendable {
     /// Shut-down temporary simulators are deleted after this long unused.
     public var tempAge: TimeInterval = 24 * 3600
     public var tempPattern = "(?i)(^|[-_ ])(te?mp)([-_ ]|$)"
-    /// How long an unleased simulator stays in use after it was last seen driven, and how long
-    /// leftover apps alone hold it (`$DEVDISK_SIM_GRACE`, default 15m).
+    /// How long an unleased booted simulator stays in use after it was last seen driven, or first
+    /// seen at all (`$DEVDISK_SIM_GRACE`, default 15m).
     public var strayGrace: TimeInterval = 15 * 60
     /// How long a boot may take to bring up SpringBoard (`$DEVDISK_SIM_BOOT_MINUTES`, default 5).
     public var bootTimeout: TimeInterval = 300
@@ -63,6 +63,8 @@ public struct SimLimits: Sendable {
 public struct SimUse: Equatable, Sendable {
     public var driven: Set<String> = []
     public var apps: Set<String> = []
+    /// Every simulator that is booted, used or not.
+    public var booted: Set<String> = []
     public var all: Set<String> { driven.union(apps) }
 }
 
@@ -198,13 +200,30 @@ public enum SimPlanner {
         }
     }
 
-    /// Pooled simulators that are booted with no live lease and nothing using them: left behind by
-    /// a run that ended without `release`. acquire shuts them down when it needs room to boot.
-    public static func strays(devices: [SimDevice], leases: [Lease], inUse: Set<String>, now: Date) -> [SimDevice] {
-        let live = active(leases, now: now)
-        return devices.filter { d in
-            d.isBooted && d.isPooled && !inUse.contains(d.udid) && !live.contains { $0.id == d.udid }
+    /// What `release` may do with the simulator of a lease it has just ended.
+    public enum GiveBack: Equatable, Sendable {
+        /// Another lease holds it, a process still drives it, or the process list cannot be read.
+        case stillLeased, stillDriven, unknown
+        /// Nothing uses it: shut it down, or keep it booted when asked to.
+        case free
+
+        /// What sim-seen.json says of the device afterwards. One left running because something may
+        /// be using it was used just now, and keeps the whole grace once that ends; one kept booted
+        /// on purpose is free at once; one shut down or leased has no record.
+        public func seen(now: Date, keptBooted: Bool) -> Date? {
+            switch self {
+            case .stillLeased: return nil
+            case .stillDriven, .unknown: return now
+            case .free: return keptBooted ? .distantPast : nil
+            }
         }
+    }
+
+    /// `driven` is nil when the process list could not be read.
+    public static func giveBack(_ udid: String, leased: Set<String>, driven: Set<String>?) -> GiveBack {
+        if leased.contains(udid) { return .stillLeased }
+        guard let driven else { return .unknown }
+        return driven.contains(udid) ? .stillDriven : .free
     }
 
     /// What uses each simulator right now. *Driven*: a test runner (`*-Runner.app`, XCTRunner, an
@@ -252,6 +271,7 @@ public enum SimPlanner {
         let tools: Set<String> = ["xcodebuild", "xctest", "xcrun", "simctl"]
         let known = Set(roots.values).union(names.keys)
         var use = SimUse()
+        use.booted = Set(roots.values)
         for (pid, command) in commands where roots[pid] == nil {
             if let udid = simulator(of: pid) {
                 // Judge by the executable, not its arguments. A path with a space cuts this short,
@@ -278,18 +298,19 @@ public enum SimPlanner {
         return use
     }
 
-    /// The one in-use verdict, for status, acquire, reap and the stray rule alike.
+    /// The one in-use verdict, for status, acquire and reap alike.
     /// A driven device is in use. A leased device running its apps is in use (its lease covers
-    /// them). An unleased device stays in use for `grace` after it was last seen driven, so a test
-    /// queue between two runs keeps its device; leftover apps alone hold it only for that grace,
-    /// counted from when devdisk first saw them. `seen` remembers, per unleased device, when.
+    /// them). An unleased booted device stays in use for `grace` after it was last seen driven, so a
+    /// test queue between two runs keeps its device. devdisk sees use only when it runs, so one it
+    /// has no record of may have been driven until a moment ago: it gets the whole grace from that
+    /// first look, whether or not an app still runs in it. `seen` remembers, per unleased device,
+    /// when; the record stays while the device is booted, so the grace never restarts.
     public static func inUse(_ use: SimUse, leased: Set<String>, seen: inout [String: Date], now: Date,
                              grace: TimeInterval) -> Set<String> {
         for udid in leased { seen[udid] = nil }
         for udid in use.driven where !leased.contains(udid) { seen[udid] = now }
-        for udid in use.apps where !leased.contains(udid) && seen[udid] == nil { seen[udid] = now }
-        // A record past its grace goes once nothing of the device's is left running.
-        seen = seen.filter { udid, at in now.timeIntervalSince(at) < grace || use.apps.contains(udid) }
+        for udid in use.booted where !leased.contains(udid) && seen[udid] == nil { seen[udid] = now }
+        seen = seen.filter { udid, at in now.timeIntervalSince(at) < grace || use.booted.contains(udid) }
         var inUse = use.driven.union(use.apps.intersection(leased))
         for (udid, at) in seen where now.timeIntervalSince(at) < grace { inUse.insert(udid) }
         return inUse
@@ -413,11 +434,12 @@ enum SimHost {
         return verdict
     }
 
-    /// Forgets the unleased use seen on `udids` (their lease just ended: that use was the lease's).
-    static func forget(_ udids: [String], store: LeaseStore) {
+    /// Records when each device whose lease just ended was last in use; nil drops its record.
+    static func remember(_ marks: [String: Date?], store: LeaseStore) {
+        guard !marks.isEmpty else { return }
         let url = store.url.deletingLastPathComponent().appendingPathComponent("sim-seen.json")
-        guard var seen = (try? Data(contentsOf: url)).flatMap({ try? JSONDecoder().decode([String: Date].self, from: $0) }) else { return }
-        for udid in udids { seen[udid] = nil }
+        var seen = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: Date].self, from: $0) } ?? [:]
+        for (udid, at) in marks { seen[udid] = at }
         try? JSONEncoder().encode(seen).write(to: url, options: .atomic)
     }
 

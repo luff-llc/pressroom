@@ -23,10 +23,13 @@ enum SimCommand {
              minutes (default 30). While anyone waits, an acquire without --wait is refused.
              A simulator in use is never handed out, leased or not: a test runner in it, or
              xcodebuild, xctest or simctl naming its UDID or name, drives it; with no lease it stays
-             in use for $DEVDISK_SIM_GRACE (default 15m) after it was last driven, so a queue keeps it
-             between runs. Apps left running with nothing driving them hold an unleased simulator
-             only for that grace; acquire then ends them and hands the device out. `status` shows
-             the same verdict.
+             in use for $DEVDISK_SIM_GRACE (default 15m) after it was last driven, or after devdisk
+             first saw it booted, so a queue keeps it between runs. Apps left running with nothing
+             driving them hold an unleased simulator only for that grace; acquire then ends them
+             and hands the device out. `status` shows the same verdict.
+             acquire never shuts down a simulator that has no lease. When those fill the boot limit
+             it names them and stops (with --wait, it says so and keeps waiting); once you know
+             nobody needs them, `sim reap --apply` shuts down the ones left unused.
     renew    extends one lease (--lease) or every lease of an owner (--owner).
     release  ends a lease and shuts its simulator down; it stays in the pool for the next owner.
              A simulator still in use by another process is left running and untouched.
@@ -100,8 +103,6 @@ enum SimCommand {
         var expiresAt: Date
         /// Idle leases this acquire released to make room.
         var releasedIdle: [Lease]
-        /// Pooled simulators booted with no lease that this acquire shut down to make room.
-        var shutStrays: [String] = []
     }
 
     private struct Refusal: Codable, Error {
@@ -245,8 +246,10 @@ enum SimCommand {
                     SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
                     leases.removeAll { $0.expiresAt <= now }
                     var released: [Lease] = []
-                    // Use as last seen; the boot path below looks again before shutting anything down.
+                    // Use as last seen; the boot path below looks again before it ends an idle lease.
                     var seenInUse = inUse
+                    // Their use was the lease's: the simulators of ended idle leases are free at once.
+                    defer { SimHost.remember(Dictionary(released.map { ($0.id, Date.distantPast) }, uniquingKeysWith: { a, _ in a }), store: store) }
                     /// Ends idle leases once, the first time capacity runs out. Their simulators stay booted
                     /// and free, so the pick that follows can reuse one warm.
                     func releaseIdle() -> Bool {
@@ -257,7 +260,6 @@ enum SimCommand {
                     }
                     var devices = SimHost.devices()
                     var created = false
-                    var shutStrays: [String] = []
                     var device: SimDevice
                     func choose() -> Result<SimDevice?, Refusal> {
                         switch SimPlanner.pick(devices: devices, leases: leases, owner: owner, deviceType: resolved.type,
@@ -313,21 +315,14 @@ enum SimCommand {
                         var reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
                         var secondLookFailed = false
                         if reason != nil {
-                            // Pooled simulators left booted with no lease and nothing using them make room first.
-                            // Use is read again here: a test may have started while this acquire waited for the lock.
-                            // A failed second look shuts nothing down and releases no idle lease.
-                            var strays: [SimDevice] = []
+                            // A simulator with no lease is never shut down here, however unused it looks: nobody
+                            // can be asked about it, so the refusal names it and the caller decides (`reap`).
+                            // Use is read again: a test may have started while this acquire waited for the lock.
+                            // A failed second look releases no idle lease.
                             if let usedNow = SimHost.inUse(store: store, limits: limits) {
                                 seenInUse.formUnion(usedNow)
-                                strays = SimPlanner.strays(devices: devices, leases: leases, inUse: seenInUse, now: now)
                             } else {
                                 secondLookFailed = true
-                            }
-                            for stray in strays { SimHost.simctl("shutdown", stray.udid) }
-                            if !strays.isEmpty {
-                                shutStrays = strays.map(\.name)
-                                devices = SimHost.devices()
-                                reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
                             }
                         }
                         if reason != nil, !secondLookFailed, releaseIdle() {
@@ -390,8 +385,7 @@ enum SimCommand {
                     leases.append(Lease(owner: owner, kind: .simulator, id: device.udid, createdAt: now, expiresAt: expires,
                                         lease: id, lastActiveAt: now))
                     return .success(Acquired(lease: id, udid: device.udid, name: device.name, owner: owner, booted: device.isBooted,
-                                             created: created, expiresAt: expires, releasedIdle: released,
-                                             shutStrays: shutStrays))
+                                             created: created, expiresAt: expires, releasedIdle: released))
                 }
                 }
                 let queue = SimQueue(url: store.url.deletingLastPathComponent().appendingPathComponent("sim-queue.json"))
@@ -402,12 +396,17 @@ enum SimCommand {
                     let ticket = queue.join(line: line, owner: owner)
                     defer { queue.leave(ticket) }
                     let deadline = Date().addingTimeInterval(wait)
-                    var told = false
+                    var told = false, explained = false
                     while true {
                         let ahead = queue.ahead(of: ticket)
                         if ahead.isEmpty {
                             outcome = try attempt()
                             if case .failure(let refusal) = outcome, ["pool-full", "boot-refused"].contains(refusal.error), Date() < deadline {
+                                // Simulators without a lease do not free themselves: say so now, not at the end.
+                                if !explained, !json, !refusal.unownedBooted.isEmpty {
+                                    FileHandle.standardError.write(Data((lines(refusal) + "\n").utf8))
+                                    explained = true
+                                }
                             } else { break }
                         }
                         if Date() >= deadline {
@@ -447,9 +446,6 @@ enum SimCommand {
                         print(acquired.udid)
                         var note = "devdisk: lease \(acquired.lease) on \(acquired.name) for \(formatDuration(limits.leaseTTL)); "
                             + "end it with `press sim release --lease \(acquired.lease)`"
-                        for name in acquired.shutStrays {
-                            note += "\ndevdisk: shut down \(name), booted with no lease and unused, to make room"
-                        }
                         for lease in acquired.releasedIdle {
                             note += "\ndevdisk: released idle lease \(lease.leaseID) (\(lease.owner)) to make room"
                         }
@@ -458,14 +454,7 @@ enum SimCommand {
                     return 0
                 case .failure(let refusal):
                     if json { emit(refusal) } else {
-                        var lines = ["devdisk: no simulator available: \(refusal.message)"]
-                        for lease in refusal.holders {
-                            lines.append("  held by \(lease.owner) (lease \(lease.leaseID)) for another \(formatDuration(lease.expiresAt.timeIntervalSince(now))); ask them to run `press sim release --lease \(lease.leaseID)`")
-                        }
-                        if !refusal.unownedBooted.isEmpty {
-                            lines.append("  booted with no lease: \(refusal.unownedBooted.joined(separator: ", ")); `press sim reap` can shut idle ones down")
-                        }
-                        FileHandle.standardError.write(Data((lines.joined(separator: "\n") + "\n").utf8))
+                        FileHandle.standardError.write(Data((lines(refusal) + "\n").utf8))
                     }
                     return 3
                 }
@@ -518,6 +507,7 @@ enum SimCommand {
                     }
                     return 2
                 case .success(let released):
+                    var marks: [String: Date?] = [:]
                     // Shut down and erase under the lease lock, so no acquire can take a simulator
                     // between the check that nothing holds it and the erase.
                     let lines: [String] = try store.mutate { leases in
@@ -528,17 +518,19 @@ enum SimCommand {
                         let inUse = SimHost.use()?.driven
                         var lines: [String] = []
                         for lease in released {
-                            if held.contains(lease.id) {
+                            let step = SimPlanner.giveBack(lease.id, leased: held, driven: inUse)
+                            marks[lease.id] = .some(step.seen(now: Date(), keptBooted: keepBooted && !erase))
+                            switch step {
+                            case .stillLeased:
                                 lines.append("released \(lease.leaseID) (\(lease.owner)); \(lease.id) is still leased, so it was left running")
                                 continue
-                            }
-                            guard let inUse else {
+                            case .unknown:
                                 lines.append("released \(lease.leaseID) (\(lease.owner)); the process list (ps) failed, so \(lease.id) was left as it is")
                                 continue
-                            }
-                            if inUse.contains(lease.id) {
-                                lines.append("released \(lease.leaseID) (\(lease.owner)); another process is still using \(lease.id), so it was left running and is not handed out until that ends")
+                            case .stillDriven:
+                                lines.append("released \(lease.leaseID) (\(lease.owner)); another process is still using \(lease.id), so it was left running with no lease; once that ends, `press sim reap --apply` shuts it down")
                                 continue
+                            case .free: break
                             }
                             if !keepBooted || erase { SimHost.simctl("shutdown", lease.id) }
                             if erase { SimHost.simctl("erase", lease.id) }
@@ -546,8 +538,7 @@ enum SimCommand {
                         }
                         return lines
                     }
-                    // The use seen on these devices was the lease's; it does not hold them now.
-                    SimHost.forget(released.map(\.id), store: store)
+                    SimHost.remember(marks, store: store)
                     lines.forEach { print($0) }
                     if released.isEmpty { print("no matching lease") }
                     return 0
@@ -569,6 +560,8 @@ enum SimCommand {
                     }
                     return (leases.filter { !idle.contains($0) }, idle)
                 }
+                // Their use was the lease's, so the second look below does not take them for new.
+                if apply { SimHost.remember(Dictionary(idle.map { ($0.id, Date.distantPast) }, uniquingKeysWith: { a, _ in a }), store: store) }
                 var actions = idle.map { lease in
                     ReapAction(udid: lease.id, name: devices.first { $0.udid == lease.id }?.name ?? lease.id, action: "release",
                                reason: "lease \(lease.leaseID) (\(lease.owner)) idle for \(formatDuration(now.timeIntervalSince(max(lease.createdAt, lease.lastActiveAt ?? lease.createdAt))))",
@@ -609,6 +602,17 @@ enum SimCommand {
         } catch {
             return fail("cannot save simulator leases: \(error.localizedDescription)")
         }
+    }
+
+    private static func lines(_ refusal: Refusal, now: Date = Date()) -> String {
+        var lines = ["devdisk: no simulator available: \(refusal.message)"]
+        for lease in refusal.holders {
+            lines.append("  held by \(lease.owner) (lease \(lease.leaseID)) for another \(formatDuration(lease.expiresAt.timeIntervalSince(now))); ask them to run `press sim release --lease \(lease.leaseID)`")
+        }
+        if !refusal.unownedBooted.isEmpty {
+            lines.append("  booted with no lease, so left alone: \(refusal.unownedBooted.joined(separator: ", ")); ask whoever may be using them, then `press sim reap` lists the unused ones and --apply shuts them down")
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// Runs `body` with its standard output sent to standard error, so `sim run` leaves the

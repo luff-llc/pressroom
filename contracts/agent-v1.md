@@ -150,8 +150,8 @@ A17. devdisk deletes nothing git can see, except a clean linked worktree through
      the working folders of running processes (`lsof`) cannot be read, nothing is safe:
      `clean` offers nothing (not even for review), `finish` keeps every claim, `sim reap`
      stops, also when its second look just before acting fails, `sim release` leaves its
-     simulators running and unerased, and `sim acquire` hands out nothing and shuts no stray
-     down. lsof exiting 1 (some process unreadable) is an ordinary run; a timeout, a signal
+     simulators running and unerased, and `sim acquire` hands out nothing. `sim acquire`
+     never shuts down a simulator without a lease; only `sim reap --apply` does. lsof exiting 1 (some process unreadable) is an ordinary run; a timeout, a signal
      or no output is the failure. A simulator
      lease that cannot be saved is an error, never a success, and `sim run` fails when its
      command passed but a renewal or release did not. A pool device erased because it would

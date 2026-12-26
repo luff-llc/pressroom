@@ -517,7 +517,7 @@ final class DevDiskTests: XCTestCase {
                        "stock apps, devdisk itself and a shell that merely mentions a UDID are not use")
     }
 
-    func testLeftoverWidgetsAndPanelWatchersAreNotUseSoStraysAreReclaimed() {
+    func testLeftoverWidgetsAndPanelWatchersAreNotUseSoReapReclaimsThem() {
         // Seen 6 Dec 2026: three pooled simulators booted with no lease, held only by a Taupe widget
         // extension left running after its tests, and a Claude simulator panel's notifyutil watcher.
         let widget = "173264FC-8ECA-4915-8D11-E97ACE9B0361", watched = "B17399FE-1733-4748-B798-361370840239"
@@ -547,15 +547,12 @@ final class DevDiskTests: XCTestCase {
         let devices = [booted("devdisk-iPhone-18-Pro-1", widget), booted("devdisk-iPhone-17-Pro-1", watched),
                        booted("devdisk-iPhone-18-Pro-3", leased), booted("iPhone 18 Pro", "MINE")]
         let leases = [Lease(owner: "taupe-queue", kind: .simulator, id: leased, createdAt: now, expiresAt: now.addingTimeInterval(3600))]
-        XCTAssertEqual(SimPlanner.strays(devices: devices, leases: leases, inUse: inUse, now: now).map(\.udid), [widget, watched],
-                       "only unleased, unused pooled simulators are strays; a leased one and a non-pooled one never are")
-        // With nothing using it, a stray is still never taken while its lease is live.
-        XCTAssertEqual(SimPlanner.strays(devices: devices, leases: leases, inUse: [], now: now).map(\.udid), [widget, watched])
-
         let limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
         let usage = SimPlanner.usage(psOutput: ps)
         let reaped = SimPlanner.reap(devices: devices, usage: usage, leases: leases, limits: limits, now: now, inUse: inUse)
-        XCTAssertEqual(reaped.map(\.udid), [widget, watched], "reap shuts pooled strays down after the lease idle time")
+        XCTAssertEqual(reaped.map(\.udid), [widget, watched], "reap shuts unleased pooled devices down after the lease idle time")
+        // With nothing using it, a device is still never taken while its lease is live.
+        XCTAssertEqual(SimPlanner.reap(devices: devices, usage: usage, leases: leases, limits: limits, now: now).map(\.udid), [widget, watched])
     }
 
     func testIdleLeasesCountFromLastUse() {
@@ -654,17 +651,62 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(at16, [], "15 minutes with no driver: a leftover app alone no longer holds it")
         XCTAssertEqual(free(at16), [byName], "both are free to acquire again")
         XCTAssertNotNil(seen[gap], "the record stays while the leftover runs, so the grace never restarts")
-        XCTAssertNil(seen[byName], "an idle device's record goes")
-        let stray = SimPlanner.strays(devices: [SimDevice(udid: gap, name: names[gap]!, state: "Booted", runtime: "R", deviceType: "T",
-                                                          isAvailable: true, dataBytes: 0, lastUsedAt: nil)],
-                                      leases: [], inUse: at16, now: t0)
-        XCTAssertEqual(stray.map(\.udid), [gap], "and the stray rule may shut it down")
+        XCTAssertNotNil(seen[byName], "and while the device is booted")
+        _ = SimPlanner.inUse(SimUse(), leased: [], seen: &seen, now: t0.addingTimeInterval(961), grace: limits.strayGrace)
+        XCTAssertTrue(seen.isEmpty, "a device that is shut down has no record")
 
         // Apps seen for the first time get the whole grace; a lease's own apps are its use.
         var fresh: [String: Date] = [:]
-        XCTAssertEqual(SimPlanner.inUse(use, leased: [], seen: &fresh, now: t0, grace: 900), [gap])
+        XCTAssertEqual(SimPlanner.inUse(use, leased: [], seen: &fresh, now: t0, grace: 900), [byName, gap])
         XCTAssertEqual(SimPlanner.inUse(use, leased: [gap], seen: &fresh, now: t0.addingTimeInterval(5000), grace: 900), [gap])
         XCTAssertNil(fresh[gap], "a leased device keeps no unleased record")
+    }
+
+    /// 26 Dec: Taupe's check ended its lease while a log recorder still ran in the simulator, so
+    /// `release` left it running and forgot it was used. 58 seconds later another session's
+    /// acquire found it with no lease and no record, and shut it down.
+    func testASimulatorLeftRunningAtReleaseKeepsItsGrace() {
+        let udid = "173264FC-8ECA-4915-8D11-E97ACE9B0361"
+        let launchd = "100 1 2048 17:00 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(udid)/data/var/run/launchd_bootstrap.plist\n"
+        let recorder = "200 1 1024 16:00 /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl spawn \(udid) log stream --level debug\n"
+        let limits = SimLimits(memoryBytes: 64 << 30, environment: [:], conf: nil)
+        let end = Date()
+        let driven = SimPlanner.use(psOutput: launchd + recorder).driven
+        XCTAssertEqual(SimPlanner.giveBack(udid, leased: [], driven: driven), .stillDriven)
+        XCTAssertEqual(SimPlanner.giveBack(udid, leased: [udid], driven: driven), .stillLeased)
+        XCTAssertEqual(SimPlanner.giveBack(udid, leased: [], driven: nil), .unknown)
+        XCTAssertEqual(SimPlanner.giveBack(udid, leased: [], driven: []), .free)
+        XCTAssertEqual(SimPlanner.GiveBack.unknown.seen(now: end, keptBooted: false), end)
+        XCTAssertNil(SimPlanner.GiveBack.free.seen(now: end, keptBooted: false))
+
+        // The recorder is gone too; the simulator is booted and nothing shows who had it.
+        let idle = SimPlanner.use(psOutput: launchd)
+        XCTAssertEqual(idle.booted, [udid])
+        XCTAssertTrue(idle.all.isEmpty)
+        let device = SimDevice(udid: udid, name: "devdisk-iPhone-18-Pro-1", state: "Booted", runtime: "R", deviceType: "T",
+                               isAvailable: true, dataBytes: 0, lastUsedAt: nil)
+        func reaped(_ inUse: Set<String>, _ now: Date) -> [String] {
+            SimPlanner.reap(devices: [device], usage: [udid: SimUsage(residentBytes: 1, processes: 1, bootedSeconds: 7200)],
+                            leases: [], limits: limits, now: now, inUse: inUse).map(\.udid)
+        }
+        // With the record release now leaves, and with none at all (a run that was killed, or one
+        // that booted the simulator without a lease), the first look keeps it.
+        let record = SimPlanner.GiveBack.stillDriven.seen(now: end, keptBooted: false)!
+        for start in [[udid: record], [:]] {
+            var seen = start
+            let soon = end.addingTimeInterval(58)
+            let first = SimPlanner.inUse(idle, leased: [], seen: &seen, now: soon, grace: limits.strayGrace)
+            XCTAssertEqual(first, [udid])
+            XCTAssertEqual(reaped(first, soon), [])
+            if case .reuse = SimPlanner.pick(devices: [device], leases: [], owner: "stockpea", deviceType: "T", runtime: "R",
+                                             limits: limits, now: soon, inUse: first) { XCTFail("nor is it handed to someone else") }
+            let later = soon.addingTimeInterval(901)
+            let after = SimPlanner.inUse(idle, leased: [], seen: &seen, now: later, grace: limits.strayGrace)
+            XCTAssertEqual(reaped(after, later), [udid], "unused for the whole grace, reap may shut it down")
+        }
+        // Kept booted on purpose: free for the next acquire at once.
+        var kept = [udid: SimPlanner.GiveBack.free.seen(now: end, keptBooted: true)!]
+        XCTAssertEqual(SimPlanner.inUse(idle, leased: [], seen: &kept, now: end, grace: limits.strayGrace), [])
     }
 
     func testWaitersForASimulatorAreServedInOrder() throws {
