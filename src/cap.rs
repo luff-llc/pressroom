@@ -86,6 +86,8 @@ pub struct Sample {
     pub children: f64,
     /// Bytes of memory it holds.
     pub memory: u64,
+    /// Bytes it has had written to disk. `None` when the system does not say.
+    pub wrote: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -326,6 +328,33 @@ impl Tracker {
     }
 }
 
+/// Adds up what a job's processes had written to disk, over its life.
+#[derive(Default, Debug)]
+pub struct Written {
+    live: HashMap<(i32, u64), u64>,
+    ended: u64,
+    most: Option<u64>,
+}
+
+impl Written {
+    fn update(&mut self, samples: &[Sample]) -> Option<u64> {
+        let now: HashMap<(i32, u64), u64> = samples
+            .iter()
+            .filter_map(|s| Some(((s.pid, s.start), s.wrote?)))
+            .collect();
+        // Where a parent's figure takes in the children it waited for, theirs is not kept too.
+        if !sys::WROTE_HAS_CHILDREN {
+            self.ended += self.live.iter().filter(|(p, _)| !now.contains_key(p)).map(|(_, w)| w).sum::<u64>();
+        }
+        if !now.is_empty() {
+            let sum = self.ended + now.values().sum::<u64>();
+            self.most = Some(self.most.unwrap_or(0).max(sum));
+        }
+        self.live = now;
+        self.most
+    }
+}
+
 /// Something a job is told (rule 25): one line on its standard error, and an event.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
@@ -338,6 +367,8 @@ pub struct Notice {
 pub struct Use {
     pub threads: Option<f64>,
     pub memory: Option<u64>,
+    /// Bytes its processes have had written to disk since it started, where that is seen.
+    pub wrote: Option<u64>,
     pub held: bool,
     pub held_secs: f64,
 }
@@ -369,6 +400,7 @@ pub struct Watch {
     last_report: Instant,
     reported_cpu: f64,
     memory: Option<u64>,
+    written: Written,
     pids: Vec<i32>,
     targets: Targets,
     /// Asked to end: it is no longer held, so it can end promptly.
@@ -416,6 +448,7 @@ impl Watch {
             last_report: now,
             reported_cpu: 0.0,
             memory: None,
+            written: Written::default(),
             pids: Vec::new(),
             targets: Targets {
                 groups: vec![pgid],
@@ -522,6 +555,7 @@ impl Watch {
         let used = (cpu - self.last_cpu).max(0.0);
         self.last_cpu = cpu;
         self.memory = Some(samples.iter().map(|s| s.memory).sum());
+        self.written.update(&samples);
         self.pids = samples.iter().map(|s| s.pid).collect();
         used
     }
@@ -644,6 +678,7 @@ impl Watch {
             Use {
                 threads,
                 memory: self.memory,
+                wrote: self.written.most,
                 held,
                 held_secs,
             },
@@ -916,6 +951,8 @@ pub mod sys {
             fn proc_listpgrppids(pgid: i32, buffer: *mut c_void, size: i32) -> i32;
             fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32)
                 -> i32;
+            fn proc_listallpids(buffer: *mut c_void, size: i32) -> i32;
+            fn proc_pidpath(pid: i32, buffer: *mut c_void, size: u32) -> i32;
             fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut c_void) -> i32;
             fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
         }
@@ -923,6 +960,8 @@ pub mod sys {
         const PROC_PIDTBSDINFO: i32 = 3;
         const BSDINFO_SIZE: usize = 136;
         const RUSAGE_INFO_V2: i32 = 2;
+        /// Whether a process's written bytes take in the children it has waited for.
+        pub const WROTE_HAS_CHILDREN: bool = false;
 
         fn list(f: unsafe extern "C" fn(i32, *mut c_void, i32) -> i32, id: i32) -> Vec<i32> {
             let mut buf = vec![0i32; 4096];
@@ -938,6 +977,44 @@ pub mod sys {
 
         pub fn children(pid: i32) -> Vec<i32> {
             list(proc_listchildpids, pid)
+        }
+
+        /// Every process on the machine.
+        pub fn all() -> Vec<i32> {
+            let mut buf = vec![0i32; 16384];
+            // SAFETY: the buffer holds 16384 pids and its size in bytes is passed.
+            let n = unsafe { proc_listallpids(buf.as_mut_ptr().cast(), (buf.len() * 4) as i32) };
+            buf.truncate(usize::try_from(n).unwrap_or(0).min(16384));
+            buf.retain(|&p| p > 0);
+            buf
+        }
+
+        fn text(bytes: &[u8]) -> Option<String> {
+            let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+            (end > 0).then(|| String::from_utf8_lossy(&bytes[..end]).to_string())
+        }
+
+        /// The file name of the program a process runs.
+        pub fn program(pid: i32) -> Option<String> {
+            let mut buf = [0u8; 4096];
+            // SAFETY: the buffer is PROC_PIDPATHINFO_MAXSIZE bytes and its size is passed.
+            let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+            let path = text(&buf[..usize::try_from(n).ok()?.min(4096)])?;
+            path.rsplit('/').next().map(str::to_string)
+        }
+
+        /// The folder a process works in.
+        pub fn folder(pid: i32) -> Option<String> {
+            // struct proc_vnodepathinfo: the working folder, then the root folder, each 152
+            // bytes of vnode_info and a path of 1024.
+            const PROC_PIDVNODEPATHINFO: i32 = 9;
+            const SIZE: usize = 2 * (152 + 1024);
+            let mut info = [0u8; SIZE];
+            // SAFETY: the buffer is the size of struct proc_vnodepathinfo.
+            let n = unsafe {
+                proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, info.as_mut_ptr().cast(), SIZE as i32)
+            };
+            (n as usize == SIZE).then(|| text(&info[152..152 + 1024])).flatten()
         }
 
         /// The processes in any of these groups.
@@ -1010,7 +1087,7 @@ pub mod sys {
                 return None;
             }
             // After the uuid (two numbers): user, system, ..., footprint at 9, start at 10,
-            // child user at 12, child system at 13.
+            // child user at 12, child system at 13, bytes read from disk at 18, written at 19.
             let k = ns_per_unit() / 1e9;
             Some(Sample {
                 pid,
@@ -1020,6 +1097,7 @@ pub mod sys {
                 own: (ru[2] + ru[3]) as f64 * k,
                 children: (ru[12] + ru[13]) as f64 * k,
                 memory: ru[9],
+                wrote: Some(ru[19]),
             })
         }
     }
@@ -1033,6 +1111,8 @@ pub mod sys {
         }
         const SC_CLK_TCK: i32 = 2;
         const SC_PAGESIZE: i32 = 30;
+        /// Whether a process's written bytes take in the children it has waited for.
+        pub const WROTE_HAS_CHILDREN: bool = true;
 
         fn conf(name: i32, default: f64) -> f64 {
             // SAFETY: sysconf takes an integer and touches no memory of ours.
@@ -1058,6 +1138,25 @@ pub mod sys {
                 }
             }
             out
+        }
+
+        /// Every process on the machine.
+        pub fn all() -> Vec<i32> {
+            std::fs::read_dir("/proc").map_or(Vec::new(), |dir| {
+                dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+            })
+        }
+
+        /// The file name of the program a process runs.
+        pub fn program(pid: i32) -> Option<String> {
+            let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+            Some(path.file_name()?.to_string_lossy().trim_end_matches(" (deleted)").to_string())
+        }
+
+        /// The folder a process works in.
+        pub fn folder(pid: i32) -> Option<String> {
+            let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+            Some(path.to_string_lossy().to_string())
         }
 
         /// The processes in any of these groups: one reading of every process.
@@ -1097,6 +1196,7 @@ pub mod sys {
                 own: (num(11)? + num(12)?) as f64 / ticks,
                 children: (num(13)? + num(14)?) as f64 / ticks,
                 memory: (num(21)? as f64 * page) as u64,
+                wrote: None,
             })
         }
 
@@ -1111,11 +1211,16 @@ pub mod sys {
 
         pub fn sample(pid: i32) -> Option<Sample> {
             let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            parse_stat(&text, conf(SC_CLK_TCK, 100.0), conf(SC_PAGESIZE, 4096.0))
+            let mut sample = parse_stat(&text, conf(SC_CLK_TCK, 100.0), conf(SC_PAGESIZE, 4096.0))?;
+            // Readable only for this user's own processes.
+            sample.wrote = std::fs::read_to_string(format!("/proc/{pid}/io"))
+                .ok()
+                .and_then(|io| io.lines().find_map(|l| l.strip_prefix("write_bytes: ")?.parse().ok()));
+            Some(sample)
         }
     }
 
-    pub use os::{children, members, running, sample};
+    pub use os::{all, children, folder, members, program, running, sample, WROTE_HAS_CHILDREN};
 }
 
 #[cfg(test)]
@@ -1156,6 +1261,7 @@ mod tests {
             own,
             children,
             memory: 0,
+            wrote: None,
         }
     }
 
@@ -1201,6 +1307,18 @@ mod tests {
         assert_eq!(l.update(&[sample(11, 1, 3.0, 0.0)], |_| None), 4.0);
         // Then it ends too: what was seen of both is kept.
         assert_eq!(l.update(&[], |_| None), 4.0);
+    }
+
+    #[test]
+    fn what_a_job_wrote_never_goes_down_and_ended_processes_count_once() {
+        let at = |pid: i32, wrote: u64| Sample { wrote: Some(wrote), ..sample(pid, 1, 0.0, 0.0) };
+        let mut w = Written::default();
+        assert_eq!(w.update(&[sample(5, 1, 0.0, 0.0)]), None, "nothing said is not nothing written");
+        assert_eq!(w.update(&[at(5, 10), at(6, 100)]), Some(110));
+        // 6 ends. Its parent's figure takes it in on Linux and does not on macOS.
+        let parent = if sys::WROTE_HAS_CHILDREN { 112 } else { 12 };
+        assert_eq!(w.update(&[at(5, parent)]), Some(112));
+        assert_eq!(w.update(&[]), Some(112));
     }
 
     #[test]

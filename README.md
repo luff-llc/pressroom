@@ -104,6 +104,9 @@ the devdisk shipped beside it (or the program `cleaner = /absolute/path` in
 `~/.pressroom/machine.conf` names) to free the shortfall when the head of the queue waits on disk or when
 measured free disk drops below the floor. `status` shows cleanup in progress and any
 remaining shortfall. The daemon measures actual free space before admitting work.
+What a running job said it would write stays its own until it uses it or ends, so two jobs
+that gave `--disk-gb` never count the same space. When free disk falls, `status` and `events.log` say who wrote
+(rule 46). `disk_undeclared_gb` counts builds that did not say.
 Without a cleaner configured, work waits for room. Rules 37 to 39.
 
 ```sh

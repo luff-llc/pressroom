@@ -164,8 +164,17 @@ public enum DevDiskCommandLine {
             print(Guide.text)
         case "free":
             // For pressroom's disk admission: bytes free counting purgeable data, nothing else.
-            let status = VolumeStatus.read()
-            if json { emit(status) } else { print(status.roomBytes) }
+            if json {
+                emit(VolumeStatus.read())
+                return 0
+            }
+            // As macOS gave it, not raised to what is free now: pressroom tells by one that is too
+            // low that it is wrong, and deletes nothing on its word.
+            guard let room = VolumeStatus.importantUsage() else {
+                FileHandle.standardError.write(Data("devdisk: macOS did not say how much is free counting purgeable data\n".utf8))
+                return 1
+            }
+            print(room)
             return 0
         case "status":
             let status = VolumeStatus.read()

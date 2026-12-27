@@ -14,6 +14,7 @@ mod place;
 mod prune;
 mod recipe;
 mod run_line;
+mod writers;
 
 use machine::Layout;
 use std::process::exit;
@@ -29,7 +30,7 @@ pressroom: the gatekeeper for work on this machine
       Wait to be admitted, then run COMMAND within what was granted.
         --threads N        threads the work will use (default 2)
         --memory-gb N      memory it will use (default 2)
-        --disk-gb N        disk it will write above the floor (default 0)
+        --disk-gb N        disk it will write; kept for it until it ends (default 0)
         --class CLASS      waiting (someone is waiting on it), gate, or batch (default)
         --lane REPO        give it a cache lane of its own for REPO; sets CARGO_TARGET_DIR.
                            Inside a git repository the lane is that repository's, whatever
@@ -219,7 +220,7 @@ fn main() {
             let mut a = client::RunArgs {
                 threads: 2,
                 memory_gb: 2.0,
-                disk_gb: 0.0,
+                disk_gb: None,
                 class: "batch".into(),
                 lane: None,
                 toolchain: None,
@@ -237,7 +238,7 @@ fn main() {
                 match name.as_str() {
                     "--threads" => a.threads = (number(&name, &value) as u32).max(1),
                     "--memory-gb" => a.memory_gb = number(&name, &value),
-                    "--disk-gb" => a.disk_gb = number(&name, &value),
+                    "--disk-gb" => a.disk_gb = Some(number(&name, &value)),
                     "--class" => a.class = value,
                     "--lane" => a.lane = Some(value),
                     "--toolchain" => a.toolchain = Some(value),

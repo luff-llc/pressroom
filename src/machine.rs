@@ -2,10 +2,12 @@
 
 use crate::admit::{Kind, Limits, Measured, GB};
 use std::fs;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -152,6 +154,7 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
             share_away: 0.75,
             memory_reserve: total_memory / 4,
             disk_floor: 20 * GB,
+            disk_undeclared: 0,
             away_after_secs: 300,
             device_slots: 1,
         },
@@ -225,6 +228,10 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
             }
             "disk_floor_gb" => {
                 config.limits.disk_floor =
+                    (number().ok_or_else(|| bad("expected a number"))? * GB as f64) as u64
+            }
+            "disk_undeclared_gb" => {
+                config.limits.disk_undeclared =
                     (number().ok_or_else(|| bad("expected a number"))? * GB as f64) as u64
             }
             "away_after_minutes" => {
@@ -348,16 +355,52 @@ fn shipped_cleaner() -> Option<PathBuf> {
     devdisk.is_file().then_some(devdisk)
 }
 
-fn output(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program)
+/// How long a program that reads one figure may take. One that hangs would stop the daemon's
+/// tick and leave its last figures standing as if they were new.
+const ANSWER: Duration = Duration::from_secs(10);
+
+pub fn output(program: &str, args: &[&str]) -> Option<String> {
+    output_within(program, args, ANSWER).map(|text| text.trim().to_string())
+}
+
+/// All a program prints, if it ends well in time. One that does not is killed, with what it
+/// started.
+fn output_within(program: &str, args: &[&str], limit: Duration) -> Option<String> {
+    let until = Instant::now() + limit;
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .process_group(0)
+        .spawn()
         .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let (done, printed) = std::sync::mpsc::channel();
+    if let Some(mut out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if out.read_to_end(&mut bytes).is_ok() {
+                let _ = done.send(bytes);
+            }
+        });
+    }
+    let bytes = printed.recv_timeout(limit).ok();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = bytes.filter(|_| status.success())?;
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+            _ => {
+                const SIGKILL: i32 = 9;
+                crate::cap::sys::kill(-(child.id() as i32), SIGKILL);
+                // One stuck in the kernel does not end even so; it is not waited for here.
+                std::thread::spawn(move || child.wait());
+                return None;
+            }
+        }
+    }
 }
 
 pub fn hostname() -> String {
@@ -509,7 +552,19 @@ pub fn parse_load(text: &str) -> Option<f64> {
         .find_map(|part| part.parse::<f64>().ok())
 }
 
-pub fn disk_free(dir: &Path) -> u64 {
+/// Free disk where `dir` is.
+#[derive(Clone, Copy, Debug)]
+pub struct Free {
+    /// What the floor is kept in (rule 37): on macOS, purgeable data counts.
+    pub room: u64,
+    /// Whether every reading `room` is made of came back and made sense. One that did not
+    /// makes it too small.
+    pub read: bool,
+    /// Free now, with nothing evicted: what `df` says. `None` when it could not be read.
+    pub real: Option<u64>,
+}
+
+pub fn disk_free(dir: &Path) -> Free {
     // -P: one line per filesystem; -k: kilobytes. The same on Linux and macOS.
     let mut probe = dir.to_path_buf();
     while !probe.exists() {
@@ -518,24 +573,41 @@ pub fn disk_free(dir: &Path) -> u64 {
         }
     }
     let df = output("df", &["-Pk", &probe.to_string_lossy()])
-        .and_then(|t| parse_df(&t))
-        .unwrap_or(0);
+        .and_then(|t| parse_df(&t));
     // Rule 37: on macOS, purgeable data counts as free, since macOS evicts it as soon as a
     // write needs the space; only Foundation can read that figure, so the devdisk shipped
-    // beside this program says it. Where there is none, `df` alone.
-    let purgeable = if cfg!(target_os = "macos") {
-        shipped_cleaner()
-            .and_then(|devdisk| output(&devdisk.to_string_lossy(), &["free"]))
-            .and_then(|text| parse_free(&text))
+    // beside this program says it. Elsewhere it is `df` alone.
+    let test_room = std::env::var_os("PRESSROOM_TEST_ROOM").filter(|_| cfg!(debug_assertions));
+    let purgeable = if let Some(file) = test_room {
+        fs::read_to_string(file).ok().map(|text| parse_free(&text))
+    } else if cfg!(target_os = "macos") {
+        Some(shipped_cleaner().and_then(|devdisk| {
+            parse_free(&output_within(&devdisk.to_string_lossy(), &["free"], ANSWER)?)
+        }))
     } else {
         None
     };
-    purgeable.map_or(df, |room| room.max(df))
+    Free::of(df, purgeable)
 }
 
-/// `devdisk free` prints one number: bytes free counting purgeable data.
+impl Free {
+    /// From what `df` said and, where purgeable data counts, what the program that counts it
+    /// said. That one can't be much under `df`, which leaves such data out: if it is, it is
+    /// wrong, and `df` alone would read as a sudden fall.
+    fn of(df: Option<u64>, purgeable: Option<Option<u64>>) -> Free {
+        let read = match (df, purgeable) {
+            (Some(_), None) => true,
+            (Some(df), Some(Some(room))) => room.saturating_add(GB) >= df,
+            _ => false,
+        };
+        Free { room: purgeable.flatten().unwrap_or(0).max(df.unwrap_or(0)), read, real: df }
+    }
+}
+
+/// `devdisk free` prints one number on a line of its own: bytes free counting purgeable data.
+/// Without the end of the line, the number may be cut short.
 pub fn parse_free(text: &str) -> Option<u64> {
-    text.trim().parse::<u64>().ok()
+    text.strip_suffix('\n')?.trim().parse::<u64>().ok()
 }
 
 /// The size of the filesystem holding `dir`, in bytes; 0 when it cannot be read.
@@ -547,25 +619,27 @@ pub fn disk_total(dir: &Path) -> u64 {
         }
     }
     output("df", &["-Pk", &probe.to_string_lossy()])
-        .and_then(|t| {
-            t.lines()
-                .nth(1)?
-                .split_whitespace()
-                .nth(1)?
-                .parse::<u64>()
-                .ok()
-        })
-        .map(|kb| kb * 1024)
-        .unwrap_or(0)
+        .and_then(|t| df_sizes(&t))
+        .map_or(0, |[total, _, _]| total)
 }
 
 pub fn parse_df(text: &str) -> Option<u64> {
-    let line = text.lines().nth(1)?;
-    line.split_whitespace()
-        .nth(3)?
-        .parse::<u64>()
-        .ok()
-        .map(|kb| kb * 1024)
+    df_sizes(text).map(|[_, _, free]| free)
+}
+
+/// Total, used and free, in bytes: the three numbers before the percentage. A filesystem's name
+/// may have spaces in it (`//me@host/My Disk 2`), so they are not always the second to fourth
+/// words. Without a percentage, the first three numbers in a row.
+fn df_sizes(text: &str) -> Option<[u64; 3]> {
+    let words: Vec<&str> = text.lines().nth(1)?.split_whitespace().collect();
+    let from = |at: usize| {
+        let kb = |i: usize| words.get(i)?.parse::<u64>().ok()?.checked_mul(1024);
+        Some([kb(at)?, kb(at + 1)?, kb(at + 2)?])
+    };
+    match words.iter().position(|w| w.strip_suffix('%').is_some_and(|n| n.parse::<u64>().is_ok())) {
+        Some(percent) => from(percent.checked_sub(3).filter(|at| *at > 0)?),
+        None => (1..words.len()).find_map(from),
+    }
 }
 
 /// Seconds since the person last used the keyboard or pointer. Known on macOS only.
@@ -586,11 +660,14 @@ pub fn measure(home: &Path) -> Measured {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(1);
+    let free = disk_free(home);
     Measured {
         threads,
         busy: busy(threads),
         memory: total_memory(),
-        disk_free: disk_free(home),
+        disk_free: free.room,
+        disk_real: free.real,
+        disk_read: free.read,
         load1: load1(),
         idle_secs: idle_secs(),
     }
@@ -598,7 +675,8 @@ pub fn measure(home: &Path) -> Measured {
 
 /// The parts of a measurement that change from second to second.
 pub fn remeasure(home: &Path, m: &mut Measured) {
-    m.disk_free = disk_free(home);
+    let free = disk_free(home);
+    (m.disk_free, m.disk_real, m.disk_read) = (free.room, free.real, free.read);
     m.load1 = load1();
     // If it cannot be measured this time, say so: the load average stands in (rule 2).
     m.busy = busy(m.threads);
@@ -697,7 +775,8 @@ pub fn toolchains() -> Vec<(String, String)> {
             .iter()
             .map(|dir| dir.join(program))
             .filter(|candidate| candidate.is_file())
-            .find_map(|candidate| output(&candidate.to_string_lossy(), args));
+            .find_map(|candidate| output_within(&candidate.to_string_lossy(), args, Duration::from_secs(60)))
+            .map(|text| text.trim().to_string());
         if let Some(text) = text {
             let line = text.lines().collect::<Vec<_>>().join(", ");
             if !line.is_empty() {
@@ -754,6 +833,16 @@ mod tests {
     }
 
     #[test]
+    fn a_df_line_is_read_past_a_name_with_spaces_and_never_guessed_at() {
+        let line = |l: &str| parse_df(&format!("Filesystem 1024-blocks Used Available Capacity Mounted on\n{l}"));
+        assert_eq!(line("//me@host/My Disk 2 100 40 60 40% /Volumes/My Disk 2"), Some(60 * 1024));
+        assert_eq!(line("/dev/disk3s1 100 40 60 40% /"), Some(60 * 1024));
+        for broken in ["", "/dev/disk3s1 100 40", "/dev/disk3s1 100 40 - 40% /", "df: /x: no such file"] {
+            assert_eq!(line(broken), None, "{broken}");
+        }
+    }
+
+    #[test]
     fn parsers() {
         assert_eq!(parse_load("5.65 6.56 5.72 2/1234 99"), Some(5.65));
         assert_eq!(parse_load("{ 30.12 6.56 5.72 }"), Some(30.12));
@@ -788,8 +877,39 @@ mod tests {
     #[test]
     fn devdisk_free_is_one_number_of_bytes() {
         assert_eq!(parse_free("58100000000\n"), Some(58_100_000_000));
-        assert_eq!(parse_free("unknown verb"), None);
+        assert_eq!(parse_free("unknown verb\n"), None);
+        assert_eq!(parse_free("581000"), None, "cut short");
         assert_eq!(parse_free(""), None);
+    }
+
+    #[test]
+    fn free_disk_is_read_only_when_its_parts_agree() {
+        let read = |df, purgeable| {
+            let free = Free::of(df, purgeable);
+            (free.room / GB, free.read)
+        };
+        assert_eq!(read(Some(13 * GB), None), (13, true));
+        assert_eq!(read(Some(13 * GB), Some(Some(37 * GB))), (37, true));
+        assert_eq!(read(Some(13 * GB), Some(Some(13 * GB - 5))), (13, true), "taken a moment apart");
+        assert_eq!(read(Some(GB / 2), Some(Some(0))), (0, true), "a full disk");
+        assert_eq!(read(Some(13 * GB), Some(Some(0))), (13, false));
+        assert_eq!(read(Some(13 * GB), Some(None)), (13, false));
+        assert_eq!(read(None, Some(Some(37 * GB))), (37, false));
+        assert_eq!(read(None, Some(None)), (0, false));
+        assert_eq!(read(None, None), (0, false));
+    }
+
+    #[test]
+    fn a_program_that_hangs_gives_no_answer_and_is_killed() {
+        let sh = |script: &str, ms| output_within("/bin/sh", &["-c", script], Duration::from_millis(ms));
+        let from = Instant::now();
+        assert_eq!(sh("echo 5; sleep 60", 200), None);
+        assert_eq!(sh("echo 5; exec >&-; sleep 60", 200), None);
+        assert!(from.elapsed() < Duration::from_secs(20));
+        assert_eq!(sh("echo 5; exit 3", 20_000), None);
+        assert_eq!(sh("echo 5", 20_000).as_deref(), Some("5\n"));
+        // More than a pipe holds.
+        assert_eq!(sh("head -c 300000 /dev/zero", 20_000).map(|t| t.len()), Some(300_000));
     }
 
     #[test]
