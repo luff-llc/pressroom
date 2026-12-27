@@ -7,6 +7,7 @@
 use crate::admit::GB;
 use crate::cap::{sys, Sample};
 use crate::json::{n64, obj, s, Value};
+use crate::machine::now;
 use std::collections::{HashMap, VecDeque};
 
 /// A fall is recorded each time free disk is this much lower.
@@ -16,6 +17,8 @@ const HOUR: u64 = 3600;
 const NAMED: usize = 5;
 /// A process that added less than this in one tick is not looked up.
 const WORTH_NAMING: u64 = 1 << 20;
+/// Looks a process may go unread and still be known: a minute's.
+const MISSED: u32 = 12;
 /// More program and folder pairs than this in one fall are counted together.
 const MOST_WRITERS: usize = 512;
 
@@ -90,6 +93,8 @@ pub fn to_json(tally: &Tally) -> Value {
 
 struct Seen {
     start: u64,
+    /// Looks in a row at which it could not be read.
+    missed: u32,
     ppid: i32,
     wrote: u64,
     /// Written by children that ended, and still to turn up in this one's own count.
@@ -116,23 +121,46 @@ pub struct Added {
 pub struct Writers {
     seen: HashMap<i32, Seen>,
     looked: bool,
-    now: Tally,
+    /// What was written since the mark, by the minute; and before the last hour, together.
+    recent: VecDeque<(u64, Tally)>,
+    older: Tally,
     /// The highest free disk since the last recorded fall, and when it was that.
     mark: Option<(u64, u64)>,
+    /// The minutes of falls recorded within the last hour.
     hour: VecDeque<(u64, Tally)>,
+}
+
+/// Add `more` to `all`, keeping no more than `MOST_WRITERS` apart.
+fn merge<'a>(all: &mut Tally, more: impl IntoIterator<Item = (&'a Writer, &'a u64)>) {
+    for (who, bytes) in more {
+        let who = match all.len() < MOST_WRITERS || all.contains_key(who) {
+            true => who.clone(),
+            false => Writer::Unnamed,
+        };
+        let sum = all.entry(who).or_default();
+        *sum = sum.saturating_add(*bytes);
+    }
 }
 
 impl Writers {
     /// Read every process and add what each wrote since the last look.
     pub fn look(&mut self, jobs: &[Root]) -> Added {
+        if let Some(told) = told_by_a_test() {
+            let samples: Vec<Sample> = told.iter().map(|t| t.0.clone()).collect();
+            let find = |pid: i32| told.iter().find(|t| t.0.pid == pid);
+            let program = |pid: i32| find(pid).map(|t| t.1.clone());
+            let folder = |pid: i32| find(pid).map(|t| t.2.clone());
+            return self.add(&samples, jobs, now(), false, &program, &folder);
+        }
         let samples = sys::all().into_iter().filter_map(sys::sample).collect::<Vec<_>>();
-        self.add(&samples, jobs, sys::WROTE_HAS_CHILDREN, &sys::program, &sys::folder)
+        self.add(&samples, jobs, now(), sys::WROTE_HAS_CHILDREN, &sys::program, &sys::folder)
     }
 
     fn add(
         &mut self,
         samples: &[Sample],
         jobs: &[Root],
+        at: u64,
         with_children: bool,
         program: &dyn Fn(i32) -> Option<String>,
         folder: &dyn Fn(i32) -> Option<String>,
@@ -143,7 +171,7 @@ impl Writers {
             // A parent's count takes in a child it waited for, which was counted already.
             let ended: Vec<(i32, u64)> = before
                 .iter()
-                .filter(|(pid, was)| live.get(pid).is_none_or(|p| p.start != was.start))
+                .filter(|(pid, was)| was.missed == 0 && live.get(pid).is_none_or(|p| p.start != was.start))
                 .map(|(_, was)| (was.ppid, was.wrote))
                 .collect();
             for (parent, wrote) in ended {
@@ -153,6 +181,7 @@ impl Writers {
             }
         }
         let mut added = Added::default();
+        let mut tally = Tally::new();
         for p in samples {
             let Some(wrote) = p.wrote else { continue };
             let was = before.remove(&p.pid).filter(|was| was.start == p.start);
@@ -183,29 +212,40 @@ impl Writers {
                         writer.clone().unwrap_or(Writer::Unnamed)
                     }
                 };
-                let who = match self.now.len() < MOST_WRITERS || self.now.contains_key(&who) {
-                    true => who,
-                    false => Writer::Unnamed,
-                };
-                *self.now.entry(who).or_default() += own;
+                merge(&mut tally, [(&who, &own)]);
             }
-            let seen = Seen { start: p.start, ppid: p.ppid, wrote, owed: owed.saturating_sub(grew), writer };
+            let seen = Seen { start: p.start, missed: 0, ppid: p.ppid, wrote, owed: owed.saturating_sub(grew), writer };
             self.seen.insert(p.pid, seen);
         }
+        // One that could not be read this time may be back at the next, and is not new then.
+        for (pid, mut was) in before {
+            was.missed += 1;
+            if was.missed <= MISSED {
+                self.seen.entry(pid).or_insert(was);
+            }
+        }
         self.looked = true;
+        match self.recent.back_mut().filter(|(from, _)| at < *from + 60) {
+            Some((_, minute)) => merge(minute, &tally),
+            None => self.recent.push_back((at, tally)),
+        }
+        while self.recent.front().is_some_and(|(from, _)| from + HOUR < at) {
+            if let Some((_, minute)) = self.recent.pop_front() {
+                merge(&mut self.older, &minute);
+            }
+        }
         added
     }
 
     /// Free disk was measured: whether it has now fallen by another `FALL`.
     pub fn measured(&mut self, free: u64, at: u64) -> Option<Fall> {
-        while self.hour.front().is_some_and(|(then, _)| then + HOUR < at) {
-            self.hour.pop_front();
-        }
+        self.hour.retain(|(from, _)| from + HOUR >= at);
         let (since, high) = *self.mark.get_or_insert((at, free));
         if free >= high {
             // Room came back: what was written up to here did not cost any.
             self.mark = Some((at, free));
-            self.now.clear();
+            self.recent.clear();
+            self.older.clear();
             return None;
         }
         let lost = high - free;
@@ -213,21 +253,40 @@ impl Writers {
             return None;
         }
         self.mark = Some((at, free));
-        let wrote = std::mem::take(&mut self.now);
-        self.hour.push_back((at, wrote.clone()));
+        let mut wrote = std::mem::take(&mut self.older);
+        for (from, minute) in std::mem::take(&mut self.recent) {
+            merge(&mut wrote, &minute);
+            self.hour.push_back((from, minute));
+        }
         Some(Fall { lost, secs: at.saturating_sub(since), wrote })
     }
 
     /// Who wrote while the disk fell in the last hour.
-    pub fn last_hour(&self) -> Tally {
-        let mut all = self.now.clone();
-        for (_, wrote) in &self.hour {
-            for (who, bytes) in wrote {
-                *all.entry(who.clone()).or_default() += bytes;
+    pub fn last_hour(&self, at: u64) -> Tally {
+        let mut all = Tally::new();
+        for (from, minute) in self.hour.iter().chain(&self.recent) {
+            if from + HOUR >= at {
+                merge(&mut all, minute);
             }
         }
         all
     }
+}
+
+/// The processes a test says there are, with program and folder: a line each of pid, parent,
+/// bytes written, program and folder in `$PRESSROOM_TEST_WRITERS`.
+fn told_by_a_test() -> Option<Vec<(Sample, String, String)>> {
+    let file = std::env::var_os("PRESSROOM_TEST_WRITERS").filter(|_| cfg!(debug_assertions))?;
+    let text = std::fs::read_to_string(file).ok()?;
+    let line = |l: &str| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let (pid, ppid) = (w.first()?.parse().ok()?, w.get(1)?.parse().ok()?);
+        let (own, children) = (0.0, 0.0);
+        let wrote = Some(w.get(2)?.parse().ok()?);
+        let p = Sample { pid, ppid, pgid: pid, start: 1, own, children, memory: 0, wrote };
+        Some((p, w.get(3)?.to_string(), w.get(4)?.to_string()))
+    };
+    Some(text.lines().filter_map(line).collect())
 }
 
 /// The processes `p` was started from, nearest first, itself included.
@@ -247,12 +306,11 @@ fn outermost(p: &Sample, live: &HashMap<i32, &Sample>) -> Option<i32> {
 }
 
 fn job_of<'a>(p: &Sample, live: &HashMap<i32, &Sample>, jobs: &'a [Root]) -> Option<&'a Root> {
-    line_of(p, live).iter().find_map(|q| {
-        jobs.iter().find(|j| {
-            j.pid.and_then(|pid| i32::try_from(pid).ok()) == Some(q.pid)
-                || j.groups.contains(&q.pgid)
-                || j.pids.contains(&q.pid)
-        })
+    let line = line_of(p, live);
+    let is_run = |j: &&Root, q: &Sample| j.pid.and_then(|pid| i32::try_from(pid).ok()) == Some(q.pid);
+    // By descent first: two jobs may share a process group, but a process has one parent.
+    line.iter().find_map(|q| jobs.iter().find(|j| is_run(j, q))).or_else(|| {
+        line.iter().find_map(|q| jobs.iter().find(|j| j.groups.contains(&q.pgid) || j.pids.contains(&q.pid)))
     })
 }
 
@@ -267,7 +325,7 @@ mod tests {
     fn add(w: &mut Writers, samples: &[Sample], jobs: &[Root], with_children: bool) -> Added {
         let program = |pid: i32| Some(format!("p{pid}"));
         let folder = |pid: i32| (pid != 9).then(|| format!("/w/{pid}"));
-        w.add(samples, jobs, with_children, &program, &folder)
+        w.add(samples, jobs, 100, with_children, &program, &folder)
     }
 
     fn job(pid: u32) -> Root {
@@ -296,9 +354,8 @@ mod tests {
         // The next fall counts from there, and the hour keeps both.
         add(&mut w, &at(8 * GB, 8 * GB), &[job(30)], false);
         assert_eq!(named(&w.measured(45 * GB, 170).unwrap().wrote), [("job j-1 (build)".to_string(), 2 * GB)]);
-        assert_eq!(w.last_hour().values().sum::<u64>(), 6 * GB);
-        assert_eq!(w.measured(45 * GB, 170 + HOUR + 1), None);
-        assert!(w.last_hour().is_empty());
+        assert_eq!(w.last_hour(170).values().sum::<u64>(), 6 * GB);
+        assert!(w.last_hour(100 + HOUR + 1).is_empty());
     }
 
     #[test]
@@ -321,7 +378,49 @@ mod tests {
         // 41 ended but is not waited for yet; then it is, and 40 wrote 1 GB of its own.
         assert_eq!(add(&mut w, &[p(40, 1, 0)], &[], true).others, 0);
         assert_eq!(add(&mut w, &[p(40, 1, 4 * GB)], &[], true).others, GB);
-        assert_eq!(w.now.values().sum::<u64>(), 4 * GB);
+        assert_eq!(w.last_hour(100).values().sum::<u64>(), 4 * GB);
+    }
+
+    #[test]
+    fn a_slow_fall_names_all_who_wrote_and_the_hour_only_the_last_hours() {
+        let mut w = Writers::default();
+        w.measured(50 * GB, 0);
+        let look = |w: &mut Writers, a: u64, b: u64, at: u64| {
+            w.add(&[p(5, 1, a), p(6, 1, b)], &[], at, false, &|pid| Some(format!("p{pid}")), &|_| None);
+            w.measured(50 * GB - (a + b) / 10, at)
+        };
+        look(&mut w, 0, 0, 10);
+        look(&mut w, 9 * GB, 0, 20);
+        let at = 3 * HOUR;
+        assert_eq!(look(&mut w, 9 * GB, GB / 2, at), None);
+        assert_eq!(named(&w.last_hour(at)), [("p6".to_string(), GB / 2)], "not what was hours ago");
+        let fall = look(&mut w, 9 * GB, GB, at + 90).unwrap();
+        assert_eq!(fall.secs, at + 80, "since it was last that free");
+        assert_eq!(named(&fall.wrote), [("p5".to_string(), 9 * GB), ("p6".into(), GB)]);
+        assert_eq!(named(&w.last_hour(at + 90)), [("p6".to_string(), GB)]);
+        assert_eq!(named(&w.last_hour(at + HOUR + 60)), [("p6".to_string(), GB / 2)]);
+    }
+
+    #[test]
+    fn a_process_that_could_not_be_read_once_is_not_counted_from_the_start_again() {
+        for with_children in [false, true] {
+            let mut w = Writers::default();
+            add(&mut w, &[p(5, 1, 9 * GB)], &[], with_children);
+            assert_eq!(add(&mut w, &[], &[], with_children).others, 0);
+            assert_eq!(add(&mut w, &[p(5, 1, 10 * GB)], &[], with_children).others, GB);
+        }
+    }
+
+    #[test]
+    fn a_process_is_its_own_runs_even_in_a_group_two_jobs_share() {
+        let mut first = job(30);
+        first.groups = vec![7];
+        let second = Root { id: "j-2".into(), ..job(40) };
+        let mut w = Writers::default();
+        add(&mut w, &[], &[], false);
+        let child = Sample { pgid: 7, ..p(41, 40, GB) };
+        let added = add(&mut w, &[p(30, 1, 0), p(40, 1, 0), child], &[first, second], false);
+        assert_eq!(added.jobs.get("j-2"), Some(&GB));
     }
 
     #[test]
@@ -331,7 +430,7 @@ mod tests {
         add(&mut w, &[], &[], false);
         add(&mut w, &[p(7, 1, WORTH_NAMING - 1), p(9, 1, WORTH_NAMING)], &[], false);
         let who = [("p9".to_string(), WORTH_NAMING), ("small or short-lived programs".into(), WORTH_NAMING - 1)];
-        assert_eq!(named(&w.now), who);
+        assert_eq!(named(&w.last_hour(100)), who);
     }
 
     #[test]

@@ -108,8 +108,8 @@ A pattern is literal text in which `*` stands for one or more of `A-Z a-z 0-9 _ 
    needs (and each the request needs, `place --needs TOOL=VERSION`) at that version, and
    the machine refuses a job whose recipe needs one it does not report. `27.1` is met by
    `27.1` and `27.1.2`, not by `27.10` or `27.2`. Work is never run on the wrong one.
-8. **Disk.** A machine refuses a job when its free disk, less what it promised running work
-   (local rule 37) and less the recipe's `disk_gb`, is below its floor (`disk_floor_gb`), and a placer passes over it. Local admission checks the disk request again (local rule 37).
+8. **Disk.** A machine refuses a job when its free disk less the recipe's `disk_gb` is
+   below its floor (`disk_floor_gb`), and a placer passes over it. Local admission checks the disk request again (local rule 37).
 
 **Choosing a machine.**
 

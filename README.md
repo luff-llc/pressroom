@@ -105,7 +105,7 @@ the devdisk shipped beside it (or the program `cleaner = /absolute/path` in
 measured free disk drops below the floor. `status` shows cleanup in progress and any
 remaining shortfall. The daemon measures actual free space before admitting work.
 What a running job said it would write stays its own until it uses it or ends, so two jobs
-never count the same space. When free disk falls, `status` and `events.log` say who wrote
+that gave `--disk-gb` never count the same space. When free disk falls, `status` and `events.log` say who wrote
 (rule 46). `disk_undeclared_gb` counts builds that did not say.
 Without a cleaner configured, work waits for room. Rules 37 to 39.
 

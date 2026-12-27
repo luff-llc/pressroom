@@ -345,16 +345,22 @@ that copies another).
     as part of that job (rule 26). A disk wait reports the free space,
     floor and amount the work needs, and which jobs the promised disk is kept for.
 
-    **A job's disk is kept for it until it ends**, in disk that is free now, as `df` says it,
-    not in purgeable data. While anything is promised, work with a `--disk-gb` above zero is
-    also held unless the promises and its own amount fit in that figure together. A wait that
-    promises alone cause names the jobs and starts no cleaner: their end gives the room. With
-    nothing promised only the floor is kept, purgeable data counted. The promise shrinks only as the job itself
-    fills the disk. Each time `df` shows less free, the fall is shared among the jobs
-    that wrote since the last measurement, in proportion to what each wrote, and never more
-    than it wrote; what no job wrote (rule 46) takes its share too. Files rewritten in place, or written and removed, use up nothing; nor does
-    disk taken by anything else. Where a job's writes cannot be seen its promise stays whole.
-    When it ends, what is left is freed at the next measurement.
+    **A job's disk is kept for it until it ends.** It is always kept above the floor. A job
+    whose promise fits in what `df` says is free when it starts, with the promises made so
+    before it, also has it kept there: while such promises stand, work with a `--disk-gb`
+    above zero waits unless they and its own amount fit in that figure together. A promise that
+    counted on purgeable data from the start holds up others by the floor only. A wait that
+    promises alone cause names the jobs and starts no cleaner: their end gives the room.
+
+    The promise shrinks only as the job itself fills the disk. A fall is how much less is
+    free than at the last good reading, by `df` or with purgeable data counted, whichever fell
+    more, since what macOS evicts for a job shows only in the second. It is shared among the
+    jobs that wrote meanwhile, in proportion to what each wrote, and never more than it wrote;
+    what no job wrote (rule 46) takes its share too, and work inside a job counts as that
+    job's (rule 26). While nothing falls, files rewritten in place, or written and removed,
+    use up nothing. Disk taken by anything else uses up nothing. A `df` that fails or cannot be read is no
+    reading: nothing is counted until the next good one. When a job ends, what is left of its
+    promise is freed at the next good reading.
 
     Work that gives no `--disk-gb` is promised nothing and needs only the floor, except that
     work with a lane or a device slot is counted at `disk_undeclared_gb`. `--disk-gb 0` is an
@@ -364,7 +370,9 @@ that copies another).
     `tookBytes`, once, and `status` shows it. It is not stopped.
 
     Promises to jobs whose `run` still lives outlast a restart of the daemon
-    (`reserved.json`, written within five seconds of a change), at what was left then.
+    (`reserved.json`, written within five seconds of a change), at what was left then. The
+    process is known by its number and when it started. A failed write records
+    `reserved_not_saved`.
 38. When configured, the daemon runs `CLEANER clean --need BYTES --budget 300s --apply --json` directly,
     with `PRESSROOM_HOME` pointing to this daemon's home. It runs one cleaner at a time,
     in the background outside the admission lock, and kills it after 15 minutes. `BYTES`
@@ -459,7 +467,8 @@ that copies another).
     wrote most in that time: `{"wroteBytes","job","holder","label"}` or
     `{"wroteBytes","program","folder","under"}`, `program` null for those too small or too
     short-lived to look up. Writes before free disk was last at its highest cost no room and
-    are not named. `disk_low` carries the writers of the last hour's falls, the `disk_alert`
+    are not named. A slow fall may cover days, as `overSecs` says. `disk_low` carries those who wrote in the last hour, counted by the
+    minute, while the disk was below its highest; the `disk_alert`
     line names the first, and `status` lists them.
 
 ## Lease file
@@ -520,8 +529,8 @@ snapshot either, it exits 69.
 | `usedThreads`, `usedMemoryGb` | What admitted work holds |
 | `busyThreads` | Threads' worth of processor in use over the last few seconds, by anything; null where it cannot be measured |
 | `load1`, `outsideLoad` | Load average, and the whole busy threads pressroom did not admit (rule 2) |
-| `diskFreeGb`, `diskRealFreeGb`, `diskFloorGb`, `diskReservedGb` | Free disk with purgeable data counted, free disk now as `df` says it, the floor kept for admission, and how much of the free disk is promised to running work (rule 37) |
-| `diskWriters` | Who wrote while the disk fell in the last hour, the five largest, as in rule 46 |
+| `diskFreeGb`, `diskRealFreeGb`, `diskFloorGb`, `diskReservedGb` | Free disk with purgeable data counted, free disk now as `df` says it (null when it could not be read), the floor kept for admission, and how much of the free disk is promised to running work (rule 37) |
+| `diskWriters` | Who wrote in the last hour while the disk was below its highest, the five largest, as in rule 46 |
 | `cleaner` | Null, or `{"needBytes","forSecs"}` while the cleaner runs (rules 38 and 39) |
 | `toolchains` | `[{"name","version"}]`, for `rustc`, `cargo`, `bun`, `node` and `xcode`: the first copy that answers, on the daemon's PATH, then in `/opt/homebrew/bin`, `/usr/local/bin`, and under the home folder `.local/bin`, `.cargo/bin`, `.local/share/mise/shims`, `.bun/bin`, and the newest `.rustup/toolchains/*/bin` and `.nvm/versions/node/*/bin` |
 | `managed` | The managed folders |

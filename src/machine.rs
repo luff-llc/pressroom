@@ -519,8 +519,8 @@ pub fn parse_load(text: &str) -> Option<f64> {
 pub struct Free {
     /// What the floor is kept in (rule 37): on macOS, purgeable data counts.
     pub room: u64,
-    /// Free now, with nothing evicted: what `df` says. Never more than `room`.
-    pub real: u64,
+    /// Free now, with nothing evicted: what `df` says. `None` when it could not be read.
+    pub real: Option<u64>,
 }
 
 pub fn disk_free(dir: &Path) -> Free {
@@ -532,8 +532,7 @@ pub fn disk_free(dir: &Path) -> Free {
         }
     }
     let df = output("df", &["-Pk", &probe.to_string_lossy()])
-        .and_then(|t| parse_df(&t))
-        .unwrap_or(0);
+        .and_then(|t| parse_df(&t));
     // Rule 37: on macOS, purgeable data counts as free, since macOS evicts it as soon as a
     // write needs the space; only Foundation can read that figure, so the devdisk shipped
     // beside this program says it. Where there is none, `df` alone.
@@ -547,7 +546,7 @@ pub fn disk_free(dir: &Path) -> Free {
     } else {
         None
     };
-    Free { room: purgeable.map_or(df, |room| room.max(df)), real: df }
+    Free { room: purgeable.unwrap_or(0).max(df.unwrap_or(0)), real: df }
 }
 
 /// `devdisk free` prints one number: bytes free counting purgeable data.
@@ -564,25 +563,27 @@ pub fn disk_total(dir: &Path) -> u64 {
         }
     }
     output("df", &["-Pk", &probe.to_string_lossy()])
-        .and_then(|t| {
-            t.lines()
-                .nth(1)?
-                .split_whitespace()
-                .nth(1)?
-                .parse::<u64>()
-                .ok()
-        })
-        .map(|kb| kb * 1024)
-        .unwrap_or(0)
+        .and_then(|t| df_sizes(&t))
+        .map_or(0, |[total, _, _]| total)
 }
 
 pub fn parse_df(text: &str) -> Option<u64> {
-    let line = text.lines().nth(1)?;
-    line.split_whitespace()
-        .nth(3)?
-        .parse::<u64>()
-        .ok()
-        .map(|kb| kb * 1024)
+    df_sizes(text).map(|[_, _, free]| free)
+}
+
+/// Total, used and free, in bytes: the three numbers before the percentage. A filesystem's name
+/// may have spaces in it (`//me@host/My Disk 2`), so they are not always the second to fourth
+/// words. Without a percentage, the first three numbers in a row.
+fn df_sizes(text: &str) -> Option<[u64; 3]> {
+    let words: Vec<&str> = text.lines().nth(1)?.split_whitespace().collect();
+    let from = |at: usize| {
+        let kb = |i: usize| words.get(i)?.parse::<u64>().ok()?.checked_mul(1024);
+        Some([kb(at)?, kb(at + 1)?, kb(at + 2)?])
+    };
+    match words.iter().position(|w| w.strip_suffix('%').is_some_and(|n| n.parse::<u64>().is_ok())) {
+        Some(percent) => from(percent.checked_sub(3).filter(|at| *at > 0)?),
+        None => (1..words.len()).find_map(from),
+    }
 }
 
 /// Seconds since the person last used the keyboard or pointer. Known on macOS only.
@@ -771,6 +772,16 @@ mod tests {
         assert!(v22 < v9, "numbers compare as numbers: {dirs:?}");
         assert!(dirs.contains(&home.join(".local/share/mise/shims")));
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_df_line_is_read_past_a_name_with_spaces_and_never_guessed_at() {
+        let line = |l: &str| parse_df(&format!("Filesystem 1024-blocks Used Available Capacity Mounted on\n{l}"));
+        assert_eq!(line("//me@host/My Disk 2 100 40 60 40% /Volumes/My Disk 2"), Some(60 * 1024));
+        assert_eq!(line("/dev/disk3s1 100 40 60 40% /"), Some(60 * 1024));
+        for broken in ["", "/dev/disk3s1 100 40", "/dev/disk3s1 100 40 - 40% /", "df: /x: no such file"] {
+            assert_eq!(line(broken), None, "{broken}");
+        }
     }
 
     #[test]
