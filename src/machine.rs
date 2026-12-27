@@ -2,10 +2,12 @@
 
 use crate::admit::{Kind, Limits, Measured, GB};
 use std::fs;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -353,16 +355,52 @@ fn shipped_cleaner() -> Option<PathBuf> {
     devdisk.is_file().then_some(devdisk)
 }
 
-fn output(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program)
+/// How long a program that reads one figure may take. One that hangs would stop the daemon's
+/// tick and leave its last figures standing as if they were new.
+const ANSWER: Duration = Duration::from_secs(10);
+
+pub fn output(program: &str, args: &[&str]) -> Option<String> {
+    output_within(program, args, ANSWER).map(|text| text.trim().to_string())
+}
+
+/// All a program prints, if it ends well in time. One that does not is killed, with what it
+/// started.
+fn output_within(program: &str, args: &[&str], limit: Duration) -> Option<String> {
+    let until = Instant::now() + limit;
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .process_group(0)
+        .spawn()
         .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let (done, printed) = std::sync::mpsc::channel();
+    if let Some(mut out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if out.read_to_end(&mut bytes).is_ok() {
+                let _ = done.send(bytes);
+            }
+        });
+    }
+    let bytes = printed.recv_timeout(limit).ok();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = bytes.filter(|_| status.success())?;
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+            _ => {
+                const SIGKILL: i32 = 9;
+                crate::cap::sys::kill(-(child.id() as i32), SIGKILL);
+                // One stuck in the kernel does not end even so; it is not waited for here.
+                std::thread::spawn(move || child.wait());
+                return None;
+            }
+        }
+    }
 }
 
 pub fn hostname() -> String {
@@ -519,7 +557,8 @@ pub fn parse_load(text: &str) -> Option<f64> {
 pub struct Free {
     /// What the floor is kept in (rule 37): on macOS, purgeable data counts.
     pub room: u64,
-    /// Whether every reading `room` is made of came back. One that did not makes it too small.
+    /// Whether every reading `room` is made of came back and made sense. One that did not
+    /// makes it too small.
     pub read: bool,
     /// Free now, with nothing evicted: what `df` says. `None` when it could not be read.
     pub real: Option<u64>,
@@ -537,26 +576,38 @@ pub fn disk_free(dir: &Path) -> Free {
         .and_then(|t| parse_df(&t));
     // Rule 37: on macOS, purgeable data counts as free, since macOS evicts it as soon as a
     // write needs the space; only Foundation can read that figure, so the devdisk shipped
-    // beside this program says it. Where there is none, `df` alone.
+    // beside this program says it. Elsewhere it is `df` alone.
     let test_room = std::env::var_os("PRESSROOM_TEST_ROOM").filter(|_| cfg!(debug_assertions));
     let purgeable = if let Some(file) = test_room {
         fs::read_to_string(file).ok().map(|text| parse_free(&text))
     } else if cfg!(target_os = "macos") {
-        shipped_cleaner()
-            .map(|devdisk| parse_free(&output(&devdisk.to_string_lossy(), &["free"])?))
+        Some(shipped_cleaner().and_then(|devdisk| {
+            parse_free(&output_within(&devdisk.to_string_lossy(), &["free"], ANSWER)?)
+        }))
     } else {
         None
     };
-    let read = match purgeable {
-        Some(room) => room.is_some(),
-        None => df.is_some(),
-    };
-    Free { room: purgeable.flatten().unwrap_or(0).max(df.unwrap_or(0)), read, real: df }
+    Free::of(df, purgeable)
 }
 
-/// `devdisk free` prints one number: bytes free counting purgeable data.
+impl Free {
+    /// From what `df` said and, where purgeable data counts, what the program that counts it
+    /// said. That one can't be much under `df`, which leaves such data out: if it is, it is
+    /// wrong, and `df` alone would read as a sudden fall.
+    fn of(df: Option<u64>, purgeable: Option<Option<u64>>) -> Free {
+        let read = match (df, purgeable) {
+            (Some(_), None) => true,
+            (Some(df), Some(Some(room))) => room.saturating_add(GB) >= df,
+            _ => false,
+        };
+        Free { room: purgeable.flatten().unwrap_or(0).max(df.unwrap_or(0)), read, real: df }
+    }
+}
+
+/// `devdisk free` prints one number on a line of its own: bytes free counting purgeable data.
+/// Without the end of the line, the number may be cut short.
 pub fn parse_free(text: &str) -> Option<u64> {
-    text.trim().parse::<u64>().ok()
+    text.strip_suffix('\n')?.trim().parse::<u64>().ok()
 }
 
 /// The size of the filesystem holding `dir`, in bytes; 0 when it cannot be read.
@@ -724,7 +775,8 @@ pub fn toolchains() -> Vec<(String, String)> {
             .iter()
             .map(|dir| dir.join(program))
             .filter(|candidate| candidate.is_file())
-            .find_map(|candidate| output(&candidate.to_string_lossy(), args));
+            .find_map(|candidate| output_within(&candidate.to_string_lossy(), args, Duration::from_secs(60)))
+            .map(|text| text.trim().to_string());
         if let Some(text) = text {
             let line = text.lines().collect::<Vec<_>>().join(", ");
             if !line.is_empty() {
@@ -825,8 +877,39 @@ mod tests {
     #[test]
     fn devdisk_free_is_one_number_of_bytes() {
         assert_eq!(parse_free("58100000000\n"), Some(58_100_000_000));
-        assert_eq!(parse_free("unknown verb"), None);
+        assert_eq!(parse_free("unknown verb\n"), None);
+        assert_eq!(parse_free("581000"), None, "cut short");
         assert_eq!(parse_free(""), None);
+    }
+
+    #[test]
+    fn free_disk_is_read_only_when_its_parts_agree() {
+        let read = |df, purgeable| {
+            let free = Free::of(df, purgeable);
+            (free.room / GB, free.read)
+        };
+        assert_eq!(read(Some(13 * GB), None), (13, true));
+        assert_eq!(read(Some(13 * GB), Some(Some(37 * GB))), (37, true));
+        assert_eq!(read(Some(13 * GB), Some(Some(13 * GB - 5))), (13, true), "taken a moment apart");
+        assert_eq!(read(Some(GB / 2), Some(Some(0))), (0, true), "a full disk");
+        assert_eq!(read(Some(13 * GB), Some(Some(0))), (13, false));
+        assert_eq!(read(Some(13 * GB), Some(None)), (13, false));
+        assert_eq!(read(None, Some(Some(37 * GB))), (37, false));
+        assert_eq!(read(None, Some(None)), (0, false));
+        assert_eq!(read(None, None), (0, false));
+    }
+
+    #[test]
+    fn a_program_that_hangs_gives_no_answer_and_is_killed() {
+        let sh = |script: &str, ms| output_within("/bin/sh", &["-c", script], Duration::from_millis(ms));
+        let from = Instant::now();
+        assert_eq!(sh("echo 5; sleep 60", 200), None);
+        assert_eq!(sh("echo 5; exec >&-; sleep 60", 200), None);
+        assert!(from.elapsed() < Duration::from_secs(20));
+        assert_eq!(sh("echo 5; exit 3", 20_000), None);
+        assert_eq!(sh("echo 5", 20_000).as_deref(), Some("5\n"));
+        // More than a pipe holds.
+        assert_eq!(sh("head -c 300000 /dev/zero", 20_000).map(|t| t.len()), Some(300_000));
     }
 
     #[test]

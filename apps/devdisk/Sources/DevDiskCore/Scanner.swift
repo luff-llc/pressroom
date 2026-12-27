@@ -14,10 +14,15 @@ public struct VolumeStatus: Codable, Sendable {
         var fs = statfs()
         let now: Int64 = statfs(path, &fs) == 0 ? Int64(fs.f_bavail) * Int64(fs.f_bsize) : 0
         let total: Int64 = Int64(fs.f_blocks) * Int64(fs.f_bsize)
-        let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        let purgeable = max(now, values?.volumeAvailableCapacityForImportantUsage ?? 0)
+        let purgeable = max(now, importantUsage(path: path) ?? 0)
         return VolumeStatus(totalBytes: total, freeBytes: now, freeIncludingPurgeableBytes: purgeable,
                             pressure: pressure(total: total, free: now))
+    }
+
+    /// Bytes free counting purgeable data, or nil when macOS does not say.
+    static func importantUsage(path: String = NSHomeDirectory()) -> Int64? {
+        let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage
     }
 
     /// The room admission goes by: free counting purgeable data, since macOS evicts it as soon

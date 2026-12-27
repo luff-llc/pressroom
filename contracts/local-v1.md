@@ -35,7 +35,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `disk_floor_gb` | `20` | Free disk kept below what work may write (rule 37) |
 | `disk_undeclared_gb` | `0` | What work with a lane or a device slot is counted at when it gives no `--disk-gb` (rule 37) |
 | `cleaner` | the `devdisk` beside `pressroom` | Absolute path to the disk cleanup program, normally devdisk (rules 38 and 39; agent-v1.md rule A15) |
-| `disk_alert` | | Absolute path of a program to run, with one line of text as its argument, when disk is low (rule 39) |
+| `disk_alert` | | Absolute path of a program to run, with one line of text as its argument, when disk is low (rule 39) or cannot be read (rule 37) |
 | `grace_hours` | `24` | A path changed more recently than this is not removable |
 | `managed` | | A further folder a cleanup tool may touch. Repeatable. |
 | `cap` | `hold` | `hold`: a running job is held to its grant by the best means here (rule 23). `stop`: held by stopping, even where a scope would work. `measure`: its use is measured and charged (rule 24), not held. |
@@ -359,10 +359,13 @@ that copies another).
     promise is freed at the next good reading. What a job wrote is what its `run` says or what
     the daemon saw, whichever is more.
 
-    **A reading that fails deletes nothing.** When `df` or `devdisk free` gives no answer, no
-    fall is counted until both answer again. When the figure the floor is kept in is itself
-    not whole, work may wait on it, but no cleaner or lane prune starts and no low-disk
-    warning is given. After about a minute of that, `disk_not_read` is recorded, once.
+    **A reading that fails deletes nothing.** A reading is whole when `df` answered and, on
+    macOS, `devdisk free` ended without error within ten seconds, with one full line, not
+    over 1 GB under `df`; with no devdisk beside `pressroom` there, none is whole. On any
+    other, work may wait, but no fall is counted, no cleaner or lane prune starts for free
+    disk, and no low-disk warning is given. `status` says so (`diskRead`). After twelve in a row, about a
+    minute, the daemon records `disk_not_read` and runs `disk_alert`, if set: once, and at
+    most once an hour.
 
     Work that gives no `--disk-gb` is promised nothing and needs only the floor, except that
     work with a lane or a device slot is counted at `disk_undeclared_gb`. `--disk-gb 0` is an
@@ -533,6 +536,7 @@ snapshot either, it exits 69.
 | `busyThreads` | Threads' worth of processor in use over the last few seconds, by anything; null where it cannot be measured |
 | `load1`, `outsideLoad` | Load average, and the whole busy threads pressroom did not admit (rule 2) |
 | `diskFreeGb`, `diskRealFreeGb`, `diskFloorGb`, `diskReservedGb` | Free disk with purgeable data counted, free disk now as `df` says it (null when it could not be read), the floor kept for admission, and how much of the free disk is promised to running work (rule 37) |
+| `diskRead` | Whether the last reading of free disk was whole (rule 37); if not, `diskFreeGb` is too small and nothing is cleaned for it |
 | `diskWriters` | Who wrote in the last hour while the disk was below its highest, the five largest, as in rule 46 |
 | `cleaner` | Null, or `{"needBytes","forSecs"}` while the cleaner runs (rules 38 and 39) |
 | `toolchains` | `[{"name","version"}]`, for `rustc`, `cargo`, `bun`, `node` and `xcode`: the first copy that answers, on the daemon's PATH, then in `/opt/homebrew/bin`, `/usr/local/bin`, and under the home folder `.local/bin`, `.cargo/bin`, `.local/share/mise/shims`, `.bun/bin`, and the newest `.rustup/toolchains/*/bin` and `.nvm/versions/node/*/bin` |

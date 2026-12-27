@@ -127,6 +127,7 @@ struct Saved {
     failed: bool,
 }
 
+#[derive(Clone, Copy)]
 enum Until {
     /// The process, and when it started: a pid alone may be another's by now.
     Gone(u32, u64),
@@ -188,6 +189,8 @@ struct State {
     disk_then: Option<(u64, u64)>,
     /// How many readings in a row came back in part or not at all.
     disk_unread: u32,
+    /// When that was last said.
+    unread_said: Option<u64>,
     cleaner: Option<Cleaning>,
     /// One worker per lane. While it runs, later releases leave their reservations here.
     trimming: HashMap<PathBuf, Vec<(PathBuf, String)>>,
@@ -239,20 +242,29 @@ impl State {
         }
     }
 
-    fn measure_disk(&mut self, new: Free, sample: Instant) {
+    /// Take a reading of free disk. Says whether readings have now failed for long enough that
+    /// someone should know, which it does once, and at most once an hour.
+    #[must_use]
+    fn measure_disk(&mut self, new: Free, sample: Instant) -> bool {
         if sample >= self.disk_sample {
             self.disk_sample = sample;
             let free = new.room;
             self.measured.disk_free = free;
             self.measured.disk_real = new.real;
             self.measured.disk_read = new.read;
+            // A figure in part is never too large, so what ended jobs left can go by it too.
+            self.kept.retain(|k| !matches!(k.until, Until::Measured(ended) if ended < sample));
             if !new.read {
                 // Too small a figure: it holds work back, and says nothing else.
                 self.disk_unread = self.disk_unread.saturating_add(1);
-                return;
+                let say = self.disk_unread == UNREAD_SAID
+                    && self.unread_said.is_none_or(|at| now() >= at + 3600);
+                if say {
+                    self.unread_said = Some(now());
+                }
+                return say;
             }
             self.disk_unread = 0;
-            self.kept.retain(|k| !matches!(k.until, Until::Measured(ended) if ended < sample));
             // A fall is between two whole readings. What was written meanwhile waits for one.
             if let Some(real) = new.real {
                 let then = self.disk_then.replace((free, real));
@@ -273,6 +285,7 @@ impl State {
                 self.disk_hour.pop_front();
             }
         }
+        false
     }
 
     /// The running jobs, by what their processes are known by. Work inside a job is that job's.
@@ -534,9 +547,6 @@ impl Shared {
             ("overSecs", n64(secs)),
             ("writers", writers::to_json(&state.writers)),
         ]);
-        let Some(program) = state.config.disk_alert.clone() else {
-            return;
-        };
         let mut text = format!(
             "{} is low on disk: {} free, floor {}",
             state.config.name,
@@ -550,6 +560,28 @@ impl Shared {
             text.push_str(&format!(". Most was written by {}, {}", who.said(), admit::bytes(*wrote)));
         }
         text.push_str(". `press disk status` there says what can go.");
+        self.alert(state, text);
+    }
+
+    /// Take a reading of free disk, and tell someone if there has been none for a while: until
+    /// there is, nothing is cleaned and a low disk would go untold.
+    fn take_disk(self: &Arc<Self>, state: &mut State, new: Free, sample: Instant) {
+        if state.measure_disk(new, sample) {
+            self.event(vec![("event", s("disk_not_read"))]);
+            let text = format!(
+                "{} cannot read its free disk: `df` or `devdisk free` fails or makes no sense. \
+                 Until it can, nothing is cleaned, low disk is not told, and work may wait.",
+                state.config.name
+            );
+            self.alert(state, text);
+        }
+    }
+
+    /// Run the owner's `disk_alert` program, if there is one, with one line of text.
+    fn alert(self: &Arc<Self>, state: &State, text: String) {
+        let Some(program) = state.config.disk_alert.clone() else {
+            return;
+        };
         let shared = self.clone();
         std::thread::spawn(move || {
             let exit = crate::cleaner::alert(&program, &text);
@@ -621,7 +653,7 @@ impl Shared {
             let free = machine::disk_free(&shared.layout.home);
             {
                 let mut state = shared.lock();
-                state.measure_disk(free, sample);
+                shared.take_disk(&mut state, free, sample);
                 state.cleaner = None;
                 if state.cleaned_below_floor.is_some() {
                     state.cleaned_below_floor = Some((now(), state.measured.disk_free));
@@ -776,6 +808,7 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
             disk_sample: Instant::now(),
             disk_then: disk_real.filter(|_| disk_read).map(|real| (disk_free, real)),
             disk_unread: 0,
+            unread_said: None,
             cleaner: None,
             trimming: HashMap::new(),
             cleaned_below_floor: None,
@@ -823,15 +856,22 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
             let sample = Instant::now();
             machine::remeasure(&ticker.layout.home, &mut fresh);
             ticker.store.sweep(now());
+            // It runs `ps`, so outside the lock as well.
+            let gone: Vec<(u32, u64)> = {
+                let kept: Vec<Until> = ticker.lock().kept.iter().map(|k| k.until).collect();
+                kept.into_iter()
+                    .filter_map(|until| match until {
+                        Until::Gone(pid, start) if !still_runs(pid, start) => Some((pid, start)),
+                        _ => None,
+                    })
+                    .collect()
+            };
             {
                 // A job's leases last as long as the job, however long that is.
                 let mut state = ticker.lock();
                 state.saw_written(&added);
                 let read = Free { room: fresh.disk_free, real: fresh.disk_real, read: fresh.disk_read };
-                state.measure_disk(read, sample);
-                if state.disk_unread == UNREAD_SAID {
-                    ticker.event(vec![("event", s("disk_not_read"))]);
-                }
+                ticker.take_disk(&mut state, read, sample);
                 if let Some(real) = read.real.filter(|_| read.read) {
                     if let Some(fall) = writers.measured(read.room, real, now()) {
                         ticker.tell_fall(read.room, real, &fall);
@@ -842,7 +882,7 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
                 fresh.disk_real = state.measured.disk_real;
                 fresh.disk_read = state.measured.disk_read;
                 state.measured = fresh;
-                state.kept.retain(|k| !matches!(k.until, Until::Gone(pid, start) if !still_runs(pid, start)));
+                state.kept.retain(|k| !matches!(k.until, Until::Gone(pid, start) if gone.contains(&(pid, start))));
                 ticker.save_reserved(&state, &mut saved);
                 ticker.tell_over(&mut state);
                 ticker.clean_below_floor(&mut state);
@@ -958,17 +998,9 @@ fn claim(layout: &Layout) -> Result<(), String> {
 /// Whether process `pid` runs a program named pressroom. When it cannot be told, it is
 /// taken to be one: keeping a daemon is the safe mistake.
 fn is_pressroom(pid: u32) -> bool {
-    match std::process::Command::new("ps")
-        .args(["-o", "comm=", "-p", &pid.to_string()])
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let name = String::from_utf8_lossy(&out.stdout);
-            let name = name.trim();
-            name.is_empty() || name.rsplit('/').next().is_some_and(|n| n.starts_with("pressroom"))
-        }
-        _ => true,
-    }
+    machine::output("ps", &["-o", "comm=", "-p", &pid.to_string()]).is_none_or(|name| {
+        name.is_empty() || name.rsplit('/').next().is_some_and(|n| n.starts_with("pressroom"))
+    })
 }
 
 fn send(stream: &mut UnixStream, value: &Value) -> Result<(), String> {
@@ -1156,10 +1188,10 @@ fn started_at(pid: u32) -> Option<u64> {
     crate::cap::sys::sample(i32::try_from(pid).ok()?).map(|p| p.start)
 }
 
-/// Whether the process that started then still runs. One that is there but cannot be read just
-/// now is taken to be it: keeping its disk is the safe mistake.
+/// Whether the `run` that started then still runs. One that is there but cannot be read just
+/// now is taken to be it, if it is a pressroom: keeping its disk is the safe mistake.
 fn still_runs(pid: u32, start: u64) -> bool {
-    lease::pid_alive(pid) && started_at(pid).is_none_or(|now| now == start)
+    lease::pid_alive(pid) && started_at(pid).is_none_or(|now| now == start) && is_pressroom(pid)
 }
 
 /// What a daemon before this one had promised jobs whose `run` still lives (rule 37).
@@ -1174,7 +1206,7 @@ fn read_reserved(layout: &Layout) -> Vec<Kept> {
         .filter_map(|entry| {
             let pid = pid_of(entry).filter(|pid| *pid != std::process::id())?;
             let start = entry.str("start")?.parse().ok()?;
-            if !still_runs(pid, start) || !is_pressroom(pid) {
+            if !still_runs(pid, start) {
                 return None;
             }
             Some(Kept {
@@ -2654,6 +2686,7 @@ fn status(shared: &Arc<Shared>) -> Value {
             n(state.config.limits.disk_floor as f64 / GB as f64),
         ),
         ("diskRealFreeGb", state.measured.disk_real.map_or(Value::Null, gb)),
+        ("diskRead", Value::Bool(state.measured.disk_read)),
         ("diskReservedGb", gb(state.reserved())),
         ("diskWriters", writers::to_json(&state.writers)),
         (

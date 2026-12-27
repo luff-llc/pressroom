@@ -1247,6 +1247,9 @@ pub fn status(layout: &Layout, as_json: bool) -> i32 {
         num("diskFreeGb"),
         num("diskFloorGb")
     );
+    if matches!(reply.get("diskRead"), Some(Value::Bool(false))) {
+        println!("           NOT READ IN FULL: `df` or `devdisk free` fails; nothing is cleaned until it answers");
+    }
     let real = num("diskRealFreeGb");
     if num("diskFreeGb") - real >= 1.0 && reply.get("diskRealFreeGb").is_some() {
         println!("           {real:.0} GB free now; the rest is data macOS says it can evict");

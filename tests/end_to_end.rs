@@ -2274,10 +2274,14 @@ impl Stepped {
             executable(&home.join("bin/df"),
                 "#!/bin/sh\necho header\nprintf 'disk 0 0 %s 0 /\\n' \"$(cat \"$PRESSROOM_HOME/free-kb\")\"\n");
             fs::write(home.join("free-kb"), (free << 20).to_string()).unwrap();
-            fs::write(home.join("room"), (room << 30).to_string()).unwrap();
+            fs::write(home.join("room"), format!("{}\n", room << 30)).unwrap();
             fs::write(home.join("writers"), "").unwrap();
             fs::write(home.join("step"), "0").unwrap();
-            format!("{WORKER}disk_floor_gb = 20\n")
+            let cleaner = home.join("cleaner");
+            executable(&cleaner, "#!/bin/sh\necho '{\"freedBytes\":0}'\n");
+            let alert = home.join("alert");
+            executable(&alert, &format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n", home.join("told").display()));
+            format!("{WORKER}disk_floor_gb = 20\ncleaner = {}\ndisk_alert = {}\n", cleaner.display(), alert.display())
         });
         let mut m = Stepped { m, steps: 0 };
         // The first look at what is written is the daemon's own; one whole tick is past it.
@@ -2302,7 +2306,7 @@ impl Stepped {
     }
     fn disk(&mut self, free: u64, room: u64) {
         self.put("free-kb", &(free << 20).to_string());
-        self.put("room", &(room << 30).to_string());
+        self.put("room", &format!("{}\n", room << 30));
         self.tick();
     }
     /// A job over a socket of the test's own, admitted.
@@ -2386,29 +2390,63 @@ fn a_promise_is_used_up_as_macos_evicts_and_the_record_sees_it_too() {
 fn a_purgeable_figure_that_fails_is_no_fall_and_deletes_nothing() {
     let mut m = Stepped::start("disk-half", 2, 60);
     let mut job = m.job(r#"{"op":"run","label":"writer","diskGb":6,"memoryGb":0}"#);
-    m.wrote(&mut job, 5);
-    m.put("writers", "77 1 3221225472 other /elsewhere\n");
-    m.put("room", "no answer");
-    m.tick();
-    m.has("\"diskReservedGb\":6,\"diskTookGb\":0,");
-    // Only df's 2 GB is known, under the floor: work waits, and nothing is cleaned for it.
-    let next = follow(raw(&m.m, r#"{"op":"run","diskGb":1,"memoryGb":0}"#));
-    let line = next_line(&next);
-    assert!(line.contains("2.0 GB free (not read in full; tried again within 5 s)"), "{line}");
-    m.tick();
-    for event in ["lanes_pruned", "cleaner_ran", "disk_low", "disk_fell"] {
-        assert!(!m.events().contains(event), "{event}: {}", m.events());
-    }
-    // A minute of it is said, once: nothing is cleaned and no one warned meanwhile.
-    assert!(!m.events().contains("disk_not_read"));
-    for _ in 0..12 {
+    let df = m.m.home.join("bin/df");
+    let good = fs::read_to_string(&df).unwrap();
+    let mut wrote = 0;
+    // No answer, a wrong one, one cut short; and then `df` fails as well.
+    for (room, both) in [("no answer\n", false), ("0\n", false), ("6442450", false), ("no answer\n", true)] {
+        wrote += 5;
+        m.wrote(&mut job, wrote);
+        m.put("room", room);
+        if both {
+            fs::write(&df, "#!/bin/sh\nexit 1\n").unwrap();
+        }
         m.tick();
+        m.has("\"diskRead\":false,");
+        // What is known is under the floor: work waits, and nothing is cleaned for it.
+        let stream = raw(&m.m, r#"{"op":"run","diskGb":1,"memoryGb":0}"#);
+        let next = follow(stream.try_clone().unwrap());
+        let line = next_line(&next);
+        let said = if both { "0 MB free (not read in full" } else { "2.0 GB free (not read in full" };
+        assert!(line.contains(said), "{line}");
+        m.tick();
+        m.has("\"cleaner\":null");
+        for event in ["lanes_pruned", "cleaner_ran", "disk_low", "disk_fell", "disk_not_read"] {
+            assert!(!m.events().contains(event), "{room} {event}: {}", m.events());
+        }
+        fs::write(&df, &good).unwrap();
+        m.disk(2, 60);
+        let line = until_not_waiting(&next);
+        assert!(line.contains("\"state\":\"admitted\""), "{line}");
+        let status = m.m.status();
+        assert!(entry(&status, &job.id).contains("\"diskReservedGb\":6,\"diskTookGb\":0,"), "{status}");
+        stream.shutdown(std::net::Shutdown::Both).unwrap();
+        m.m.wait_for("it ended", |s| s.contains("\"usedThreads\":1,"));
+    }
+    // The same figures, read well, do set it all off.
+    m.disk(2, 2);
+    m.m.wait_for("the cleaner ran", |_| m.events().contains("\"cleaner_ran\""));
+    for event in ["lanes_pruned", "disk_low", "disk_fell"] {
+        assert!(m.events().contains(event), "{event}: {}", m.events());
+    }
+}
+
+#[test]
+fn free_disk_that_stays_unread_is_told_once() {
+    let mut m = Stepped::start("disk-broken", 2, 60);
+    let told = |m: &Stepped| fs::read_to_string(m.m.home.join("told")).unwrap_or_default();
+    // It breaks for over a minute, answers once, and breaks again within the hour.
+    for _ in 0..2 {
+        m.put("room", "no answer\n");
+        for _ in 0..14 {
+            m.tick();
+        }
+        m.m.wait_for("told", |_| told(&m).contains("cannot read its free disk"));
+        m.disk(2, 60);
+        m.has("\"diskRead\":true,");
     }
     assert_eq!(m.events().matches("\"disk_not_read\"").count(), 1);
-    m.disk(2, 60);
-    let line = until_not_waiting(&next);
-    assert!(line.contains("\"state\":\"admitted\""), "{line}");
-    assert!(entry(&m.m.status(), &job.id).contains("\"diskReservedGb\":6,\"diskTookGb\":0,"));
+    assert_eq!(told(&m).lines().count(), 1);
 }
 
 #[test]
@@ -2427,23 +2465,35 @@ fn a_run_that_says_too_little_is_counted_by_what_the_daemon_saw() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn a_promise_is_not_kept_for_a_process_that_only_has_the_number() {
-    let mut m = disk_machine("disk-reused", 30, None);
-    let mut run = m.command(&["run", "--disk-gb", "8", "--memory-gb", "0", "--", "sleep", "60"]).spawn().unwrap();
-    let kept = m.home.join("reserved.json");
-    m.wait_for("written down", |_| fs::read_to_string(&kept).is_ok_and(|t| t.contains("\"start\":\"")));
-    m.daemon.kill().unwrap();
-    m.daemon.wait().unwrap();
-    // The same number, another start.
-    let text = fs::read_to_string(&kept).unwrap();
-    fs::write(&kept, text.replace("\"start\":\"", "\"start\":\"1")).unwrap();
-    m.daemon = Machine::daemon(&m.home);
-    m.wait_until_up();
-    let status = m.status();
-    assert!(status.contains("\"diskReservedGb\":0,"), "{status}");
-    run.kill().unwrap();
-    run.wait().unwrap();
+fn a_promise_is_not_kept_for_a_process_that_is_no_pressroom() {
+    let mut m = Stepped::start("disk-reused", 40, 40);
+    // Known by its name, like a `run`, until it becomes something else.
+    let program = m.m.home.join("pressroom-run");
+    let go = m.m.home.join("go");
+    executable(&program, &format!("#!/bin/sh\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 1000 ]; do sleep 0.02; n=$((n+1)); done\nexec sleep 20\n", go.display()));
+    let mut like = Command::new(&program).spawn().unwrap();
+    // This test's own process never was one, though its number and start are right.
+    let ask = |pid: u32, gb| format!(r#"{{"op":"run","diskGb":{gb},"memoryGb":0,"pid":{pid}}}"#);
+    let jobs = [m.job(&ask(like.id(), 8)), m.job(&ask(std::process::id(), 5))];
+    m.tick();
+    let kept = fs::read_to_string(m.m.home.join("reserved.json")).unwrap();
+    assert_eq!(kept.matches("\"start\":").count(), 2, "{kept}");
+    m.m.daemon.kill().unwrap();
+    m.m.daemon.wait().unwrap();
+    drop(jobs);
+    m.m.daemon = Machine::daemon(&m.m.home);
+    m.m.wait_until_up();
+    m.has("\"diskReservedGb\":8,");
+    fs::write(&go, "").unwrap();
+    let comm = format!("/proc/{}/comm", like.id());
+    m.m.wait_for("it became something else", |_| fs::read_to_string(&comm).unwrap() == "sleep\n");
+    m.tick();
+    m.tick();
+    m.has("\"diskReservedGb\":0,");
+    like.kill().unwrap();
+    like.wait().unwrap();
 }
 
 #[test]
