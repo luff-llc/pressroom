@@ -124,8 +124,9 @@ pub struct Writers {
     /// What was written since the mark, by the minute; and before the last hour, together.
     recent: VecDeque<(u64, Tally)>,
     older: Tally,
-    /// The highest free disk since the last recorded fall, and when it was that.
-    mark: Option<(u64, u64)>,
+    /// The highest free disk since the last recorded fall, with purgeable data and by `df`,
+    /// and when both were last that high.
+    mark: Option<(u64, u64, u64)>,
     /// The minutes of falls recorded within the last hour.
     hour: VecDeque<(u64, Tally)>,
 }
@@ -238,21 +239,24 @@ impl Writers {
     }
 
     /// Free disk was measured: whether it has now fallen by another `FALL`.
-    pub fn measured(&mut self, free: u64, at: u64) -> Option<Fall> {
+    /// `room` counts purgeable data and `real` does not. The larger fall is taken: while macOS
+    /// evicts data to make way for what is written, only `room` goes down.
+    pub fn measured(&mut self, room: u64, real: u64, at: u64) -> Option<Fall> {
         self.hour.retain(|(from, _)| from + HOUR >= at);
-        let (since, high) = *self.mark.get_or_insert((at, free));
-        if free >= high {
+        let (since, high_room, high_real) = *self.mark.get_or_insert((at, room, real));
+        let lost = high_room.saturating_sub(room).max(high_real.saturating_sub(real));
+        if lost == 0 {
             // Room came back: what was written up to here did not cost any.
-            self.mark = Some((at, free));
+            self.mark = Some((at, room, real));
             self.recent.clear();
             self.older.clear();
             return None;
         }
-        let lost = high - free;
         if lost < FALL {
+            self.mark = Some((since, high_room.max(room), high_real.max(real)));
             return None;
         }
-        self.mark = Some((at, free));
+        self.mark = Some((at, room, real));
         let mut wrote = std::mem::take(&mut self.older);
         for (from, minute) in std::mem::take(&mut self.recent) {
             merge(&mut wrote, &minute);
@@ -328,6 +332,11 @@ mod tests {
         w.add(samples, jobs, 100, with_children, &program, &folder)
     }
 
+    /// A machine with no purgeable data: both figures the same.
+    fn both(w: &mut Writers, free: u64, at: u64) -> Option<Fall> {
+        w.measured(free, free, at)
+    }
+
     fn job(pid: u32) -> Root {
         let writer = Writer::Job { id: "j-1".into(), holder: "agent:a".into(), label: "build".into() };
         Root { writer, id: "j-1".into(), pid: Some(pid), groups: vec![], pids: vec![] }
@@ -340,20 +349,20 @@ mod tests {
     #[test]
     fn a_fall_names_who_wrote_since_the_disk_was_last_that_free() {
         let mut w = Writers::default();
-        assert_eq!(w.measured(50 * GB, 100), None);
+        assert_eq!(both(&mut w, 50 * GB, 100), None);
         // 30 is the job's `run`; 31 builds under it. 40 is an agent's shell, 41 a copy in it.
         let at = |a: u64, b: u64| [p(30, 1, 0), p(31, 30, a), p(40, 1, 7 * GB), p(41, 40, b)];
         assert_eq!(add(&mut w, &at(5 * GB, 5 * GB), &[job(30)], false), Added::default(), "before the first look");
         let added = add(&mut w, &at(6 * GB, 8 * GB), &[job(30)], false);
         assert_eq!((added.jobs["j-1"], added.others), (GB, 3 * GB));
-        assert_eq!(w.measured(50 * GB - 1, 105), None, "less than a GB");
-        let fall = w.measured(47 * GB, 160).unwrap();
+        assert_eq!(both(&mut w, 50 * GB - 1, 105), None, "less than a GB");
+        let fall = both(&mut w, 47 * GB, 160).unwrap();
         assert_eq!((fall.lost, fall.secs), (3 * GB, 60));
         let who = [("p41 in /w/41, under p40".to_string(), 3 * GB), ("job j-1 (build)".into(), GB)];
         assert_eq!(named(&fall.wrote), who);
         // The next fall counts from there, and the hour keeps both.
         add(&mut w, &at(8 * GB, 8 * GB), &[job(30)], false);
-        assert_eq!(named(&w.measured(45 * GB, 170).unwrap().wrote), [("job j-1 (build)".to_string(), 2 * GB)]);
+        assert_eq!(named(&both(&mut w, 45 * GB, 170).unwrap().wrote), [("job j-1 (build)".to_string(), 2 * GB)]);
         assert_eq!(w.last_hour(170).values().sum::<u64>(), 6 * GB);
         assert!(w.last_hour(100 + HOUR + 1).is_empty());
     }
@@ -361,18 +370,18 @@ mod tests {
     #[test]
     fn writes_that_cost_no_room_are_not_blamed_for_a_later_fall() {
         let mut w = Writers::default();
-        w.measured(50 * GB, 0);
+        both(&mut w, 50 * GB, 0);
         add(&mut w, &[p(9, 1, 0), p(8, 1, 0)], &[], false);
         add(&mut w, &[p(9, 1, 30 * GB), p(8, 1, 0)], &[], false);
-        assert_eq!(w.measured(50 * GB, 5), None);
+        assert_eq!(both(&mut w, 50 * GB, 5), None);
         add(&mut w, &[p(9, 1, 30 * GB), p(8, 1, 2 * GB)], &[], false);
-        assert_eq!(named(&w.measured(48 * GB, 10).unwrap().wrote), [("p8 in /w/8".to_string(), 2 * GB)]);
+        assert_eq!(named(&both(&mut w, 48 * GB, 10).unwrap().wrote), [("p8 in /w/8".to_string(), 2 * GB)]);
     }
 
     #[test]
     fn a_child_is_counted_once_where_its_parent_takes_in_its_count() {
         let mut w = Writers::default();
-        w.measured(50 * GB, 0);
+        both(&mut w, 50 * GB, 0);
         add(&mut w, &[p(40, 1, 0)], &[], true);
         add(&mut w, &[p(40, 1, 0), p(41, 40, 3 * GB)], &[], true);
         // 41 ended but is not waited for yet; then it is, and 40 wrote 1 GB of its own.
@@ -384,10 +393,10 @@ mod tests {
     #[test]
     fn a_slow_fall_names_all_who_wrote_and_the_hour_only_the_last_hours() {
         let mut w = Writers::default();
-        w.measured(50 * GB, 0);
+        both(&mut w, 50 * GB, 0);
         let look = |w: &mut Writers, a: u64, b: u64, at: u64| {
             w.add(&[p(5, 1, a), p(6, 1, b)], &[], at, false, &|pid| Some(format!("p{pid}")), &|_| None);
-            w.measured(50 * GB - (a + b) / 10, at)
+            both(w, 50 * GB - (a + b) / 10, at)
         };
         look(&mut w, 0, 0, 10);
         look(&mut w, 9 * GB, 0, 20);
@@ -424,9 +433,21 @@ mod tests {
     }
 
     #[test]
+    fn a_fall_shows_while_macos_evicts_and_df_only_hovers() {
+        let mut w = Writers::default();
+        w.measured(60 * GB, 2 * GB, 0);
+        add(&mut w, &[p(5, 1, 0)], &[], false);
+        for (k, real) in [(1, 2 * GB + 5), (2, 2 * GB - 5), (3, 2 * GB + 9)] {
+            add(&mut w, &[p(5, 1, k * GB / 2)], &[], false);
+            let fall = w.measured(60 * GB - k * GB / 2, real, 100 + k);
+            assert_eq!(fall.map(|f| (f.lost, named(&f.wrote))), (k == 2).then(|| (GB, vec![("p5 in /w/5".to_string(), GB)])));
+        }
+    }
+
+    #[test]
     fn a_small_write_is_not_looked_up_and_a_new_process_counts_whole() {
         let mut w = Writers::default();
-        w.measured(50 * GB, 0);
+        both(&mut w, 50 * GB, 0);
         add(&mut w, &[], &[], false);
         add(&mut w, &[p(7, 1, WORTH_NAMING - 1), p(9, 1, WORTH_NAMING)], &[], false);
         let who = [("p9".to_string(), WORTH_NAMING), ("small or short-lived programs".into(), WORTH_NAMING - 1)];

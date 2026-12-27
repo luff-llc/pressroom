@@ -76,17 +76,32 @@ struct Job {
     disk: Disk,
     /// What `run` last said its processes had written in all, and that figure when free disk
     /// was last measured.
-    wrote: u64,
+    wrote: Wrote,
     wrote_then: u64,
-    /// Its `run` says what it wrote, processes too short-lived for the daemon included.
-    says_wrote: bool,
     /// How much of the disk's fall since it started was its own doing.
     took: u64,
-    /// The disk it was promised was free then, so it is kept in disk that is free now.
-    backed: bool,
     /// When its `run` started, which with the pid names the process.
     pid_start: Option<u64>,
     told_over: bool,
+}
+
+/// Readings of free disk that fail in a row before it is said: about a minute. Until one comes
+/// back nothing is cleaned and no one is warned, which must not go unnoticed.
+const UNREAD_SAID: u32 = 12;
+
+/// What a job has had written in all: what its `run` said, which takes in processes too
+/// short-lived for the daemon, and what the daemon saw.
+#[derive(Clone, Copy, Default)]
+struct Wrote {
+    said: u64,
+    seen: u64,
+}
+
+impl Wrote {
+    /// The larger: a `run` that says too little must not leave its share of a fall to others.
+    fn most(self) -> u64 {
+        self.said.max(self.seen)
+    }
 }
 
 /// What a request says of the disk it will use (rule 37).
@@ -102,7 +117,6 @@ struct Kept {
     job: String,
     label: String,
     bytes: u64,
-    backed: bool,
     until: Until,
 }
 
@@ -169,8 +183,11 @@ struct State {
     config: Config,
     measured: Measured,
     disk_sample: Instant,
-    /// Free disk when `df` was last read well, which the next fall is measured from.
-    disk_then: Option<Free>,
+    /// Free disk at the last whole reading, with purgeable data and by `df`: what the next fall
+    /// is measured from.
+    disk_then: Option<(u64, u64)>,
+    /// How many readings in a row came back in part or not at all.
+    disk_unread: u32,
     cleaner: Option<Cleaning>,
     /// One worker per lane. While it runs, later releases leave their reservations here.
     trimming: HashMap<PathBuf, Vec<(PathBuf, String)>>,
@@ -228,15 +245,21 @@ impl State {
             let free = new.room;
             self.measured.disk_free = free;
             self.measured.disk_real = new.real;
-            // A reading that failed says nothing of a fall: what was written waits for the next.
+            self.measured.disk_read = new.read;
+            if !new.read {
+                // Too small a figure: it holds work back, and says nothing else.
+                self.disk_unread = self.disk_unread.saturating_add(1);
+                return;
+            }
+            self.disk_unread = 0;
+            self.kept.retain(|k| !matches!(k.until, Until::Measured(ended) if ended < sample));
+            // A fall is between two whole readings. What was written meanwhile waits for one.
             if let Some(real) = new.real {
-                if let Some(then) = self.disk_then.replace(new) {
-                    // Where macOS evicts data as a job writes, only the figure that counts
-                    // that data goes down.
-                    let fall = then.real.unwrap_or(real).saturating_sub(real);
-                    self.share_fall(fall.max(then.room.saturating_sub(free)));
-                }
-                self.kept.retain(|k| !matches!(k.until, Until::Measured(ended) if ended < sample));
+                let then = self.disk_then.replace((free, real));
+                let (room, before) = then.unwrap_or((free, real));
+                // Where macOS evicts data as a job writes, only the figure that counts that
+                // data goes down.
+                self.share_fall(before.saturating_sub(real).max(room.saturating_sub(free)));
             }
             if free >= self.config.limits.disk_floor {
                 self.cleaned_below_floor = None;
@@ -277,11 +300,12 @@ impl State {
             .collect()
     }
 
-    /// Take what the daemon itself saw written since its last look (rules 37 and 46): for a job
-    /// whose `run` cannot say, and by everything that is no job.
+    /// Take what the daemon itself saw written since its last look (rules 37 and 46): by each
+    /// job, and by everything that is no job.
     fn saw_written(&mut self, added: &Added) {
-        for job in self.running.iter_mut().filter(|j| !j.says_wrote) {
-            job.wrote = job.wrote.saturating_add(added.jobs.get(&job.id).copied().unwrap_or(0));
+        for job in &mut self.running {
+            let seen = added.jobs.get(&job.id).copied().unwrap_or(0);
+            job.wrote.seen = job.wrote.seen.saturating_add(seen);
         }
         self.others_wrote = self.others_wrote.saturating_add(added.others);
     }
@@ -295,13 +319,6 @@ impl State {
             .fold(0, u64::saturating_add)
     }
 
-    /// The part of it that was promised in disk free at the time.
-    fn backed(&self) -> u64 {
-        let jobs = self.running.iter().filter(|j| j.backed).map(Job::reserved);
-        let kept = self.kept.iter().filter(|k| k.backed).map(|k| k.bytes);
-        jobs.chain(kept).fold(0, u64::saturating_add)
-    }
-
     fn disk_short(&self, need: u64) -> u64 {
         admit::disk_short(
             self.measured.disk_free,
@@ -309,12 +326,6 @@ impl State {
             self.reserved(),
             need,
         )
-    }
-
-    /// Whether work that writes `need` finds its disk now, others' promises left alone.
-    fn disk_fits(&self, need: u64) -> bool {
-        self.disk_short(need) == 0
-            && !admit::promises_short(self.measured.disk_real, self.backed(), need)
     }
 
     /// Who the reserved disk is for, the largest first, said for a person.
@@ -343,13 +354,13 @@ impl State {
         // Work inside a job is seen by that job's `run` too, so only the outer one counts.
         let jobs = self.running.iter().map(|j| match j.within {
             Some(_) => 0,
-            None => j.wrote.saturating_sub(j.wrote_then),
+            None => j.wrote.most().saturating_sub(j.wrote_then),
         });
         // What is no job's takes its share of the fall, which is then nobody's here.
         let wrote: Vec<u64> = jobs.chain([std::mem::take(&mut self.others_wrote)]).collect();
         for (job, took) in self.running.iter_mut().zip(admit::took(fall, &wrote)) {
             job.took = job.took.saturating_add(took);
-            job.wrote_then = job.wrote;
+            job.wrote_then = job.wrote.most();
         }
     }
 
@@ -414,22 +425,21 @@ impl Shared {
     /// Keep what is reserved in `reserved.json`: a daemon that replaces this one does not know
     /// the running jobs, and must not give their disk away (rule 37).
     fn save_reserved(&self, state: &State, saved: &mut Saved) {
-        let entry = |pid: u32, start: u64, job: &str, label: &str, bytes: u64, backed: bool| {
+        let entry = |pid: u32, start: u64, job: &str, label: &str, bytes: u64| {
             obj(vec![
                 ("pid", n(pid)),
                 ("start", s(start.to_string())),
                 ("job", s(job)),
                 ("label", s(label)),
                 ("bytes", n64(bytes)),
-                ("backed", Value::Bool(backed)),
             ])
         };
         let jobs = state.running.iter().filter(|j| j.reserved() > 0);
         let running = jobs.filter_map(|j| {
-            Some(entry(j.pid?, j.pid_start?, &j.id, &j.label, j.reserved(), j.backed))
+            Some(entry(j.pid?, j.pid_start?, &j.id, &j.label, j.reserved()))
         });
         let kept = state.kept.iter().filter_map(|k| match k.until {
-            Until::Gone(pid, start) => Some(entry(pid, start, &k.job, &k.label, k.bytes, k.backed)),
+            Until::Gone(pid, start) => Some(entry(pid, start, &k.job, &k.label, k.bytes)),
             Until::Measured(_) => None,
         });
         let text = json::write(&Value::Arr(running.chain(kept).collect()));
@@ -474,10 +484,11 @@ impl Shared {
     }
 
     /// Free disk is another GB lower: write down who wrote meanwhile (rule 46).
-    fn tell_fall(&self, free: u64, fall: &Fall) {
+    fn tell_fall(&self, room: u64, free: u64, fall: &Fall) {
         self.event(vec![
             ("event", s("disk_fell")),
             ("freeBytes", n64(free)),
+            ("roomBytes", n64(room)),
             ("lostBytes", n64(fall.lost)),
             ("overSecs", n64(fall.secs)),
             ("wroteBytes", n64(fall.wrote.values().sum())),
@@ -508,7 +519,7 @@ impl Shared {
     /// whatever else lives on this disk starts to fail (rule 39).
     fn warn_low(self: &Arc<Self>, state: &mut State) {
         let (free, floor) = (state.measured.disk_free, state.config.limits.disk_floor);
-        if state.warned_low || floor == 0 || free > floor / 2 {
+        if state.warned_low || !state.measured.disk_read || floor == 0 || free > floor / 2 {
             return;
         }
         state.warned_low = true;
@@ -549,7 +560,8 @@ impl Shared {
     }
 
     fn start_cleaner(self: &Arc<Self>, state: &mut State, need: u64, waiter: Option<u64>) {
-        if state.cleaner.is_some() {
+        // A figure that was not read in full is too small, and nothing is deleted on its word.
+        if state.cleaner.is_some() || !state.measured.disk_read {
             return;
         }
         let program = state.config.cleaner.clone();
@@ -635,7 +647,7 @@ impl Shared {
     fn disk_wait(self: &Arc<Self>, state: &mut State, seq: u64, disk: Disk) -> Option<String> {
         let floor = state.config.limits.disk_floor;
         let free = state.measured.disk_free;
-        if state.disk_fits(disk.counted) {
+        if state.disk_short(disk.counted) == 0 {
             return None;
         }
         let mut reason = format!(
@@ -644,6 +656,9 @@ impl Shared {
             admit::bytes(floor),
             admit::bytes(free)
         );
+        if !state.measured.disk_read {
+            reason.push_str(" (not read in full; tried again within 5 s)");
+        }
         if disk.counted > 0 && state.reserved() > 0 {
             if let Some(real) = state.measured.disk_real.filter(|r| free.saturating_sub(*r) >= GB) {
                 reason.push_str(&format!(" ({} of it now)", admit::bytes(real)));
@@ -753,13 +768,14 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
         admit::bytes(budget.memory),
         socket.display()
     );
-    let (disk_free, disk_real) = (measured.disk_free, measured.disk_real);
+    let (disk_free, disk_real, disk_read) = (measured.disk_free, measured.disk_real, measured.disk_read);
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
             config,
             measured,
             disk_sample: Instant::now(),
-            disk_then: disk_real.map(|_| Free { room: disk_free, real: disk_real }),
+            disk_then: disk_real.filter(|_| disk_read).map(|real| (disk_free, real)),
+            disk_unread: 0,
             cleaner: None,
             trimming: HashMap::new(),
             cleaned_below_floor: None,
@@ -790,8 +806,8 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
     let mut snapshot_at = Instant::now() - SNAPSHOT_EVERY;
     let mut saved = Saved::default();
     let mut writers = Writers::default();
-    if let Some(real) = disk_real {
-        writers.measured(real, now());
+    if let Some(real) = disk_real.filter(|_| disk_read) {
+        writers.measured(disk_free, real, now());
     }
     std::thread::spawn(move || {
         // What was written before the daemon started belongs to no fall it sees.
@@ -811,17 +827,22 @@ pub fn serve(home: PathBuf) -> Result<(), ServeError> {
                 // A job's leases last as long as the job, however long that is.
                 let mut state = ticker.lock();
                 state.saw_written(&added);
-                state.measure_disk(Free { room: fresh.disk_free, real: fresh.disk_real }, sample);
-                if let Some(real) = fresh.disk_real {
-                    if let Some(fall) = writers.measured(real, now()) {
-                        ticker.tell_fall(real, &fall);
+                let read = Free { room: fresh.disk_free, real: fresh.disk_real, read: fresh.disk_read };
+                state.measure_disk(read, sample);
+                if state.disk_unread == UNREAD_SAID {
+                    ticker.event(vec![("event", s("disk_not_read"))]);
+                }
+                if let Some(real) = read.real.filter(|_| read.read) {
+                    if let Some(fall) = writers.measured(read.room, real, now()) {
+                        ticker.tell_fall(read.room, real, &fall);
                     }
                 }
                 state.writers = writers.last_hour(now());
                 fresh.disk_free = state.measured.disk_free;
                 fresh.disk_real = state.measured.disk_real;
+                fresh.disk_read = state.measured.disk_read;
                 state.measured = fresh;
-                state.kept.retain(|k| !matches!(k.until, Until::Gone(pid, start) if started_at(pid) != Some(start)));
+                state.kept.retain(|k| !matches!(k.until, Until::Gone(pid, start) if !still_runs(pid, start)));
                 ticker.save_reserved(&state, &mut saved);
                 ticker.tell_over(&mut state);
                 ticker.clean_below_floor(&mut state);
@@ -1135,6 +1156,12 @@ fn started_at(pid: u32) -> Option<u64> {
     crate::cap::sys::sample(i32::try_from(pid).ok()?).map(|p| p.start)
 }
 
+/// Whether the process that started then still runs. One that is there but cannot be read just
+/// now is taken to be it: keeping its disk is the safe mistake.
+fn still_runs(pid: u32, start: u64) -> bool {
+    lease::pid_alive(pid) && started_at(pid).is_none_or(|now| now == start)
+}
+
 /// What a daemon before this one had promised jobs whose `run` still lives (rule 37).
 fn read_reserved(layout: &Layout) -> Vec<Kept> {
     let Some(Value::Arr(left)) = fs::read_to_string(layout.home.join("reserved.json"))
@@ -1147,14 +1174,13 @@ fn read_reserved(layout: &Layout) -> Vec<Kept> {
         .filter_map(|entry| {
             let pid = pid_of(entry).filter(|pid| *pid != std::process::id())?;
             let start = entry.str("start")?.parse().ok()?;
-            if started_at(pid) != Some(start) {
+            if !still_runs(pid, start) || !is_pressroom(pid) {
                 return None;
             }
             Some(Kept {
                 job: entry.str("job")?.to_string(),
                 label: entry.str("label")?.to_string(),
                 bytes: entry.u64("bytes")?,
-                backed: matches!(entry.get("backed"), Some(Value::Bool(true))),
                 until: Until::Gone(pid, start),
             })
         })
@@ -1448,7 +1474,7 @@ fn run(
         // Work held back only for room may be passed by work that fits now, for a while (rule
         // 5): admission below still checks that this one's threads and memory fit, and here
         // that its disk does. Work inside a running job needs no disk of its own.
-        let fits = within.is_some() || state.disk_fits(disk.counted);
+        let fits = within.is_some() || state.disk_short(disk.counted) == 0;
         let held: Vec<(Request, Option<admit::Hold>)> = state
             .waiting
             .iter()
@@ -1463,7 +1489,7 @@ fn run(
                     !matches!(
                         admit::decide(&limits, &state.measured, said, in_use, &w.request, 0),
                         Decision::Admit { .. }
-                    ) || !state.disk_fits(w.disk.counted)
+                    ) || state.disk_short(w.disk.counted) > 0
                 })
             })
             .collect();
@@ -1793,7 +1819,6 @@ fn run(
                 job: job.id.clone(),
                 label: job.label.clone(),
                 bytes: job.reserved(),
-                backed: job.backed,
                 until: Until::Measured(Instant::now()),
             });
         }
@@ -1853,9 +1878,7 @@ fn took_use(job: &mut Job, line: &Value) {
         }
     }
     if let Some(wrote) = line.u64("wroteBytes") {
-        // The daemon may have counted some of it before `run` first spoke.
-        job.wrote = job.wrote.max(wrote);
-        job.says_wrote = true;
+        job.wrote.said = job.wrote.said.max(wrote);
     }
     if let Some(Value::Bool(held)) = line.get("held") {
         job.held = *held;
@@ -1980,11 +2003,6 @@ fn start(
             return Err(why);
         }
     }
-    let backed = within.is_none()
-        && state
-            .measured
-            .disk_real
-            .is_some_and(|real| state.backed().saturating_add(disk.counted) <= real);
     state.running.push(Job {
         id: job_id.clone(),
         revision,
@@ -2012,11 +2030,9 @@ fn start(
         groups: Vec::new(),
         pids: Vec::new(),
         disk,
-        wrote: 0,
+        wrote: Wrote::default(),
         wrote_then: 0,
-        says_wrote: false,
         took: 0,
-        backed,
         pid_start: pid.and_then(started_at),
         told_over: false,
     });

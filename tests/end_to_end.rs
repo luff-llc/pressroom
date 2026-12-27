@@ -2368,20 +2368,95 @@ fn a_reservation_shrinks_only_as_the_job_itself_fills_the_disk() {
 }
 
 #[test]
-fn a_promise_that_counted_on_eviction_holds_up_no_one_and_is_used_up_as_macos_evicts() {
+fn a_promise_is_used_up_as_macos_evicts_and_the_record_sees_it_too() {
     let mut m = Stepped::start("disk-evict", 2, 60);
     let mut big = m.job(r#"{"op":"run","label":"big","diskGb":10,"memoryGb":0}"#);
-    // 2 GB is free now: `big` was never promised those, so small work need not wait for it.
-    let small = m.job(r#"{"op":"run","label":"small","diskGb":0.1,"memoryGb":0}"#);
-    drop(small);
-    m.m.wait_for("small ended", |s| !s.contains("\"label\":\"small\""));
     // It writes 6 GB and macOS evicts as much: df says the same, the room is smaller.
     m.wrote(&mut big, 6);
     m.disk(2, 54);
     m.has("\"diskReservedGb\":4,\"diskTookGb\":6,");
-    // The floor still counts what it is owed: 54 less 20 less 4 leaves 30.
+    let events = m.events();
+    assert!(events.contains("\"disk_fell\",\"freeBytes\":2147483648,\"roomBytes\":57982058496,\"lostBytes\":6442450944,"), "{events}");
+    // The floor counts what it is still owed: 54 less 20 less 4 leaves 30.
     let line = next_line(&follow(raw(&m.m, r#"{"op":"run","label":"huge","diskGb":31,"memoryGb":0}"#)));
     assert!(line.contains("needs 31.0 GB above the 20.0 GB floor, 54.0 GB free (2.0 GB of it now), of which kept: 4.0 GB for j-"), "{line}");
+}
+
+#[test]
+fn a_purgeable_figure_that_fails_is_no_fall_and_deletes_nothing() {
+    let mut m = Stepped::start("disk-half", 2, 60);
+    let mut job = m.job(r#"{"op":"run","label":"writer","diskGb":6,"memoryGb":0}"#);
+    m.wrote(&mut job, 5);
+    m.put("writers", "77 1 3221225472 other /elsewhere\n");
+    m.put("room", "no answer");
+    m.tick();
+    m.has("\"diskReservedGb\":6,\"diskTookGb\":0,");
+    // Only df's 2 GB is known, under the floor: work waits, and nothing is cleaned for it.
+    let next = follow(raw(&m.m, r#"{"op":"run","diskGb":1,"memoryGb":0}"#));
+    let line = next_line(&next);
+    assert!(line.contains("2.0 GB free (not read in full; tried again within 5 s)"), "{line}");
+    m.tick();
+    for event in ["lanes_pruned", "cleaner_ran", "disk_low", "disk_fell"] {
+        assert!(!m.events().contains(event), "{event}: {}", m.events());
+    }
+    // A minute of it is said, once: nothing is cleaned and no one warned meanwhile.
+    assert!(!m.events().contains("disk_not_read"));
+    for _ in 0..12 {
+        m.tick();
+    }
+    assert_eq!(m.events().matches("\"disk_not_read\"").count(), 1);
+    m.disk(2, 60);
+    let line = until_not_waiting(&next);
+    assert!(line.contains("\"state\":\"admitted\""), "{line}");
+    assert!(entry(&m.m.status(), &job.id).contains("\"diskReservedGb\":6,\"diskTookGb\":0,"));
+}
+
+#[test]
+fn a_run_that_says_too_little_is_counted_by_what_the_daemon_saw() {
+    use std::io::Write;
+    let mut m = Stepped::start("disk-modest", 40, 40);
+    let mut quiet = m.job(&format!(r#"{{"op":"run","label":"quiet","diskGb":6,"memoryGb":0,"pid":{}}}"#, std::process::id()));
+    let mut fair = m.job(r#"{"op":"run","label":"fair","diskGb":6,"memoryGb":0}"#);
+    writeln!(quiet.stream, "{{\"op\":\"use\",\"wroteBytes\":0}}").unwrap();
+    m.put("writers", &format!("{} 1 4294967296 sh /home/a\n", std::process::id()));
+    m.wrote(&mut fair, 4);
+    m.disk(36, 36);
+    for job in [&quiet, &fair] {
+        let status = m.m.status();
+        assert!(entry(&status, &job.id).contains("\"diskReservedGb\":4,\"diskTookGb\":2,"), "{status}");
+    }
+}
+
+#[test]
+fn a_promise_is_not_kept_for_a_process_that_only_has_the_number() {
+    let mut m = disk_machine("disk-reused", 30, None);
+    let mut run = m.command(&["run", "--disk-gb", "8", "--memory-gb", "0", "--", "sleep", "60"]).spawn().unwrap();
+    let kept = m.home.join("reserved.json");
+    m.wait_for("written down", |_| fs::read_to_string(&kept).is_ok_and(|t| t.contains("\"start\":\"")));
+    m.daemon.kill().unwrap();
+    m.daemon.wait().unwrap();
+    // The same number, another start.
+    let text = fs::read_to_string(&kept).unwrap();
+    fs::write(&kept, text.replace("\"start\":\"", "\"start\":\"1")).unwrap();
+    m.daemon = Machine::daemon(&m.home);
+    m.wait_until_up();
+    let status = m.status();
+    assert!(status.contains("\"diskReservedGb\":0,"), "{status}");
+    run.kill().unwrap();
+    run.wait().unwrap();
+}
+
+#[test]
+fn promises_that_cannot_be_written_down_are_said_once() {
+    let mut m = Stepped::start("disk-unsaved", 40, 40);
+    let _job = m.job(&format!(r#"{{"op":"run","diskGb":6,"memoryGb":0,"pid":{}}}"#, std::process::id()));
+    fs::create_dir(m.m.home.join("reserved.tmp")).unwrap();
+    m.tick();
+    m.tick();
+    assert_eq!(m.events().matches("\"reserved_not_saved\"").count(), 1);
+    fs::remove_dir(m.m.home.join("reserved.tmp")).unwrap();
+    m.tick();
+    assert!(fs::read_to_string(m.m.home.join("reserved.json")).unwrap().contains("\"bytes\":6442450944"));
 }
 
 #[test]
@@ -2405,7 +2480,7 @@ fn a_failed_reading_of_the_disk_is_no_fall() {
     fs::write(&df, good).unwrap();
     m.disk(32, 52);
     m.has("\"diskReservedGb\":1,\"diskTookGb\":5,");
-    assert!(m.events().contains("\"disk_fell\",\"freeBytes\":34359738368,\"lostBytes\":8589934592,"), "{}", m.events());
+    assert!(m.events().contains("\"disk_fell\",\"freeBytes\":34359738368,\"roomBytes\":55834574848,\"lostBytes\":8589934592,"), "{}", m.events());
 }
 
 #[test]
@@ -2424,29 +2499,34 @@ fn work_inside_a_job_uses_up_that_jobs_promise_once() {
 }
 
 #[test]
-fn promises_are_kept_in_disk_that_is_free_now_not_in_purgeable_data() {
-    // 13 GB free, 37 counting what macOS says it can evict; the floor is 20.
-    let mut m = Stepped::start("disk-real", 13, 37);
-    // Nothing is promised yet, so the floor alone decides, as it did before.
-    drop(m.job(r#"{"op":"run","diskGb":15,"memoryGb":0}"#));
-    m.m.wait_for("it ended", |s| s.contains("\"running\":[]"));
-    // What it was promised is kept until free disk is measured again.
-    m.has("\"diskReservedGb\":15,\"diskWriters\"");
-    m.tick();
-    m.has("\"diskReservedGb\":0,\"diskWriters\"");
+fn work_that_fits_starts_in_either_order_on_a_mac_that_is_mostly_purgeable() {
+    // 2 GB is free now, 60 counting what macOS says it can evict; the floor is 20.
+    let mut m = Stepped::start("disk-order", 2, 60);
+    for sizes in [[1, 5], [5, 1]] {
+        let jobs = sizes.map(|gb| m.job(&format!(r#"{{"op":"run","diskGb":{gb},"memoryGb":0}}"#)));
+        m.has("\"diskReservedGb\":6,\"diskWriters\"");
+        drop(jobs);
+        m.m.wait_for("both ended", |s| s.contains("\"running\":[]"));
+        // What they were promised is kept until free disk is measured again.
+        m.has("\"diskReservedGb\":6,\"diskWriters\"");
+        m.tick();
+        m.has("\"diskReservedGb\":0,\"diskWriters\"");
+    }
+}
+
+#[test]
+fn waiting_for_a_promise_alone_cleans_nothing() {
+    let mut m = Stepped::start("disk-promise", 30, 30);
     let one = m.job(r#"{"op":"run","label":"one","diskGb":8,"memoryGb":0}"#);
     let two = follow(raw(&m.m, r#"{"op":"run","label":"two","diskGb":6,"memoryGb":0}"#));
     let line = next_line(&two);
-    for part in ["needs 6.0 GB above the 20.0 GB floor, 37.0 GB free (13.0 GB of it now), of which kept: 8.0 GB for j-", "(one)"] {
-        assert!(line.contains(part), "{line}");
-    }
-    drop(m.job(r#"{"op":"run","diskGb":5,"memoryGb":0}"#));
+    assert!(line.contains("30.0 GB free, of which kept: 8.0 GB for j-") && line.contains("(one)"), "{line}");
     drop(one);
-    m.m.wait_for("both ended", |s| s.contains("\"running\":[]"));
+    m.m.wait_for("it ended", |s| s.contains("\"running\":[]"));
     m.tick();
     let line = until_not_waiting(&two);
     assert!(line.contains("\"state\":\"admitted\""), "{line}");
-    assert!(!m.events().contains("\"lanes_pruned\""), "waiting for a promise cleans nothing");
+    assert!(!m.events().contains("\"lanes_pruned\""), "{}", m.events());
 }
 
 #[test]
@@ -2458,7 +2538,7 @@ fn when_the_disk_falls_it_is_written_down_who_wrote() {
     let named = r#""writers":[{"wroteBytes":2147483648,"program":"rsync","folder":"/home/a/photos","under":"Terminal"}]"#;
     let events = m.events();
     let fell = events.lines().find(|l| l.contains("\"disk_fell\"")).expect(&events);
-    for part in ["\"freeBytes\":40802189312,\"lostBytes\":2147483648", "\"wroteBytes\":2147483648,", named] {
+    for part in ["\"freeBytes\":40802189312,\"roomBytes\":40802189312,\"lostBytes\":2147483648", "\"wroteBytes\":2147483648,", named] {
         assert!(fell.contains(part), "{part}: {fell}");
     }
     m.has(&named.replace("writers", "diskWriters"));

@@ -345,12 +345,9 @@ that copies another).
     as part of that job (rule 26). A disk wait reports the free space,
     floor and amount the work needs, and which jobs the promised disk is kept for.
 
-    **A job's disk is kept for it until it ends.** It is always kept above the floor. A job
-    whose promise fits in what `df` says is free when it starts, with the promises made so
-    before it, also has it kept there: while such promises stand, work with a `--disk-gb`
-    above zero waits unless they and its own amount fit in that figure together. A promise that
-    counted on purgeable data from the start holds up others by the floor only. A wait that
-    promises alone cause names the jobs and starts no cleaner: their end gives the room.
+    **A job's disk is kept for it until it ends**, above the floor and in the same figure as
+    the floor, so in purgeable data too where macOS has it. A wait that promises alone cause
+    names the jobs and starts no cleaner: their end gives the room.
 
     The promise shrinks only as the job itself fills the disk. A fall is how much less is
     free than at the last good reading, by `df` or with purgeable data counted, whichever fell
@@ -358,9 +355,14 @@ that copies another).
     jobs that wrote meanwhile, in proportion to what each wrote, and never more than it wrote;
     what no job wrote (rule 46) takes its share too, and work inside a job counts as that
     job's (rule 26). While nothing falls, files rewritten in place, or written and removed,
-    use up nothing. Disk taken by anything else uses up nothing. A `df` that fails or cannot be read is no
-    reading: nothing is counted until the next good one. When a job ends, what is left of its
-    promise is freed at the next good reading.
+    use up nothing. Disk taken by anything else uses up nothing. When a job ends, what is left of its
+    promise is freed at the next good reading. What a job wrote is what its `run` says or what
+    the daemon saw, whichever is more.
+
+    **A reading that fails deletes nothing.** When `df` or `devdisk free` gives no answer, no
+    fall is counted until both answer again. When the figure the floor is kept in is itself
+    not whole, work may wait on it, but no cleaner or lane prune starts and no low-disk
+    warning is given. After about a minute of that, `disk_not_read` is recorded, once.
 
     Work that gives no `--disk-gb` is promised nothing and needs only the floor, except that
     work with a lane or a device slot is counted at `disk_undeclared_gb`. `--disk-gb 0` is an
@@ -461,10 +463,11 @@ that copies another).
 46. Every five seconds the daemon reads how much each process has had written to disk, and
     adds what is new to the job the process belongs to, or else to its program, the folder it
     works in, and the outermost program it was started from (`under`: a terminal, an app, an
-    agent). It keeps no arguments and reads no environment. Each time free disk, as `df` says it, is 1 GB lower
-    than at its highest since the last record, it records `disk_fell` with `freeBytes`,
-    `lostBytes`, `overSecs`, `wroteBytes` (by everything seen) and `writers`, the five that
-    wrote most in that time: `{"wroteBytes","job","holder","label"}` or
+    agent). It keeps no arguments and reads no environment. Each time free disk is 1 GB lower
+    than at its highest since the last record, by `df` or with purgeable data counted, it
+    records `disk_fell` with `freeBytes` (by `df`), `roomBytes` (purgeable data counted),
+    `lostBytes` (the larger fall), `overSecs`, `wroteBytes` (by everything seen) and
+    `writers`, the five that wrote most in that time: `{"wroteBytes","job","holder","label"}` or
     `{"wroteBytes","program","folder","under"}`, `program` null for those too small or too
     short-lived to look up. Writes before free disk was last at its highest cost no room and
     are not named. A slow fall may cover days, as `overSecs` says. `disk_low` carries those who wrote in the last hour, counted by the
@@ -568,7 +571,7 @@ replaced by a default. A connection that sends nothing for ten seconds is closed
   job still needs. Held by a Linux scope, a job's writes are seen only every five seconds.
 - **The writers named are likely, not proven, causes of a fall.** Bytes written are not bytes
   kept: a program that rewrites one file counts each time. Copies that share blocks, purgeable
-  data being evicted and snapshots change free disk with little or nothing written. Processes of other users
+  data and snapshots change free disk with little or nothing written. Processes of other users
   and of the system are not seen, nor is one that starts and ends between two readings. Where
   `lostBytes` is well above `wroteBytes`, the cause is one of these.
 

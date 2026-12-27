@@ -519,6 +519,8 @@ pub fn parse_load(text: &str) -> Option<f64> {
 pub struct Free {
     /// What the floor is kept in (rule 37): on macOS, purgeable data counts.
     pub room: u64,
+    /// Whether every reading `room` is made of came back. One that did not makes it too small.
+    pub read: bool,
     /// Free now, with nothing evicted: what `df` says. `None` when it could not be read.
     pub real: Option<u64>,
 }
@@ -538,15 +540,18 @@ pub fn disk_free(dir: &Path) -> Free {
     // beside this program says it. Where there is none, `df` alone.
     let test_room = std::env::var_os("PRESSROOM_TEST_ROOM").filter(|_| cfg!(debug_assertions));
     let purgeable = if let Some(file) = test_room {
-        fs::read_to_string(file).ok().and_then(|text| parse_free(&text))
+        fs::read_to_string(file).ok().map(|text| parse_free(&text))
     } else if cfg!(target_os = "macos") {
         shipped_cleaner()
-            .and_then(|devdisk| output(&devdisk.to_string_lossy(), &["free"]))
-            .and_then(|text| parse_free(&text))
+            .map(|devdisk| parse_free(&output(&devdisk.to_string_lossy(), &["free"])?))
     } else {
         None
     };
-    Free { room: purgeable.unwrap_or(0).max(df.unwrap_or(0)), real: df }
+    let read = match purgeable {
+        Some(room) => room.is_some(),
+        None => df.is_some(),
+    };
+    Free { room: purgeable.flatten().unwrap_or(0).max(df.unwrap_or(0)), read, real: df }
 }
 
 /// `devdisk free` prints one number: bytes free counting purgeable data.
@@ -611,6 +616,7 @@ pub fn measure(home: &Path) -> Measured {
         memory: total_memory(),
         disk_free: free.room,
         disk_real: free.real,
+        disk_read: free.read,
         load1: load1(),
         idle_secs: idle_secs(),
     }
@@ -619,7 +625,7 @@ pub fn measure(home: &Path) -> Measured {
 /// The parts of a measurement that change from second to second.
 pub fn remeasure(home: &Path, m: &mut Measured) {
     let free = disk_free(home);
-    (m.disk_free, m.disk_real) = (free.room, free.real);
+    (m.disk_free, m.disk_real, m.disk_read) = (free.room, free.real, free.read);
     m.load1 = load1();
     // If it cannot be measured this time, say so: the load average stands in (rule 2).
     m.busy = busy(m.threads);
