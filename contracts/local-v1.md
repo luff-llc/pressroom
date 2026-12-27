@@ -33,6 +33,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `away_after_minutes` | `5` | Minutes without input before the person counts as away |
 | `memory_reserve_gb` | a quarter of memory | Memory never offered |
 | `disk_floor_gb` | `20` | Free disk kept below what work may write (rule 37) |
+| `disk_undeclared_gb` | `0` | What work with a lane or a device slot is counted at when it gives no `--disk-gb` (rule 37) |
 | `cleaner` | the `devdisk` beside `pressroom` | Absolute path to the disk cleanup program, normally devdisk (rules 38 and 39; agent-v1.md rule A15) |
 | `disk_alert` | | Absolute path of a program to run, with one line of text as its argument, when disk is low (rule 39) |
 | `grace_hours` | `24` | A path changed more recently than this is not removable |
@@ -337,12 +338,29 @@ that copies another).
 
 **Disk admission and cleanup.**
 
-37. Work is admitted only when free disk less `disk_floor_gb` covers `--disk-gb`, the
-    amount the work will write. It defaults to zero. On macOS free disk counts purgeable
+37. Work is admitted only when free disk, less `disk_floor_gb`, less what running work was
+    promised and has yet to use, covers `--disk-gb`, the amount the work will write. On macOS free disk counts purgeable
     data, which macOS evicts as soon as a write needs the space: the larger of `df` and
     `devdisk free` from the devdisk beside `pressroom`. Work inside an admitted job counts
     as part of that job (rule 26). A disk wait reports the free space,
-    floor and amount the work needs.
+    floor and amount the work needs, and which jobs the promised disk is kept for.
+
+    **A job's disk is kept for it until it ends.** The promise shrinks only as the job itself
+    fills the disk. Each time free disk is measured lower, the fall is shared among the jobs
+    that wrote since the last measurement, in proportion to what each wrote, and never more
+    than it wrote. Files rewritten in place, or written and removed, use up nothing; nor does
+    disk taken by anything else. Where a job's writes cannot be seen its promise stays whole.
+    When it ends, what is left is freed at the next measurement.
+
+    Work that gives no `--disk-gb` is promised nothing and needs only the floor, except that
+    work with a lane or a device slot is counted at `disk_undeclared_gb`. `--disk-gb 0` is an
+    answer: that work is counted at nothing and does not wait for others' promises.
+
+    A job that takes more than it said records `disk_over` with `declaredBytes` and
+    `tookBytes`, once, and `status` shows it. It is not stopped.
+
+    Promises to jobs whose `run` still lives outlast a restart of the daemon
+    (`reserved.json`, written within five seconds of a change), at what was left then.
 38. When configured, the daemon runs `CLEANER clean --need BYTES --budget 300s --apply --json` directly,
     with `PRESSROOM_HOME` pointing to this daemon's home. It runs one cleaner at a time,
     in the background outside the admission lock, and kills it after 15 minutes. `BYTES`
@@ -454,7 +472,7 @@ One JSON object per line. The first line from the client names an `op`.
 
 | `op` | Client sends | Daemon answers |
 |---|---|---|
-| `run` | `holder`, `label`, `class`, `threads`, `memoryGb`, `pid`, optional `diskGb` (number, defaults to zero), `lane` (`repo`, `toolchain`; the daemon makes `toolchain` canonical, rule 29, and takes `repo` as sent), `leases` (paths), `leaseKind`, `device` (true for rule 27), `within` (the outer job, rule 26), `line` and `commit` (paired, rule 43) | Zero or more `{"state":"waiting","reason","ahead"}`, then `{"state":"admitted","job","threads","lanePath","leases","cap","capMemoryGb","within"}`, or `{"state":"refused","reason"}` with `"exit":76` for rules 44 and 45. After admission, the daemon may send `{"state":"stopped","reason"}` on the same connection. `cap` is `hold` or `measure`; `within` is the outer job or null. The job lasts while the connection is open. While it runs the client sends `{"op":"use","means","pgid","groups","pids"}` when the command starts and before a stop (rule 28), the same with `"threads","memoryGb","held","heldSecs"` every two seconds (rule 24), and `{"op":"event","event","text"}` for rule 25. It ends the job with `{"op":"done","exit","missing","heldSecs","means"}`. |
+| `run` | `holder`, `label`, `class`, `threads`, `memoryGb`, `pid`, optional `diskGb` (number; left out, the work did not say, rule 37), `lane` (`repo`, `toolchain`; the daemon makes `toolchain` canonical, rule 29, and takes `repo` as sent), `leases` (paths), `leaseKind`, `device` (true for rule 27), `within` (the outer job, rule 26), `line` and `commit` (paired, rule 43) | Zero or more `{"state":"waiting","reason","ahead"}`, then `{"state":"admitted","job","threads","lanePath","leases","cap","capMemoryGb","within"}`, or `{"state":"refused","reason"}` with `"exit":76` for rules 44 and 45. After admission, the daemon may send `{"state":"stopped","reason"}` on the same connection. `cap` is `hold` or `measure`; `within` is the outer job or null. The job lasts while the connection is open. While it runs the client sends `{"op":"use","means","pgid","groups","pids"}` when the command starts and before a stop (rule 28), the same with `"threads","memoryGb","held","heldSecs"` every two seconds (rule 24) and, where it can be seen, `"wroteBytes"`, what its processes have had written to disk in all (rule 37), and `{"op":"event","event","text"}` for rule 25. It ends the job with `{"op":"done","exit","missing","heldSecs","means"}`. |
 | `stop` | `line`, optional `commit` (rules 43 to 45) | `{"ok":true,"stopped":["job-id", ...]}` |
 | `status` | | The machine, what is running, what waits and why, live leases |
 | `lease` | `holder`, `kind`, `mode`, `paths`, `ttlSecs`, optional `pid` | `{"ok":true,"id","expires"}` |
@@ -484,11 +502,11 @@ snapshot either, it exits 69.
 | `usedThreads`, `usedMemoryGb` | What admitted work holds |
 | `busyThreads` | Threads' worth of processor in use over the last few seconds, by anything; null where it cannot be measured |
 | `load1`, `outsideLoad` | Load average, and the whole busy threads pressroom did not admit (rule 2) |
-| `diskFreeGb`, `diskFloorGb` | Free disk and the floor kept for admission (rule 37) |
+| `diskFreeGb`, `diskFloorGb`, `diskReservedGb` | Free disk, the floor kept for admission, and how much of the free disk is promised to running work (rule 37) |
 | `cleaner` | Null, or `{"needBytes","forSecs"}` while the cleaner runs (rules 38 and 39) |
 | `toolchains` | `[{"name","version"}]`, for `rustc`, `cargo`, `bun`, `node` and `xcode`: the first copy that answers, on the daemon's PATH, then in `/opt/homebrew/bin`, `/usr/local/bin`, and under the home folder `.local/bin`, `.cargo/bin`, `.local/share/mise/shims`, `.bun/bin`, and the newest `.rustup/toolchains/*/bin` and `.nvm/versions/node/*/bin` |
 | `managed` | The managed folders |
-| `running` | `[{"job","holder","label","class","threads","memoryGb","lane","pid","forSecs","useThreads","useMemoryGb","over","held","heldSecs","means","device","within","line","commit"}]`; `lane`, `pid`, `useThreads`, `useMemoryGb`, `means`, `within`, `line` and `commit` may be null. `useThreads` and `useMemoryGb` are what it was last measured to use (rule 24); `over` flags it; `held` is whether it was being held back at the last measure; `means` is how it is held: `scope`, `stop`, `measure` (measured only), or `within` (by its outer job) |
+| `running` | `[{"job","holder","label","class","threads","memoryGb","lane","pid","forSecs","useThreads","useMemoryGb","over","diskGb","diskReservedGb","diskTookGb","held","heldSecs","means","device","within","line","commit"}]`; `lane`, `pid`, `useThreads`, `useMemoryGb`, `means`, `within`, `line` and `commit` may be null. `useThreads` and `useMemoryGb` are what it was last measured to use (rule 24); `over` flags it; `diskGb` is what it said it would write, null when it did not say, `diskReservedGb` what is still kept for it and `diskTookGb` what it has taken (rule 37); `held` is whether it was being held back at the last measure; `means` is how it is held: `scope`, `stop`, `measure` (measured only), or `within` (by its outer job) |
 | `cap`, `deviceSlots`, `devicesInUse` | The `cap` setting, and the device slots (rule 27) and how many are taken |
 | `waiting` | `[{"job","holder","label","class","threads","reason","forSecs","line","commit"}]`, in the order they will be admitted; `line` and `commit` may be null |
 | `leases` | Live leases, each as its lease file |
@@ -513,8 +531,13 @@ replaced by a default. A connection that sends nothing for ten seconds is closed
 
 ## What version 1 does not do
 
-- **Disk declared by running jobs is not reserved.** Two jobs admitted together can each
-  count the same free space. The floor is the buffer.
+- **It cannot keep disk from work that never asks.** A download, a simulator or a build
+  started outside it can take what a job was promised. New work then waits, since free disk
+  is measured, and the cleaner runs below the floor (rule 39), but a job already running can
+  still find the disk full. The floor is the buffer.
+- **What a job took is an estimate.** Disk is measured every five seconds and a process that
+  lives less than a twentieth of a second is not seen, so a promise can stay larger than the
+  job still needs. Held by a Linux scope, a job's writes are not seen at all.
 
 - **It cannot stop work started outside it.** It counts that load against the machine
   (rule 2) and shows it in `status`, with the programs using the most processor, so its

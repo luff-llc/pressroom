@@ -183,9 +183,15 @@ fn fits_here(recipe: &Recipe, status: &Value) -> Result<(), String> {
     }
     let free = status.num("diskFreeGb").unwrap_or(0.0);
     let floor = status.num("diskFloorGb").unwrap_or(0.0);
-    if free - recipe.disk_gb < floor {
+    // What running work there was promised (local rule 37); an older daemon says nothing.
+    let kept = match recipe.disk_gb {
+        gb if gb > 0.0 => status.num("diskReservedGb").unwrap_or(0.0),
+        _ => 0.0,
+    };
+    if free - kept - recipe.disk_gb < floor {
         return Err(format!(
-            "it would write up to {} GB and this machine has {free:.0} GB free, floor {floor:.0} GB",
+            "it would write up to {} GB and this machine has {free:.0} GB free, floor {floor:.0} GB, \
+             {kept:.0} GB kept for running work",
             recipe.disk_gb
         ));
     }

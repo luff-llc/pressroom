@@ -2218,7 +2218,7 @@ fn disk_machine(name: &str, free_gb: u64, script: Option<&str>) -> Machine {
 }
 
 #[test]
-fn disk_admission_keeps_the_floor_without_reserving_running_jobs_space() {
+fn disk_admission_keeps_the_floor_and_what_running_jobs_were_promised() {
     let m = disk_machine("disk-admit", 25, None);
     let free = m.cmd(&["run", "--disk-gb", "5", "--memory-gb", "0", "--", "true"]);
     assert!(free.status.success(), "{}", text(&free.stderr));
@@ -2234,15 +2234,101 @@ fn disk_admission_keeps_the_floor_without_reserving_running_jobs_space() {
     assert!(fs::read_to_string(m.home.join("events.log")).unwrap().contains("\"lanes_pruned\""));
     assert!(!fs::read_to_string(m.home.join("events.log")).unwrap().contains("\"cleaner_ran\""));
     drop(first);
-    // Two running jobs may both count the same five GB.
-    let mut jobs = Vec::new();
-    for _ in 0..2 {
-        let job = raw(&m, r#"{"op":"run","class":"waiting","diskGb":5,"memoryGb":0}"#);
-        let mut reader = std::io::BufReader::new(job);
-        let mut line = String::new();
-        std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
-        assert!(line.contains("\"state\":\"admitted\""), "{line}");
-        jobs.push(reader);
+    // A running job's five GB are its own: another that writes waits and is told for whom,
+    // and one that says it writes nothing starts.
+    let mut one = std::io::BufReader::new(raw(&m, r#"{"op":"run","label":"one","diskGb":5,"memoryGb":0}"#));
+    assert!(line_of(&mut one).contains("\"state\":\"admitted\""));
+    let two = follow(raw(&m, r#"{"op":"run","label":"two","diskGb":5,"memoryGb":0}"#));
+    let line = next_line(&two);
+    for part in ["25.0 GB free, of which kept: 5.0 GB for j-", "(one)"] {
+        assert!(line.contains(part), "{line}");
+    }
+    let none = m.cmd(&["run", "--memory-gb", "0", "--", "true"]);
+    assert!(none.status.success(), "{}", text(&none.stderr));
+    assert!(m.status().contains("\"diskReservedGb\":5,\"cleaner\""), "{}", m.status());
+    drop(one);
+    let line = until_not_waiting(&two);
+    assert!(line.contains("\"state\":\"admitted\""), "{line}");
+}
+
+fn line_of(reader: &mut impl std::io::BufRead) -> String {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    line
+}
+
+fn set_free_mb(m: &Machine, mb: u64) {
+    let next = m.home.join("next-free");
+    fs::write(&next, (mb << 10).to_string()).unwrap();
+    fs::rename(next, m.home.join("free-kb")).unwrap();
+}
+
+#[test]
+fn a_reservation_shrinks_only_as_the_job_itself_fills_the_disk() {
+    use std::io::Write;
+    let m = disk_machine("disk-took", 40, None);
+    let mut job = raw(&m, r#"{"op":"run","label":"writer","diskGb":6,"memoryGb":0}"#);
+    let mut lines = std::io::BufReader::new(job.try_clone().unwrap());
+    assert!(line_of(&mut lines).contains("\"state\":\"admitted\""));
+    // Something else takes 4 GB: the job is still owed all of its own.
+    set_free_mb(&m, 36 << 10);
+    m.wait_for("outside work wrote", |s| s.contains("\"diskFreeGb\":36,"));
+    assert!(m.status().contains("\"diskReservedGb\":6,\"cleaner\""), "{}", m.status());
+    // It wrote 9 GB, 4 of which stayed.
+    writeln!(job, "{{\"op\":\"use\",\"wroteBytes\":{}}}", 9u64 << 30).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    set_free_mb(&m, 32 << 10);
+    m.wait_for("4 GB used up", |s| s.contains("\"diskReservedGb\":2,\"diskTookGb\":4,"));
+    // Past what it said it is told apart, once, and goes on.
+    let over = || fs::read_to_string(m.home.join("events.log")).unwrap().matches("\"disk_over\"").count();
+    assert_eq!(over(), 0);
+    writeln!(job, "{{\"op\":\"use\",\"wroteBytes\":{}}}", 12u64 << 30).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    set_free_mb(&m, 29 << 10);
+    m.wait_for("over", |s| s.contains("\"diskReservedGb\":0,\"diskTookGb\":7,"));
+    assert_eq!(over(), 1);
+    let events = fs::read_to_string(m.home.join("events.log")).unwrap();
+    assert!(events.contains("\"declaredBytes\":6442450944,\"tookBytes\":7516192768"), "{events}");
+    writeln!(job, "{{\"op\":\"done\",\"exit\":0}}").unwrap();
+    m.wait_for("ended", |s| s.contains("\"running\":[]"));
+}
+
+#[test]
+fn a_restarted_daemon_still_keeps_the_disk_of_jobs_it_no_longer_knows() {
+    let mut m = disk_machine("disk-restart", 30, None);
+    let mut run = m.command(&["run", "--label", "long", "--disk-gb", "8", "--memory-gb", "0", "--", "sleep", "60"])
+        .spawn()
+        .unwrap();
+    let kept = m.home.join("reserved.json");
+    m.wait_for("written down", |_| fs::read_to_string(&kept).is_ok_and(|t| t.contains("\"bytes\":8589934592")));
+    m.restart();
+    let status = m.status();
+    assert!(status.contains("\"running\":[]") && status.contains("\"diskReservedGb\":8,"), "{status}");
+    let next = follow(raw(&m, r#"{"op":"run","diskGb":5,"memoryGb":0}"#));
+    let line = next_line(&next);
+    assert!(line.contains("of which kept: 8.0 GB for j-") && line.contains("(long)"), "{line}");
+    run.kill().unwrap();
+    run.wait().unwrap();
+    let line = until_not_waiting(&next);
+    assert!(line.contains("\"state\":\"admitted\""), "{line}");
+}
+
+#[test]
+fn builds_that_do_not_say_what_they_write_are_counted_at_the_owners_figure() {
+    let m = Machine::start_with("disk-unsaid", |home| {
+        fs::create_dir(home.join("bin")).unwrap();
+        executable(&home.join("bin/df"),
+            "#!/bin/sh\necho header\nprintf 'disk 0 0 %s 0 /\\n' \"$(cat \"$PRESSROOM_HOME/free-kb\")\"\n");
+        fs::write(home.join("free-kb"), (23u64 << 20).to_string()).unwrap();
+        format!("{WORKER}disk_floor_gb = 20\ndisk_undeclared_gb = 4\n")
+    });
+    let build = follow(raw(&m, r#"{"op":"run","label":"build","memoryGb":0,"lane":{"repo":"demo","toolchain":"none"}}"#));
+    let line = next_line(&build);
+    assert!(line.contains("needs 4.0 GB above the 20.0 GB floor, 23.0 GB free; counted so because it gave no --disk-gb"), "{line}");
+    // Saying so is believed, and work that builds nothing is not counted.
+    for args in [&["run", "--disk-gb", "0", "--lane", "demo", "--memory-gb", "0", "--", "true"][..], &["run", "--memory-gb", "0", "--", "true"]] {
+        let out = m.cmd(args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
     }
 }
 

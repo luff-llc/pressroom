@@ -152,6 +152,7 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
             share_away: 0.75,
             memory_reserve: total_memory / 4,
             disk_floor: 20 * GB,
+            disk_undeclared: 0,
             away_after_secs: 300,
             device_slots: 1,
         },
@@ -225,6 +226,10 @@ pub fn load_config(layout: &Layout, total_memory: u64) -> Result<Config, String>
             }
             "disk_floor_gb" => {
                 config.limits.disk_floor =
+                    (number().ok_or_else(|| bad("expected a number"))? * GB as f64) as u64
+            }
+            "disk_undeclared_gb" => {
+                config.limits.disk_undeclared =
                     (number().ok_or_else(|| bad("expected a number"))? * GB as f64) as u64
             }
             "away_after_minutes" => {

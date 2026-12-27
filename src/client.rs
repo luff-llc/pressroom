@@ -101,7 +101,8 @@ fn absolute(path: &str) -> String {
 pub struct RunArgs {
     pub threads: u32,
     pub memory_gb: f64,
-    pub disk_gb: f64,
+    /// None when the caller did not say (rule 37).
+    pub disk_gb: Option<f64>,
     pub class: String,
     pub lane: Option<String>,
     /// As given; None to tell it from where the work runs (rule 29).
@@ -142,11 +143,13 @@ pub fn run(layout: &Layout, args: RunArgs) -> i32 {
         ("class", s(&args.class)),
         ("threads", n(args.threads)),
         ("memoryGb", n(args.memory_gb)),
-        ("diskGb", n(args.disk_gb)),
         ("pid", n(std::process::id())),
         ("leases", strs(&leases)),
         ("leaseKind", s(&args.lease_kind)),
     ];
+    if let Some(gb) = args.disk_gb {
+        request.push(("diskGb", n(gb)));
+    }
     // The lane follows the repository and its toolchain, not how they were spelled
     // (rules 29 and 30).
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -1012,6 +1015,9 @@ fn send_targets(
                 n((memory as f64 / GB as f64 * 100.0).round() / 100.0),
             ));
         }
+        if let Some(wrote) = used.wrote {
+            fields.push(("wroteBytes", n64(wrote)));
+        }
     }
     send_line(stream, &obj(fields));
 }
@@ -1241,6 +1247,12 @@ pub fn status(layout: &Layout, as_json: bool) -> i32 {
         num("diskFreeGb"),
         num("diskFloorGb")
     );
+    if num("diskReservedGb") > 0.0 {
+        println!(
+            "           {:.1} GB of that is kept for what running work said it will still write",
+            num("diskReservedGb")
+        );
+    }
     if let Some(cleaner) = reply.get("cleaner").filter(|v| **v != Value::Null) {
         println!(
             "           freeing {} with devdisk, for {} s",
@@ -1272,6 +1284,15 @@ pub fn status(layout: &Layout, as_json: bool) -> i32 {
         println!("      {}", job.str("label").unwrap_or(""));
         if let Some(lane) = job.str("lane") {
             println!("      lane {lane}");
+        }
+        let took = job.num("diskTookGb").unwrap_or(0.0);
+        match job.num("diskGb") {
+            Some(said) if said > 0.0 || took >= 0.1 => println!(
+                "      disk: said {said:.1} GB, took {took:.1} GB{}",
+                if took > said { "  OVER what it said" } else { "" }
+            ),
+            None if took >= 0.1 => println!("      disk: took {took:.1} GB and did not say it would"),
+            _ => {}
         }
         print_revision(job);
     }

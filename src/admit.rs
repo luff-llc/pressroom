@@ -52,6 +52,8 @@ pub struct Limits {
     pub memory_reserve: u64,
     /// Work is not admitted when free disk is below this, in bytes.
     pub disk_floor: u64,
+    /// What work with a lane or a device slot is taken to write when it does not say.
+    pub disk_undeclared: u64,
     /// Seconds without input after which the person counts as away.
     pub away_after_secs: u64,
     /// How many jobs that run an emulator or simulator may run at once (rule 27).
@@ -421,6 +423,28 @@ pub fn clean_next(last: Option<&Cleaned>, free: u64, ended: u64, now: u64) -> Re
 
 pub const GB: u64 = 1 << 30;
 
+/// How much is missing for work that will write `need` (rule 37), or nothing: the disk keeps
+/// its floor and, on top, what running work was promised and has yet to use. Work that said
+/// it writes nothing takes none of that promise, so it needs only the floor.
+pub fn disk_short(free: u64, floor: u64, promised: u64, need: u64) -> u64 {
+    let promised = if need == 0 { 0 } else { promised };
+    floor.saturating_add(promised).saturating_add(need).saturating_sub(free)
+}
+
+/// Shares a fall in free disk among the jobs that wrote while it fell (rule 37): never more
+/// than a job wrote, never more in all than the disk lost. Writes that replaced or removed
+/// what was there, and disk that something else took, use up no one's reservation.
+pub fn took(fall: u64, wrote: &[u64]) -> Vec<u64> {
+    let all: u128 = wrote.iter().map(|w| u128::from(*w)).sum();
+    wrote
+        .iter()
+        .map(|w| match u128::from(*w) * u128::from(fall) {
+            0 => 0,
+            part => (part / all).min(u128::from(*w)) as u64,
+        })
+        .collect()
+}
+
 pub fn bytes(n: u64) -> String {
     if n >= GB {
         format!("{:.1} GB", n as f64 / GB as f64)
@@ -433,6 +457,25 @@ pub fn bytes(n: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_fall_is_shared_by_what_each_job_wrote_and_never_exceeds_either() {
+        assert_eq!(took(6 * GB, &[3 * GB, 9 * GB, 0]), [GB + GB / 2, 4 * GB + GB / 2, 0]);
+        // Disk something else took is no job's.
+        assert_eq!(took(50 * GB, &[GB]), [GB]);
+        // Rewriting the same files keeps nothing, so nothing is used up.
+        assert_eq!(took(0, &[9 * GB]), [0]);
+        assert_eq!(took(GB, &[]), Vec::<u64>::new());
+        assert_eq!(took(u64::MAX, &[u64::MAX, u64::MAX]), [u64::MAX / 2; 2]);
+    }
+
+    #[test]
+    fn what_is_promised_is_kept_from_work_that_writes() {
+        assert_eq!(disk_short(30 * GB, 20 * GB, 0, 10 * GB), 0);
+        assert_eq!(disk_short(30 * GB, 20 * GB, 4 * GB, 10 * GB), 4 * GB);
+        assert_eq!(disk_short(21 * GB, 20 * GB, 4 * GB, 0), 0);
+        assert_eq!(disk_short(19 * GB, 20 * GB, 4 * GB, 0), GB);
+    }
+
     fn limits(kind: Kind) -> Limits {
         Limits {
             kind,
@@ -440,6 +483,7 @@ mod tests {
             share_away: 0.75,
             memory_reserve: 16 * GB,
             disk_floor: 20 * GB,
+            disk_undeclared: 0,
             away_after_secs: 300,
             device_slots: 1,
         }
