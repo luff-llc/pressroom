@@ -14,6 +14,7 @@ mod place;
 mod prune;
 mod recipe;
 mod run_line;
+mod writers;
 
 use machine::Layout;
 use std::process::exit;

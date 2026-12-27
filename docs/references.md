@@ -9,7 +9,7 @@ The daemon runs these programs, which every supported system ships: `df`, `hostn
 `uname`, `nice`, and on macOS `sysctl`, `ioreg` and `/bin/kill`. `run` uses
 `systemd-run` (systemd 254 or later, for `--expand-environment=no`) on Linux where it is
 there, and `/bin/sh` to ask it whether a scope holds. It calls libc and, on macOS,
-libproc (`proc_listchildpids`, `proc_listpgrppids`, `proc_pidinfo`, `proc_pid_rusage`),
+libproc (`proc_listallpids`, `proc_listchildpids`, `proc_listpgrppids`, `proc_pidinfo`, `proc_pidpath`, `proc_pid_rusage`),
 which every program there already links. It probes for `rustc`,
 `cargo`, `bun`, `node` and `xcodebuild` to report toolchains.
 

@@ -951,6 +951,8 @@ pub mod sys {
             fn proc_listpgrppids(pgid: i32, buffer: *mut c_void, size: i32) -> i32;
             fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32)
                 -> i32;
+            fn proc_listallpids(buffer: *mut c_void, size: i32) -> i32;
+            fn proc_pidpath(pid: i32, buffer: *mut c_void, size: u32) -> i32;
             fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut c_void) -> i32;
             fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
         }
@@ -975,6 +977,44 @@ pub mod sys {
 
         pub fn children(pid: i32) -> Vec<i32> {
             list(proc_listchildpids, pid)
+        }
+
+        /// Every process on the machine.
+        pub fn all() -> Vec<i32> {
+            let mut buf = vec![0i32; 16384];
+            // SAFETY: the buffer holds 16384 pids and its size in bytes is passed.
+            let n = unsafe { proc_listallpids(buf.as_mut_ptr().cast(), (buf.len() * 4) as i32) };
+            buf.truncate(usize::try_from(n).unwrap_or(0).min(16384));
+            buf.retain(|&p| p > 0);
+            buf
+        }
+
+        fn text(bytes: &[u8]) -> Option<String> {
+            let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+            (end > 0).then(|| String::from_utf8_lossy(&bytes[..end]).to_string())
+        }
+
+        /// The file name of the program a process runs.
+        pub fn program(pid: i32) -> Option<String> {
+            let mut buf = [0u8; 4096];
+            // SAFETY: the buffer is PROC_PIDPATHINFO_MAXSIZE bytes and its size is passed.
+            let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+            let path = text(&buf[..usize::try_from(n).ok()?.min(4096)])?;
+            path.rsplit('/').next().map(str::to_string)
+        }
+
+        /// The folder a process works in.
+        pub fn folder(pid: i32) -> Option<String> {
+            // struct proc_vnodepathinfo: the working folder, then the root folder, each 152
+            // bytes of vnode_info and a path of 1024.
+            const PROC_PIDVNODEPATHINFO: i32 = 9;
+            const SIZE: usize = 2 * (152 + 1024);
+            let mut info = [0u8; SIZE];
+            // SAFETY: the buffer is the size of struct proc_vnodepathinfo.
+            let n = unsafe {
+                proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, info.as_mut_ptr().cast(), SIZE as i32)
+            };
+            (n as usize == SIZE).then(|| text(&info[152..152 + 1024])).flatten()
         }
 
         /// The processes in any of these groups.
@@ -1100,6 +1140,25 @@ pub mod sys {
             out
         }
 
+        /// Every process on the machine.
+        pub fn all() -> Vec<i32> {
+            std::fs::read_dir("/proc").map_or(Vec::new(), |dir| {
+                dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+            })
+        }
+
+        /// The file name of the program a process runs.
+        pub fn program(pid: i32) -> Option<String> {
+            let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+            Some(path.file_name()?.to_string_lossy().trim_end_matches(" (deleted)").to_string())
+        }
+
+        /// The folder a process works in.
+        pub fn folder(pid: i32) -> Option<String> {
+            let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+            Some(path.to_string_lossy().to_string())
+        }
+
         /// The processes in any of these groups: one reading of every process.
         pub fn members(pgids: &[i32]) -> Vec<i32> {
             let wanted: Vec<i32> = pgids.iter().copied().filter(|&g| g > 1).collect();
@@ -1161,7 +1220,7 @@ pub mod sys {
         }
     }
 
-    pub use os::{children, members, running, sample, WROTE_HAS_CHILDREN};
+    pub use os::{all, children, folder, members, program, running, sample, WROTE_HAS_CHILDREN};
 }
 
 #[cfg(test)]

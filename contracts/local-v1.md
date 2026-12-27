@@ -20,7 +20,7 @@ Everything is under `$PRESSROOM_HOME`, else `~/.pressroom`, readable by its user
 | `leases/<id>.json` | One file per live lease |
 | `lanes/<repo>/<toolchain>/<n>/` | Cache lanes. `<repo>` and `<toolchain>` are canonical (rules 29 to 31). Beside `target/`: `pressroom-uses.json`, `pressroom-origins.json`, `pressroom-size` (rules 32 to 35). |
 | `checkouts/`, `scratch/`, `results/` | Other managed folders |
-| `events.log` | One JSON line per job start, end, refusal, supersession or stop, leased path found missing and cleaner run |
+| `events.log` | One JSON line per job start, end, refusal, supersession or stop, leased path found missing, cleaner run and fall in free disk |
 
 `machine.conf` settings, all optional:
 
@@ -345,10 +345,14 @@ that copies another).
     as part of that job (rule 26). A disk wait reports the free space,
     floor and amount the work needs, and which jobs the promised disk is kept for.
 
-    **A job's disk is kept for it until it ends.** The promise shrinks only as the job itself
-    fills the disk. Each time free disk is measured lower, the fall is shared among the jobs
+    **A job's disk is kept for it until it ends**, in disk that is free now, as `df` says it,
+    not in purgeable data. While anything is promised, work with a `--disk-gb` above zero is
+    also held unless the promises and its own amount fit in that figure together. A wait that
+    promises alone cause names the jobs and starts no cleaner: their end gives the room. With
+    nothing promised only the floor is kept, purgeable data counted. The promise shrinks only as the job itself
+    fills the disk. Each time `df` shows less free, the fall is shared among the jobs
     that wrote since the last measurement, in proportion to what each wrote, and never more
-    than it wrote. Files rewritten in place, or written and removed, use up nothing; nor does
+    than it wrote; what no job wrote (rule 46) takes its share too. Files rewritten in place, or written and removed, use up nothing; nor does
     disk taken by anything else. Where a job's writes cannot be seen its promise stays whole.
     When it ends, what is left is freed at the next measurement.
 
@@ -368,7 +372,7 @@ that copies another).
     nothing to lose, and a disk left at its floor is short again at once. The daemon reads `freedBytes` from the cleaner's JSON output and
     measures free disk again. Each run records `cleaner_ran` with `needBytes`, `freedBytes`,
     `exit` and `secs`. With no cleaner set and no devdisk beside `pressroom`, work waits for room.
-39. Work that disk alone holds back triggers the cleaner when it first waits, then again
+39. Work held back by disk that is short even without counting promises (rule 37) triggers the cleaner when it first waits, then again
     only when something may have changed: free disk moved by 1 GB either way, or a job
     ended, and never sooner than two minutes after the last run; with no change, it looks
     again after ten minutes. A measurement below the floor also triggers a run, with no work
@@ -376,8 +380,8 @@ that copies another).
     since the last run ended, or an hour has passed. A run triggered by a job below the floor
     counts as the last run.
     **Low disk.** When a measurement finds half the floor or less free, the daemon records
-    `disk_low` with `freeBytes`, `floorBytes`, and `lostBytes` over `overSecs` (up to the last
-    hour), and runs `disk_alert`, if set, with one line saying so. Once, until a measurement
+    `disk_low` with `freeBytes`, `floorBytes`, `lostBytes` over `overSecs` (up to the last
+    hour), and `writers` (rule 46), and runs `disk_alert`, if set, with one line saying so. Once, until a measurement
     reaches the floor again. The program has a minute; a failure records `disk_alert_failed`.
     A disk wait shows how much it needs above the floor and how much is free, how much is
     being freed and for how long, then what was freed, how much is still needed and when
@@ -444,6 +448,20 @@ that copies another).
     a `stopped` event. The reply lists the IDs of newly stopped requests, including
     waiters. It acknowledges the stop request while job termination is in progress.
 
+**Who wrote.** Added 2026-12-27.
+
+46. Every five seconds the daemon reads how much each process has had written to disk, and
+    adds what is new to the job the process belongs to, or else to its program, the folder it
+    works in, and the outermost program it was started from (`under`: a terminal, an app, an
+    agent). It keeps no arguments and reads no environment. Each time free disk, as `df` says it, is 1 GB lower
+    than at its highest since the last record, it records `disk_fell` with `freeBytes`,
+    `lostBytes`, `overSecs`, `wroteBytes` (by everything seen) and `writers`, the five that
+    wrote most in that time: `{"wroteBytes","job","holder","label"}` or
+    `{"wroteBytes","program","folder","under"}`, `program` null for those too small or too
+    short-lived to look up. Writes before free disk was last at its highest cost no room and
+    are not named. `disk_low` carries the writers of the last hour's falls, the `disk_alert`
+    line names the first, and `status` lists them.
+
 ## Lease file
 
 ```json
@@ -502,7 +520,8 @@ snapshot either, it exits 69.
 | `usedThreads`, `usedMemoryGb` | What admitted work holds |
 | `busyThreads` | Threads' worth of processor in use over the last few seconds, by anything; null where it cannot be measured |
 | `load1`, `outsideLoad` | Load average, and the whole busy threads pressroom did not admit (rule 2) |
-| `diskFreeGb`, `diskFloorGb`, `diskReservedGb` | Free disk, the floor kept for admission, and how much of the free disk is promised to running work (rule 37) |
+| `diskFreeGb`, `diskRealFreeGb`, `diskFloorGb`, `diskReservedGb` | Free disk with purgeable data counted, free disk now as `df` says it, the floor kept for admission, and how much of the free disk is promised to running work (rule 37) |
+| `diskWriters` | Who wrote while the disk fell in the last hour, the five largest, as in rule 46 |
 | `cleaner` | Null, or `{"needBytes","forSecs"}` while the cleaner runs (rules 38 and 39) |
 | `toolchains` | `[{"name","version"}]`, for `rustc`, `cargo`, `bun`, `node` and `xcode`: the first copy that answers, on the daemon's PATH, then in `/opt/homebrew/bin`, `/usr/local/bin`, and under the home folder `.local/bin`, `.cargo/bin`, `.local/share/mise/shims`, `.bun/bin`, and the newest `.rustup/toolchains/*/bin` and `.nvm/versions/node/*/bin` |
 | `managed` | The managed folders |
@@ -537,7 +556,12 @@ replaced by a default. A connection that sends nothing for ten seconds is closed
   still find the disk full. The floor is the buffer.
 - **What a job took is an estimate.** Disk is measured every five seconds and a process that
   lives less than a twentieth of a second is not seen, so a promise can stay larger than the
-  job still needs. Held by a Linux scope, a job's writes are not seen at all.
+  job still needs. Held by a Linux scope, a job's writes are seen only every five seconds.
+- **The writers named are likely, not proven, causes of a fall.** Bytes written are not bytes
+  kept: a program that rewrites one file counts each time. Copies that share blocks, purgeable
+  data being evicted and snapshots change free disk with little or nothing written. Processes of other users
+  and of the system are not seen, nor is one that starts and ends between two readings. Where
+  `lostBytes` is well above `wroteBytes`, the cause is one of these.
 
 - **It cannot stop work started outside it.** It counts that load against the machine
   (rule 2) and shows it in `status`, with the programs using the most processor, so its

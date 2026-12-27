@@ -188,9 +188,10 @@ fn fits_here(recipe: &Recipe, status: &Value) -> Result<(), String> {
         gb if gb > 0.0 => status.num("diskReservedGb").unwrap_or(0.0),
         _ => 0.0,
     };
-    if free - kept - recipe.disk_gb < floor {
+    let real = status.num("diskRealFreeGb").unwrap_or(free);
+    if free - kept - recipe.disk_gb < floor || (kept > 0.0 && kept + recipe.disk_gb > real) {
         return Err(format!(
-            "it would write up to {} GB and this machine has {free:.0} GB free, floor {floor:.0} GB, \
+            "it would write up to {} GB and this machine has {free:.0} GB free, floor {floor:.0} GB, {real:.0} GB of it free now, \
              {kept:.0} GB kept for running work",
             recipe.disk_gb
         ));

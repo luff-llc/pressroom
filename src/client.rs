@@ -1247,10 +1247,26 @@ pub fn status(layout: &Layout, as_json: bool) -> i32 {
         num("diskFreeGb"),
         num("diskFloorGb")
     );
+    let real = num("diskRealFreeGb");
+    if num("diskFreeGb") - real >= 1.0 && reply.get("diskRealFreeGb").is_some() {
+        println!("           {real:.0} GB free now; the rest is data macOS says it can evict");
+    }
     if num("diskReservedGb") > 0.0 {
         println!(
             "           {:.1} GB of that is kept for what running work said it will still write",
             num("diskReservedGb")
+        );
+    }
+    for (k, w) in reply.arr("diskWriters").iter().take(3).enumerate() {
+        println!(
+            "           {} {} {}",
+            if k == 0 { "written in the last hour:" } else { "                         " },
+            crate::admit::bytes(w.u64("wroteBytes").unwrap_or(0)),
+            match (w.str("job"), w.str("program")) {
+                (Some(job), _) => format!("by job {job} ({})", w.str("label").unwrap_or("")),
+                (None, Some(program)) => format!("by {program} in {}", w.str("folder").unwrap_or("?")),
+                _ => "by small or short-lived programs".into(),
+            }
         );
     }
     if let Some(cleaner) = reply.get("cleaner").filter(|v| **v != Value::Null) {

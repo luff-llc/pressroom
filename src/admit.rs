@@ -65,7 +65,10 @@ pub struct Limits {
 pub struct Measured {
     pub threads: u32,
     pub memory: u64,
+    /// Free disk the floor is kept in; on macOS purgeable data counts (rule 37).
     pub disk_free: u64,
+    /// Free disk with nothing evicted, as `df` says it: what promises are kept in.
+    pub disk_real: u64,
     pub load1: f64,
     /// Threads' worth of processor in use over the last few seconds, by anything. `None`
     /// when it can't be measured; the load average stands in then.
@@ -445,6 +448,13 @@ pub fn took(fall: u64, wrote: &[u64]) -> Vec<u64> {
         .collect()
 }
 
+/// Whether work that will write `need` must wait for running work's promises (rule 37):
+/// those are kept in disk that is free now, not in what macOS may evict later. With nothing
+/// promised there is nothing to protect, and the floor alone decides.
+pub fn promises_short(real: u64, promised: u64, need: u64) -> bool {
+    need > 0 && promised > 0 && promised.saturating_add(need) > real
+}
+
 pub fn bytes(n: u64) -> String {
     if n >= GB {
         format!("{:.1} GB", n as f64 / GB as f64)
@@ -472,6 +482,11 @@ mod tests {
     fn what_is_promised_is_kept_from_work_that_writes() {
         assert_eq!(disk_short(30 * GB, 20 * GB, 0, 10 * GB), 0);
         assert_eq!(disk_short(30 * GB, 20 * GB, 4 * GB, 10 * GB), 4 * GB);
+        // Promises are kept in what is free now. Work alone on the machine is not held to that.
+        assert!(promises_short(13 * GB, 8 * GB, 6 * GB));
+        assert!(!promises_short(13 * GB, 8 * GB, 5 * GB));
+        assert!(!promises_short(13 * GB, 0, 15 * GB));
+        assert!(!promises_short(0, 8 * GB, 0));
         assert_eq!(disk_short(21 * GB, 20 * GB, 4 * GB, 0), 0);
         assert_eq!(disk_short(19 * GB, 20 * GB, 4 * GB, 0), GB);
     }
@@ -493,6 +508,7 @@ mod tests {
             threads: 16,
             memory: 64 * GB,
             disk_free: 100 * GB,
+            disk_real: 100 * GB,
             load1,
             busy: None,
             idle_secs: idle,

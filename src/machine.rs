@@ -514,7 +514,16 @@ pub fn parse_load(text: &str) -> Option<f64> {
         .find_map(|part| part.parse::<f64>().ok())
 }
 
-pub fn disk_free(dir: &Path) -> u64 {
+/// Free disk where `dir` is.
+#[derive(Clone, Copy, Debug)]
+pub struct Free {
+    /// What the floor is kept in (rule 37): on macOS, purgeable data counts.
+    pub room: u64,
+    /// Free now, with nothing evicted: what `df` says. Never more than `room`.
+    pub real: u64,
+}
+
+pub fn disk_free(dir: &Path) -> Free {
     // -P: one line per filesystem; -k: kilobytes. The same on Linux and macOS.
     let mut probe = dir.to_path_buf();
     while !probe.exists() {
@@ -528,14 +537,17 @@ pub fn disk_free(dir: &Path) -> u64 {
     // Rule 37: on macOS, purgeable data counts as free, since macOS evicts it as soon as a
     // write needs the space; only Foundation can read that figure, so the devdisk shipped
     // beside this program says it. Where there is none, `df` alone.
-    let purgeable = if cfg!(target_os = "macos") {
+    let test_room = std::env::var_os("PRESSROOM_TEST_ROOM").filter(|_| cfg!(debug_assertions));
+    let purgeable = if let Some(file) = test_room {
+        fs::read_to_string(file).ok().and_then(|text| parse_free(&text))
+    } else if cfg!(target_os = "macos") {
         shipped_cleaner()
             .and_then(|devdisk| output(&devdisk.to_string_lossy(), &["free"]))
             .and_then(|text| parse_free(&text))
     } else {
         None
     };
-    purgeable.map_or(df, |room| room.max(df))
+    Free { room: purgeable.map_or(df, |room| room.max(df)), real: df }
 }
 
 /// `devdisk free` prints one number: bytes free counting purgeable data.
@@ -591,11 +603,13 @@ pub fn measure(home: &Path) -> Measured {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(1);
+    let free = disk_free(home);
     Measured {
         threads,
         busy: busy(threads),
         memory: total_memory(),
-        disk_free: disk_free(home),
+        disk_free: free.room,
+        disk_real: free.real,
         load1: load1(),
         idle_secs: idle_secs(),
     }
@@ -603,7 +617,8 @@ pub fn measure(home: &Path) -> Measured {
 
 /// The parts of a measurement that change from second to second.
 pub fn remeasure(home: &Path, m: &mut Measured) {
-    m.disk_free = disk_free(home);
+    let free = disk_free(home);
+    (m.disk_free, m.disk_real) = (free.room, free.real);
     m.load1 = load1();
     // If it cannot be measured this time, say so: the load average stands in (rule 2).
     m.busy = busy(m.threads);
